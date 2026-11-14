@@ -173,6 +173,33 @@ export function looksLikeZip(buf) {
     && (buf[2] === 0x03 || buf[2] === 0x05 || buf[2] === 0x07);
 }
 
+/**
+ * 只念中央目录里的文件名，不解压一个字节。
+ * 用途：判断「这个 zip 到底是角色包还是插件包」—— 为了回答这一个问题去 inflate
+ * 整个 20MB 的包是纯浪费，而文件名列表在中央目录里本来就是明文。
+ * @returns {{ok:boolean, names:string[], error?:string}}
+ */
+export function zipNames(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 22) return { ok: false, names: [], error: "zip-too-small" };
+  const eocd = findEocd(buf);
+  if (eocd < 0) return { ok: false, names: [], error: "zip-no-eocd" };
+  const count = buf.readUInt16LE(eocd + 10);
+  const cdOff = buf.readUInt32LE(eocd + 16);
+  if (count === 0xffff || cdOff === 0xffffffff) return { ok: false, names: [], error: "zip64-unsupported" };
+
+  const names = [];
+  let p = cdOff;
+  for (let i = 0; i < count; i++) {
+    if (p + 46 > buf.length || buf.readUInt32LE(p) !== 0x02014b50) break;
+    const nameLen = buf.readUInt16LE(p + 28);
+    const extraLen = buf.readUInt16LE(p + 30);
+    const commentLen = buf.readUInt16LE(p + 32);
+    names.push(buf.toString("utf8", p + 46, p + 46 + nameLen));
+    p += 46 + nameLen + extraLen + commentLen;
+  }
+  return { ok: true, names };
+}
+
 /* ------------------------------------------------------------------ *
  * 落盘
  * ------------------------------------------------------------------ */

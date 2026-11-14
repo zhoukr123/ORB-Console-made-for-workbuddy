@@ -175,11 +175,12 @@ export function ingestPlugin(input = {}, ctx = {}) {
     push(adaptMcpConnector(manifest, { sourceHash, approvedBy: ctx.approvedBy || "" }), FIDELITY.EXECUTABLE);
   }
 
-  // 3) skill —— 有脚本可执行，纯 prompt 则声明式
+  // 3) skill —— 一律声明式。hasScripts 只说明包里有 scripts/ 目录，
+  //    ORB 不加载、不执行它（pluginHost 不做动态 import），旧代码标 executable 是名实不符。
   if (isSkill(manifest) || skillMd) {
     push(
       adaptSkill(manifest, { sourceHash, skillMd }),
-      hasScripts ? FIDELITY.EXECUTABLE : FIDELITY.DECLARATIVE,
+      FIDELITY.DECLARATIVE,
     );
   }
 

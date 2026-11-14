@@ -132,10 +132,34 @@
     'workbuddy-builtin': '随包',
     'cb_teams_marketplace': '团队',
     'experts': '专家',
-    'workbuddy-wecom-unified': '企微'
+    'workbuddy-wecom-unified': '企微',
+    'dsh-market': 'DSH 精选',
+    'dsh-plugin-hub': 'DSH 社区',
+    'deepseek-harness-market': 'DSH Market'
   };
   function shortMarket(name) {
     return MARKET_ALIAS[name] || String(name || '').replace(/-plugins?/g, '').slice(0, 12);
+  }
+  /* 生态判定 + 下拉全名：DSH 市场即使离线没拉到收录，也必须出现在选项里。 */
+  var DSH_LABEL = {
+    'dsh-market': 'DeepSeek Harness · 精选市场',
+    'dsh-plugin-hub': 'DeepSeek Harness · 社区中心',
+    'deepseek-harness-market': 'DeepSeek Harness · 插件市场'
+  };
+  function ecoOf(m) {
+    if (m && m.ecosystem === 'dsh') return 'dsh';
+    return /^(dsh|deepseek)/i.test(String((m && m.name) || '')) ? 'dsh' : 'wb';
+  }
+  function marketLabel(m) {
+    var n = String((m && m.name) || '');
+    if (ecoOf(m) === 'dsh') return DSH_LABEL[n] || ('DeepSeek Harness · ' + n);
+    return shortMarket(n);
+  }
+  /* DSH 远程条目只要有来源线索就允许安装（走 dshAdapter 转译），没线索才禁用。 */
+  function canInstallMarket(m) {
+    if (m && m.hasSource) return true;
+    if (m && ecoOf(m) === 'dsh') return Boolean(m.repo || m.npm || m.tarball || m.homepage);
+    return false;
   }
 
   function skeletonHtml() {
@@ -273,11 +297,13 @@
      收起态不再放「详情」按钮 —— 整行都是热区，多一枚按钮只是多一个误点目标。 */
   function cardMarket(m, i) {
     var key = m.marketplace + ':' + m.name;
-    var canInstall = Boolean(m.hasSource);
+    var isDsh = m.ecosystem === 'dsh' || ecoOf({ name: m.marketplace }) === 'dsh';
+    var canInstall = canInstallMarket(m);
     var inst = Boolean(m.installed);
     var meta = [];
     meta.push('<span class="plug-badge accent" title="' + esc(m.marketplaceDesc || m.marketplace) + '">'
       + esc(shortMarket(m.marketplace)) + '</span>');
+    if (isDsh) meta.push('<span class="plug-badge dsh">DeepSeek</span>');
     if (m.version) meta.push('<span class="plug-badge">v' + esc(m.version) + '</span>');
     if (m.license) meta.push('<span class="plug-badge">' + esc(m.license) + '</span>');
     if (inst) meta.push('<span class="plug-badge ok">已安装</span>');
@@ -286,7 +312,7 @@
     var action = inst
       ? '<button class="plug-btn" type="button" disabled>已安装</button>'
       : '<button class="plug-btn pri" type="button" data-act="minstall"'
-        + (canInstall ? '' : ' disabled title="仅远端来源，控制台不联网拉包"') + '>'
+        + (canInstall ? '' : ' disabled title="无可用来源线索，控制台不代拉"') + '>'
         + '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.6v11.2"/><path d="m7.4 10.4 4.6 4.6 4.6-4.6"/><path d="M4.4 20.4h15.2"/></svg>安装</button>';
 
     var open = expanded.has(key);
@@ -304,7 +330,8 @@
       +     '<div class="plug-kv"><b>市场</b><span>' + esc(m.marketplace) + '</span></div>'
       +     '<div class="plug-kv"><b>作者</b><span>' + esc(m.author || '—') + '</span></div>'
       +     '<div class="plug-kv"><b>主页</b><span>' + esc(m.homepage || '—') + '</span></div>'
-      +     '<div class="plug-kv"><b>来源</b><span>' + (m.hasSource ? '本机目录，可直接安装' : '远端，控制台不代拉') + '</span></div>'
+      +     '<div class="plug-kv"><b>来源</b><span>' + (m.hasSource ? '本机目录，可直接安装'
+        : (isDsh ? 'DSH 远程包 · 转译安装（能力子集）' : '远端，无来源线索')) + '</span></div>'
       +   '</div>'
       + '</div>'
       + '<span class="plug-chev" aria-hidden="true">' + ICON.chev + '</span>'
@@ -337,11 +364,18 @@
     if (sel) {
       sel.hidden = false;
       var mks = (market && market.marketplaces) || [];
+      /* 按生态分组。WB 侧仍只列有收录的；DSH 侧即使离线 count:0 也列出，
+         否则「DeepSeek 插件市场」在没联网时整个消失（本次修的就是这个）。 */
+      var wb = mks.filter(function (m) { return ecoOf(m) !== 'dsh' && m.count > 0; });
+      var dsh = mks.filter(function (m) { return ecoOf(m) === 'dsh'; });
+      var opt = function (m) {
+        var cnt = Number(m.count) || 0;
+        return '<option value="' + esc(m.name) + '"' + (marketFilter === m.name ? ' selected' : '') + '>'
+          + esc(marketLabel(m)) + (cnt ? '（' + cnt + '）' : '（远程源，待联网）') + '</option>';
+      };
       sel.innerHTML = '<option value="">全部市场（' + (marketAllTotal || 0) + '）</option>'
-        + mks.filter(function (m) { return m.count > 0; }).map(function (m) {
-          return '<option value="' + esc(m.name) + '"' + (marketFilter === m.name ? ' selected' : '') + '>'
-            + esc(shortMarket(m.name)) + '（' + m.count + '）· ' + esc(m.name) + '</option>';
-        }).join('');
+        + (wb.length ? '<optgroup label="WorkBuddy 插件市场">' + wb.map(opt).join('') + '</optgroup>' : '')
+        + (dsh.length ? '<optgroup label="DeepSeek Harness 插件市场">' + dsh.map(opt).join('') + '</optgroup>' : '');
       if (marketFilter) sel.value = marketFilter;
     }
   }
@@ -480,7 +514,8 @@
     var s = summarizeInstall(d);
     if (!s.bad.length) {
       var tail = s.dup.length ? '（' + s.dup.length + ' 个已存在）' : '';
-      setMsg('已安装 ' + s.added.length + ' 个 · ' + label + tail, 'ok');
+      var dropped = (d && d.dropped && d.dropped.length) ? ' · DSH 专属能力已忽略 ' + d.dropped.length + ' 项' : '';
+      setMsg('已安装 ' + s.added.length + ' 个 · ' + label + tail + dropped, 'ok');
       return 'ok';
     }
     var danger = s.bad.some(function (b) { return b.code === 'dangerous-capability'; });
@@ -504,7 +539,15 @@
       if (approving) body.approvedBy = 'orb-panel:user-explicit';
       var r = await callOps('plugin.market.install', body);
       var d = (r && r.data) || {};
-      if (d.error && !d.plugins) { setMsg('安装失败：' + d.error, 'err'); return; }
+      var hasRows = Array.isArray(d.plugins) && d.plugins.length > 0;
+      /* DSH 适配层失败时回的是 {ok:false, error, plugins:[]}，
+         空数组是 truthy，旧判断会让界面报「已安装 0 个」——必须按长度判。 */
+      if (d.ok === false && !hasRows) {
+        setMsg('安装失败：' + (d.error || d.code || '未提供原因')
+          + (d.reason ? ' · ' + d.reason : ''), 'err');
+        return;
+      }
+      if (d.error && !hasRows) { setMsg('安装失败：' + d.error, 'err'); return; }
       var verdict = reportInstall(d, name, approving, btn);
       if (verdict === 'ok' || verdict === 'partial') {
         installedLoaded = false;
@@ -834,6 +877,106 @@
     setRep(body + acts, true);
   }
 
+  /* ---------- 角色包（2026-11-13）----------
+     选文件 / 选文件夹 / 拖入三条入口都汇到 inspectPack(list)，所以分岔只设一处：
+     文件名里出现角色清单就当角色包，没有就当插件包原样交给桥。
+     判据只看文件名、不看内容 —— 普通插件包永远不会被角色分支吞掉；反过来，带了
+     清单却校验不过的包留在角色分支里把原因说清楚，不丢回插件链路换一句更莫名的报错。 */
+  var CHAR_MANIFEST = ['orb.character.json', 'character.json'];
+  var pendingChar = null;
+
+  function isCharacterPack(list) {
+    /* 单个压缩包看不出里面有什么，交给主进程念中央目录去判（不解压）。
+       判成非角色包会回 not-a-character-pack，正好落回插件链路。 */
+    if (list.length === 1 && /\.(zip|orbchar)$/i.test(String(list[0].path || ''))) return true;
+    for (var i = 0; i < list.length; i++) {
+      var base = String(list[i].path || '').split('/').pop();
+      if (CHAR_MANIFEST.indexOf(base) >= 0) return true;
+    }
+    return false;
+  }
+
+  function charRendererLabel(r) {
+    if (r === 'anim') return '多帧动图';
+    if (r === 'external') return '外部渲染器';
+    if (r === 'vrm') return 'VRM 模型（需外部渲染）';
+    return '静态图';
+  }
+
+  function renderCharPack(d, label, phase) {
+    d = d || {};
+    var s = d.summary || {};
+    var name = String(s.name || label || '角色包');
+    var ok = d.ok === true;
+    var meta = [];
+    if (s.renderer) meta.push(charRendererLabel(s.renderer));
+    if (d.fileCount) meta.push(d.fileCount + ' 个文件');
+    if (d.totalBytes) meta.push((d.totalBytes / 1048576).toFixed(1) + ' MB');
+    if (s.expressions) meta.push(s.expressions + ' 张表情');
+    if (s.idlePool) meta.push(s.idlePool + ' 张轮播');
+    if (s.hasExternal) meta.push('接受外部程序写帧');
+
+    var head = '<div class="plug-rep-head"><span class="plug-rep-name">' + esc(name) + '</span>'
+      + '<span class="plug-rep-badge">角色包</span></div>'
+      + '<div class="plug-rep-meta">' + esc(meta.join(' · ')) + '</div>';
+
+    var msg;
+    if (ok) {
+      msg = phase === 'installed'
+        ? '已装上「' + name + '」并立刻换上。'
+        : '这是一个角色包，装上就立刻换上。';
+    } else {
+      msg = '这个角色包装不上：' + (d.reason || d.error || '校验未通过');
+    }
+    var body = head + '<div class="plug-rep-msg ' + (ok ? 'ok' : 'err') + '">' + esc(msg) + '</div>';
+
+    var acts = '<div class="plug-rep-row">';
+    if (ok && phase === 'installed') {
+      acts += '<button class="plug-btn pri" type="button" data-rep="char-open">去形象里看</button>';
+    } else if (ok) {
+      acts += '<button class="plug-btn pri" type="button" data-rep="char-install">安装这个角色</button>';
+    }
+    acts += '<button class="plug-btn" type="button" data-rep="cancel">'
+      + (ok && phase === 'installed' ? '关闭' : '取消') + '</button></div>';
+
+    setRep(body + acts, true);
+  }
+
+  async function inspectCharacter(p) {
+    repBusy('正在按角色包检查 ' + p.label + ' …');
+    var d;
+    try {
+      d = await window.orb.characterInstallFiles({ files: p.files, dryRun: true });
+    } catch (e) {
+      d = { ok: false, error: String(e && e.message ? e.message : e) };
+    }
+    d = d || {};
+    /* 主进程念完中央目录说"里面没有角色清单" —— 那就还是个插件包，原样交给插件链路。
+       这是压缩包能安全共用一个入口的关键：判错的代价只有一次 IPC，不会吞包。 */
+    if (d.code === 'not-a-character-pack') { await inspectPlugin(p); return; }
+    pendingChar = d.ok ? { name: p.label, files: p.files } : null;
+    renderCharPack(d, p.label, 'inspect');
+  }
+
+  async function installCharacter(btn) {
+    if (!pendingChar) { setRep('<div class="plug-rep-msg err">包已失效，请重新拖入。</div>', true); return; }
+    await withBusy(btn, '安装中', async function () {
+      var d;
+      try {
+        d = await window.orb.characterInstallFiles({ files: pendingChar.files });
+      } catch (e) {
+        d = { ok: false, error: String(e && e.message ? e.message : e) };
+      }
+      d = d || {};
+      renderCharPack(d, pendingChar.name, 'installed');
+      if (d.ok) {
+        pendingChar = null;
+        /* 形象网格住在 panel.html 自己的作用域里，靠事件让它自己去取一遍 */
+        try { window.dispatchEvent(new CustomEvent('orb:character-changed')); } catch (e2) { /* 事件是可选通路 */ }
+      }
+    });
+  }
+
   async function inspectPack(list) {
     setRep('<div class="plug-rep-head"><span class="plug-rep-name"><span class="spin"></span>读取中…</span></div>', true);
     var p = await packPayload(list, function (read, total) {
@@ -842,6 +985,14 @@
         + pct + '% · ' + (read / 1048576).toFixed(1) + ' / ' + (total / 1048576).toFixed(1) + ' MB</span></div>', true);
     });
     if (p.error) { setRep('<div class="plug-rep-msg err">' + esc(p.error) + '</div>', true); return; }
+    pendingPack = null;
+    pendingChar = null;
+    if (isCharacterPack(list)) { await inspectCharacter(p); return; }
+    await inspectPlugin(p);
+  }
+
+  /* 插件链路原样保留 —— 角色包只是插在它前面的一个分岔，不改它任何一步。 */
+  async function inspectPlugin(p) {
     pendingPack = { name: p.label, files: p.files, label: p.label };
     repBusy('正在校验 ' + p.label + ' …');
     try {
@@ -949,9 +1100,11 @@
         var b = e.target.closest ? e.target.closest('[data-rep]') : null;
         if (!b) return;
         var act = b.getAttribute('data-rep');
-        if (act === 'cancel') { pendingPack = null; setRep('', false); return; }
+        if (act === 'cancel') { pendingPack = null; pendingChar = null; setRep('', false); return; }
         if (act === 'view') { setTab('installed'); return; }
         if (act === 'install') { installPending(b); return; }
+        if (act === 'char-install') { installCharacter(b); return; }
+        if (act === 'char-open') { pendingChar = null; setRep('', false); setTab('persona'); return; }
       });
     }
 

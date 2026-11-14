@@ -21,6 +21,9 @@ orb/.icon-backup/
 orb/.bridge.json
 .bridge.json
 **/.bridge.json
+# 屏幕 / 剪贴板观察的用户偏好（运行时生成，只含两个开关值，不进仓库）
+orb/.companion-observe.json
+**/.companion-observe.json
 # 子进程 PID 台账（运行时生成）
 orb/.children-*.json
 **/.children-*.json
@@ -239,3 +242,13 @@ tmp/
 
 # 回收站目录（面板「删除」把工作流移到这里，属用户数据）
 /workflows-trash/
+
+# ---------- 5. 运行期记忆库（用户数据，绝不入库） ----------
+# 开发态 DATA_DIR 默认是仓库根，memory.js 的 init() 会把七层记忆库落在
+# <root>/memory/memory.json；打包态落在 APPDATA 下。它是**用户真实记忆**，
+# 不是垃圾也不是构建产物：桥侧 memoryView.mjs 会只读它，供 LTRR / 接地 / 概念召回。
+# 含可能的隐私与聊天派生内容，按第 3 类「运行时数据」一律排除，不删不改。
+# 情感域密文目录同理（独立密钥、独立导出），绝不随仓库分发。
+/memory/
+/orb/affect/
+**/.orbdata/memory/

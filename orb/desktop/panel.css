@@ -929,6 +929,15 @@
     .switch-track, .switch-thumb { transition: none; }
   }
 
+  /* 关于页「开机自启动」的状态文字：只动颜色（禁 layout），
+     开的瞬间用品牌色落一下，与拨杆同一套令牌、同一套 no-motion 兜底。 */
+  #autoStartState { transition: color var(--dur-2) var(--ease); }
+  #autoStartState.on { color: var(--accent); }
+  html.no-motion #autoStartState { transition: none; }
+  @media (prefers-reduced-motion: reduce) {
+    #autoStartState { transition: none; }
+  }
+
   /* 历史面板 */
   .mlist button { transition: transform var(--dur-1) var(--ease), background var(--dur-2) var(--ease), border-color var(--dur-2) var(--ease); }
   .mlist button:hover  { transform: translateX(3px); }
@@ -3054,6 +3063,24 @@ html.no-motion #wfEditMask .hist-box { transition: none; }
 .hist-item:hover { background: var(--bg-sunken); }
 .hist-item.cur { color: var(--accent-fg); background: var(--accent-soft); }
 .hist-item.new { color: var(--accent); font-weight: 500; }
+.hist-item.ctx { background: var(--bg-soft); }
+
+/* 右键菜单：统一全局显示样式，悬停 / 危险色按配色走主题 */
+.ctx-menu {
+  --bg: var(--bg);
+  --fg: var(--fg);
+  --border: var(--border);
+  --accent: var(--accent);
+  --danger: var(--danger);
+  --danger-soft: var(--danger-soft);
+}
+.ctx-item {
+  padding: 8px 14px; cursor: pointer; color: var(--fg); font-size: 13px;
+  transition: background .1s var(--ease), color .1s var(--ease);
+}
+.ctx-item:hover { background: var(--bg-soft); color: var(--accent); }
+.ctx-item.danger { color: var(--danger); }
+.ctx-item.danger:hover { background: var(--danger-soft); color: var(--danger); }
 
 /* ===== 录屏字幕 · 校对浮层（面板内浮层，不新开 BrowserWindow） =====
    外壳直接复用 .hist-mask / .hist-box：遮罩、圆角、四套主题的背景与描边都已适配过，
@@ -3803,6 +3830,8 @@ html.no-motion .tk-strip, html.no-motion .tk-strip .art-detail { animation: none
   .plug-badge.accent { color: var(--accent-fg); border-color: var(--accent); background: var(--accent-soft); }
   .plug-badge.ok { color: var(--ok); border-color: var(--ok); }
   .plug-badge.warn { color: var(--warn); border-color: var(--warn); }
+  /* DeepSeek Harness 生态徽标：与 WorkBuddy 市场条目区分，但不抢视觉重心 */
+  .plug-badge.dsh { color: #4c6ef5; border-color: #4c6ef5; background: rgba(76,110,245,.10); }
   .plug-actions { display: flex; align-items: flex-start; gap: 6px; flex: 0 0 auto; }
   /* 工具条：三颗按钮必须横排且不被压扁。
      设置卡只有 352px 宽，`.plug-main` 又是 flex:1 1 auto，默认 flex-shrink:1
@@ -4101,3 +4130,16 @@ html.no-motion .tk-strip, html.no-motion .tk-strip .art-detail { animation: none
     .setpane[data-pane="plugins"].on .plug-card,
     .plug-switch::after { animation: none !important; transition: none !important; }
   }
+
+/* 后台 Agent 问用户问题：选项卡片（仿 WorkBuddy 的 AskUserQuestion） */
+.wb-ask-opt {
+  display: block; width: 100%; text-align: left; cursor: pointer;
+  background: var(--bg-soft, #f3f4f6); color: var(--fg);
+  border: 1px solid var(--border, #d8dce3); border-radius: var(--r, 10px);
+  padding: 10px 12px; font-size: 13px; line-height: 1.5;
+  transition: border-color .15s, background .15s, transform .05s;
+}
+.wb-ask-opt:hover { border-color: var(--accent, #4f7cff); background: var(--bg-hover, #eef2ff); }
+.wb-ask-opt:active { transform: scale(.99); }
+.wb-ask-label { font-weight: 600; }
+.wb-ask-desc { margin-top: 3px; color: var(--fg-soft, #6b7280); font-size: 12px; font-weight: 400; }

@@ -8,9 +8,27 @@
 <script src="voicepack/index.js"></script>
 <link rel="stylesheet" href="panel.css">
 <link rel="stylesheet" href="automation.css">
+<link rel="stylesheet" href="companionMode.css">
 </head>
 <body>
 <div class="hist-mask" id="histMask"><div class="hist-box" id="histBox"></div></div>
+<!-- 后台 Agent 问用户问题（仿 WorkBuddy 的 AskUserQuestion）：选项卡片 -->
+<div class="hist-mask" id="wbAskMask"><div class="hist-box" style="top:120px;max-width:480px">
+  <div class="hist-hd" id="wbAskTitle"></div>
+  <div id="wbAskBody" style="font-size:13px;line-height:1.6;color:var(--fg-soft);margin:8px 2px 12px"></div>
+  <div id="wbAskOpts" style="display:flex;flex-direction:column;gap:8px"></div>
+  <div style="margin-top:14px;display:flex;gap:8px;justify-content:flex-end">
+    <button class="mbtn" id="wbAskSkip">跳过（用已有信息继续）</button>
+  </div>
+</div></div>
+<!-- 历史列表右键菜单：只操作历史记录条目，不碰记忆层。 -->
+<div class="ctx-menu" id="ctxHist" style="display:none;z-index:99999;position:fixed;min-width:180px;border-radius:var(--r-sm);
+  border:1px solid var(--border);background:var(--bg);box-shadow:0 4px 24px rgba(0,0,0,.18);padding:4px 0;
+  color:var(--fg);font-size:13px">
+  <div class="ctx-item" id="ctxHistOpen" data-action="open">打开内部</div>
+  <div class="ctx-item" id="ctxHistOpenDir" data-action="open-dir">打开「历史」目录</div>
+  <div class="ctx-item" id="ctxHistDel" data-action="del">删除</div>
+</div>
 <div class="hist-mask" id="askMask"><div class="hist-box" style="top:130px">
   <div class="hist-hd" id="askTitle"></div>
   <div class="mbox">
@@ -205,6 +223,9 @@
            只摘掉显示元素；coordText() 也随之删除（它只写这个元素，无其它作用）。 -->
       <!-- 附件（加号）：引用语义，不拷贝文件。有附件时加 .has 视为「已装载」态 -->
       <button class="attach" id="attach" title="添加附件：图片 / 视频 / 音频 / PDF / 文档（点击从文件夹选择）" aria-label="添加附件"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path class="plus" d="M12 5v14M5 12h14"/></svg></button>
+      <!-- 实时听：仅伴侣模式显示。点一下说话，识别成文字直接发给伙伴（听，不是让伙伴说）。 -->
+      <button class="mic" id="companionMic" title="实时听（伴侣模式）：点一下说话，识别成文字发给伙伴" aria-label="实时听" hidden>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0"/><path d="M12 18v3"/></svg></button>
       <button class="send" id="send">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path class="plane" d="M21.4 3.2 3.4 10.4l6.6 2.6 2.6 6.6 8.8-16.4Z"/><path class="plane" d="M10 13 21.4 3.2"/></svg>发送</button>
     </div>
@@ -282,7 +303,7 @@
               </span>
               <span class="plug-drop-txt">
                 <b>把插件包拖到这里</b>
-                <span>.zip · plugin.json · SKILL.md · 整个文件夹</span>
+                <span>.zip · plugin.json · SKILL.md · 整个文件夹 · 角色包（character.json）</span>
               </span>
             </div>
             <div class="plug-drop-act">
@@ -312,6 +333,115 @@
         </div>
       </div>
       <div class="setpane" data-pane="persona">
+        <!-- 伙伴形态主开关（2026-11-10，2026-11-12 修订）：助理 / 伙伴二选一。
+             其余开关由 companionMode.js 按功能收进下面的子菜单；伙伴态默认受限、
+             按 token 逐项授权，由桥侧 handle() 闸门落实（不是「强制只读不可关闭」）；
+             「对话即主体、没有气泡」由 personaNote() + CSS 共同落实。 -->
+        <div class="slotbox cm-master" id="cmMaster">
+          <div class="slothead">形态 <span class="muted">主开关</span></div>
+          <div class="field cm-master-row"><label>当前形态</label>
+            <div class="cm-switch" role="group" aria-label="助理模式与伙伴模式切换">
+              <button type="button" class="cm-opt on" id="cmAssistant" aria-pressed="true">助理模式</button>
+              <button type="button" class="cm-opt" id="cmCompanion" aria-pressed="false">伙伴模式</button>
+            </div>
+          </div>
+          <div class="cm-lock" id="cmLockLine" hidden>
+            <span class="cm-lock-badge">默认受限</span>
+            <span class="muted cm-lock-tip">未下放任何能力时等价于只读；可在「授权管理」逐项下放。</span>
+          </div>
+          <div class="cm-status" id="cmStatusLine">桥状态：检测中…</div>
+          <!-- 伙伴态对话人格：显示服务端实际使用的那个，不宣称「本地选了就生效」。 -->
+          <div class="cm-persona" id="cmPersonaLine" hidden>
+            <span class="cm-persona-label">对话人格</span>
+            <span class="cm-persona-value" id="cmPersonaValue">检测中…</span>
+          </div>
+          <div class="slotmsg" id="cmModeMsg"></div>
+        </div>
+        <!-- 子菜单骨架：现有 slotbox 由 companionMode.js 在运行时按功能搬入对应分组，
+             id 不变，主脚本里按 id 绑定的事件照常工作。
+             data-cm-mode 决定这个分组在哪种形态下出现（2026-11-11 晚按用户要求分区）：
+               assistant = 只在助理模式显示；companion = 只在伙伴模式显示；both = 都显示。
+             分区只是「显示层」的取舍，安全不靠它：桥侧 handle() 按默认受限 + 逐项授权把关。
+             2026-11-12 裁剪：数字生命状态总览、观察统计、状态显示开关均已下架；
+             观察授权并入授权管理，情绪状态保留完整展示且恒显示。 -->
+        <div class="cm-submenus" id="cmSubmenus">
+          <details class="cm-submenu" data-group="expression" data-cm-mode="both" open>
+            <summary>表达与人格</summary><div class="cm-slot" data-group="expression"></div>
+          </details>
+          <details class="cm-submenu" data-group="voice" data-cm-mode="both" open>
+            <summary>声音与字幕 <span class="muted">双模式共用</span></summary><div class="cm-slot" data-group="voice"></div>
+          </details>
+          <details class="cm-submenu" data-group="companion" data-cm-mode="companion" open>
+            <summary>伙伴形态 · 在场与安全</summary>
+            <div class="cm-slot" data-group="companion">
+              <div class="field"><label>主动开口</label>
+                <button type="button" class="chip" id="cmProactive" title="默认关闭：开启后伙伴才会在授权在场、非静默、非急停时按节律主动说一句；需先在授权管理里下放任意能力">主动开口 关</button>
+              </div>
+              <div class="field"><label>静默在场</label>
+                <button type="button" class="chip" id="cmQuiet" title="只收起主动表达，后台合法任务不暂停；恢复在场时不补发隐藏期的表达">静默在场 关</button>
+              </div>
+              <div class="field"><label>急停</label>
+                <button type="button" class="chip" id="cmFreeze" title="冻结一切新副作用；解冻后回中性助理态，不复活冻结前的情绪">急停 关</button>
+              </div>
+            </div>
+          </details>
+          <!-- 授权管理（2026-11-12 归并）：能力授权 + 屏幕 / 剪贴板观察授权同处一处。
+               观察本来就是授权，不该单开一栏；观察统计只展示内部计数，一并下架。
+               两个开关默认关、状态存 orb/.companion-observe.json（重启保持）。
+               打开 = 授权全程观察，不是「看一眼」按钮；像素算完变化分立刻丢弃。 -->
+          <details class="cm-submenu" data-group="grant" data-cm-mode="companion" id="cmGrantBox">
+            <summary>伙伴形态 · 授权管理</summary>
+            <div class="cm-slot" data-group="grant">
+              <div class="cm-grant-scenes" id="cmGrantScenes"></div>
+              <div class="cm-grant-list" id="cmGrantList"><div class="slotmsg">读取中…</div></div>
+              <!-- 观察授权与上方逐项能力用同一款浅色卡片（cm-grant-row），
+                   开启时整行跟按钮一起变强调色，扫一眼就能看出哪些受检项已授权。 -->
+              <div class="cm-grant-observe">
+                <div class="cm-grant-row" id="cmWatchScreenRow">
+                  <button type="button" class="chip" id="cmWatchScreen" title="打开即授权：伙伴形态存续期间一直在看，画面真的换了才理解一次。不保存截图，关掉即清空">全程查看 关</button>
+                  <div class="cm-grant-desc">持续观察屏幕；画面真的换了才看内容，只留一句客观描述，不存截图、不落盘、关掉即清空。</div>
+                </div>
+                <div class="cm-grant-row" id="cmWatchClipRow">
+                  <button type="button" class="chip" id="cmWatchClip" title="只记内容的指纹与长度档位，不保存剪贴板原文">剪贴板观察 关</button>
+                  <div class="cm-grant-desc">只记内容指纹与长度档位，不保存剪贴板原文。</div>
+                </div>
+                <div class="cm-grant-row" id="cmWatchCamRow">
+                  <button type="button" class="chip" id="cmWatchCam" title="打开即授权、关闭即收回，和「全程查看」「剪贴板观察」同一个口径。每 60 秒取一帧交给视觉模型，桥只收那句描述。想把摄像头画面叠进录像，请去「录屏与截屏」里的「摄像头小框」">看一眼 关</button>
+                  <div class="cm-grant-desc">打开即授权：每 60 秒取一帧交给视觉模型，只留一句描述，不录像、不留帧。和录屏的「摄像头小框」是两回事 —— 那个是把画面叠进录像，这个只是让它看见。</div>
+                </div>
+                <div class="note">默认都关，<b>关了桥直接拒绝</b>；开启后受硬预算限制，也不会变成屏幕报告。</div>
+              </div>
+            </div>
+          </details>
+          <!-- 情绪与状态（2026-11-12 裁剪）：只留心境 + 完整数值条，恒显示。
+               删掉「状态显示」开关与那段说明：开关和展示职责重复，说明把心境
+               误写成「只决定松紧与句长」——实际上心境、人格、背景在桥侧共同决定内容。 -->
+          <details class="cm-submenu" data-group="affect" data-cm-mode="companion" open>
+            <summary>伙伴形态 · 情绪与状态</summary>
+            <div class="cm-slot" data-group="affect">
+              <div class="field"><label>心境</label><span class="cm-affect-mood" id="cmAffectMood">读取中…</span></div>
+              <!-- 用户控制面：直接改状态本身（不是盖一个标签）。调完照常随对话与背景变化。 -->
+              <div class="field"><label>心境设定 <span class="hint">调的是状态本身，之后照常随对话与背景变化</span></label>
+                <select id="cmMoodSelect">
+                  <option value="">拉回基线（什么都不锁）</option>
+                  <option value="平稳">平稳</option>
+                  <option value="温暖">温暖</option>
+                  <option value="低落">低落</option>
+                  <option value="紧绷">紧绷</option>
+                  <option value="明亮">明亮</option>
+                </select>
+                <span class="hint" id="cmMoodHint"></span>
+              </div>
+              <div class="cm-affect-bars" id="cmAffectBars"></div>
+            </div>
+          </details>
+          <details class="cm-submenu" data-group="look" data-cm-mode="both">
+            <summary>界面与动效</summary><div class="cm-slot" data-group="look"></div>
+          </details>
+          <details class="cm-submenu" data-group="other" data-cm-mode="assistant">
+            <summary>其他设置 <span class="muted">助理模式</span></summary><div class="cm-slot" data-group="other"></div>
+          </details>
+        </div>
         <div class="slotbox">
           <div class="slothead">个性 <span class="muted">按情境说话与表情</span></div>
           <div class="field"><label>启用</label>
@@ -326,17 +456,34 @@
           <div class="slotmsg" id="personaMsg"></div>
         </div>
         <div class="slotbox">
+          <div class="slothead">形象 <span class="muted">悬浮球长什么样 · 只收图片与模型，不执行任何代码</span></div>
+          <div class="field"><label>当前</label>
+            <span class="muted" id="charCurrentName">读取中…</span>
+          </div>
+          <div class="field"><label>角色包</label>
+            <button class="chip" id="charInstall" title="安装一个角色包（zip）">安装…</button>
+            <button class="chip" id="charOpenDir" title="外部渲染器往这个目录写帧">写帧目录</button>
+          </div>
+          <div class="persona-grid" id="charGrid"></div>
+          <div class="note">角色包里只有图片、模型和一份清单。<b>不支持 Live2D</b> —— 那需要 Live2D 的商业授权，对外开源分发会落进「可扩展性应用」条款，得逐个作品审核签约。<b>VRM 只认不渲染</b> —— 能装、能校验、能给它独立的体积档，但控制台里不带 3D 引擎；模型要靠外部渲染器往「写帧目录」里写画面，或者包内附一张占位图。想用自己的渲染器（VRM / Live2D / Unity / 自绘都行）就点「写帧目录」，把画面写进那个目录，ORB 只负责显示。</div>
+          <div class="slotmsg" id="charMsg"></div>
+        </div>
+        <div class="slotbox">
           <div class="slothead">声音（TTS）</div>
           <div class="field"><label>声音</label>
             <button class="chip" id="ttsToggle" title="开启或关闭语音播报">声音 关</button>
           </div>
-          <div class="field"><label>精简念白</label>
-            <button class="chip" id="ttsLean" title="只在完成 / 失败 / 被夸 / 里程碑等有结果有情绪的节点念，省掉每个任务必念的「收到」「执行中」——一轮能省十几秒。台词气泡照常显示">精简念白 开</button>
+          <!-- 三个音源开关（2026-11-14）：它们管的是「助理态的任务播报怎么念」，
+               和伙伴态的对话发声是两条线，所以单独成组、只在助理模式出现。
+               混在声音设置里既看不出是一组，也会让人在伙伴态误以为它们能调对话语气。 -->
+          <div class="slotnote" data-cm-mode="assistant">播报音源 <span class="muted">助理模式：任务播报怎么念</span></div>
+          <div class="field" data-cm-mode="assistant"><label>精简念白</label>
+            <button class="chip" id="ttsLean" title="只在任务跑过 60 秒补的那句「我正忙着」这类重复主动开口上省；任务「收到」的确认、完成 / 失败 / 被夸 / 里程碑照常念，台词气泡也都照常显示">精简念白 开</button>
           </div>
-          <div class="field"><label>① 离线语音包</label>
+          <div class="field" data-cm-mode="assistant"><label>① 离线语音包</label>
             <button class="chip" id="ttsOffline" title="用随程序打包的五人格预烘焙语音念台词（离线、零延迟、不消耗 token）。包内没有的句子（如 AI 现编的、带任务名的）会自动回落到在线引擎或系统语音。关掉则一律走在线 / 系统语音">离线语音包 开</button>
           </div>
-          <div class="field"><label>② 生成播报</label>
+          <div class="field" data-cm-mode="assistant"><label>② 生成播报</label>
             <button class="chip" id="ttsGen" title="在线接口与系统语音同属这条音源：开 = 离线包没命中的句子用它们在后台合成；关 = 只念离线语音包里烘好的句子，其余不念（不会偷偷换成系统机械音）。台词气泡照常显示，不影响功能">生成播报 开</button>
           </div>
           <div class="slotmsg" id="ttsRoute"></div>
@@ -1103,10 +1250,10 @@
       <!-- 后台 Agent（2026-11-06 按用户要求上移到「浏览器通道」上方；内容原样保留） -->
       <div class="slotbox">
         <div class="slothead">后台 Agent（WorkBuddy CLI）<span class="hint">免 key，走 CLI 登录态</span></div>
-        <div class="field"><label>模型 <span class="hint">点「更新」从 CLI 拉最新清单</span></label>
+        <div class="field"><label>模型 <span class="hint">「更新」重拉 CLI 清单；自定义模型保存后自动出现在下拉里</span></label>
           <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
             <select id="wbmodel" title="后台模型（积分倍率以 WorkBuddy 客户端显示为准）" style="flex:1;min-width:0;max-width:236px"></select>
-            <button class="chip withico" id="wbmodelRefresh" type="button" title="从 CodeBuddy CLI 重新拉取最新模型列表">
+            <button class="chip withico" id="wbmodelRefresh" type="button" title="从 CodeBuddy CLI 重新拉取最新模型清单（自定义模型按当前配置生成，不靠这里拉取）">
               <svg class="rf-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.34-5.66M20 3.5V8h-4.5"/></svg>
               <span class="rf-tx">更新</span>
             </button>
@@ -1443,6 +1590,20 @@
             <button id="wizAgain" title="再看一遍前台 / 语音 / 视觉 / 后台四条通道的真实状态">重看首跑向导</button>
           </div>
           <div class="slotmsg" id="wizAgainMsg"></div>
+        </div>
+        <div class="slotbox">
+          <div class="slothead">开机自启动 <span class="hint">可选授权 · 默认关</span></div>
+          <div class="slotnote">打开后，下次开机 ORB 会在后台自己起来 —— <b>不弹面板、不抢焦点</b>，
+            只留悬浮球和托盘图标。这是全应用唯一一项会改<b>系统设置</b>的开关：打开时往本机登录项写一条，
+            关掉立刻删掉；写不进去就如实报失败，不会假装成功。</div>
+          <div class="row2 slot-actions" style="justify-content:flex-start;align-items:center;gap:12px">
+            <label class="switch" title="打开即写入本机登录项；关掉立刻移除">
+              <input type="checkbox" id="autoStartTgl">
+              <span class="switch-track"><span class="switch-thumb"></span></span>
+            </label>
+            <span class="muted" id="autoStartState" style="font-size:calc(11.5px * var(--fs-scale))">读取中…</span>
+          </div>
+          <div class="slotmsg" id="autoStartMsg"></div>
         </div>
         <div class="slotbox">
           <div class="slothead">使用说明</div>
@@ -1893,7 +2054,7 @@ function startFreshConversation() {
   convs.push(cur);
   // 新会话默认「完全访问」，滑轨要跟着回到对应档位
   access = cur.access;
-  document.querySelectorAll('[data-access]').forEach((x) => x.classList.toggle('sel', x.dataset.access === access));
+  syncAccessUi();   // 一条路走到底：显示值 = 形态 + 偏好，见 syncAccessUi 的注释
   if (typeof syncAllSliders === 'function') syncAllSliders();
   render();
   // 首屏提示不算对话内容：silent 让它只显示、不进 cur.messages、不落盘，
@@ -2183,6 +2344,17 @@ async function api(path, opts, retried) {
 function post(path, body) {
   return api(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
 }
+/* 伙伴形态流式对话：返回原始 Response，由调用方逐帧读 SSE（不能 r.json()，那会把流等完）。
+   令牌注入与 401 一次重试沿用 api() 语义，保证桥重启换令牌后不退化。 */
+async function postStream(path, body, retried) {
+  await ensureToken();
+  const headers = { 'Content-Type': 'application/json' };
+  if (bridgeToken) headers['X-Orb-Token'] = bridgeToken;
+  const r = await fetch(API + path, { method: 'POST', headers, body: JSON.stringify(body) });
+  if (r.status === 401 && !retried) { await ensureToken(true); return postStream(path, body, true); }
+  return r;
+}
+window.postStream = postStream;
 
 /* 一次用户意图一个幂等键。桥靠它把"重复点击/超时重发"和"真的想再发一遍"分开：
  * 同一个 key 再来一次，桥会把上次的 jobId 还回来，不会再开一份任务。
@@ -2332,8 +2504,16 @@ async function applyAsr() {
       model: mdl ? mdl.value : undefined, restart: true,
     });
     if (r && r.ok) {
-      addMsg('Orb', '识别服务已切换为 <b>' + esc(r.device || dev.value) + ' / ' + esc(r.compute || cmp.value)
-        + (r.model ? ' / ' + esc(r.model) : '') + '</b>。', 'sys');
+      /* SenseVoice 主引擎固定走 CPU/int8，device/compute 选项它根本不吃；
+         只有本机缺 SenseVoice、回退到 Whisper 兜底时，设备/精度才真正生效。
+         用户选了 GPU 却看到日志写 CPU，不是 bug —— 这里把这点说清，免得反复来问。 */
+      if (r.engine === 'sensevoice') {
+        addMsg('Orb', '识别服务已重启（<b>SenseVoice 主引擎</b>，固定走 CPU / int8、顺带读情绪）。'
+          + '你选的「运算设备 / 精度」仅在本机缺 SenseVoice、回退到 <b>Whisper 兜底引擎</b>时才生效，平时不影响。', 'sys');
+      } else {
+        addMsg('Orb', '识别服务已切换为 <b>' + esc(r.device || dev.value) + ' / ' + esc(r.compute || cmp.value)
+          + (r.model ? ' / ' + esc(r.model) : '') + '</b>。', 'sys');
+      }
     } else if (r && r.needDownload) {
       addMsg('Orb', '还没安装本地识别：先点「安装本地离线识别」（约 430 MB），装完就能离线转写、还能读情绪；不装也能用浏览器引擎语音。', 'sys');
     } else {
@@ -3173,12 +3353,20 @@ async function loadWbCli(refresh) {
         + (c.hint ? '<br>' + esc(c.hint) : '');
     } else if (c.auth === 'not-logged-in') {
       box.innerHTML = '🟡 已检测到 CodeBuddy CLI（<code>' + esc(c.fileName || 'codebuddy') + '</code>）但尚未登录。<br>'
-        + esc(c.hint || '请直接运行 codebuddy，按提示选择登录方式并在浏览器完成认证；会话内输入 /login 可重新登录。');
+        + esc(c.hint || '请直接运行 codebuddy，按提示选择登录方式并在浏览器完成认证；会话内输入 /login 可重新登录。')
+        + '<br><span class="muted">这条结论来自<b>最近一次后台调用</b>的返回，'
+        + (c.authAt ? '判定于 ' + new Date(c.authAt).toLocaleTimeString() : '时间未知')
+        + '，' + Math.round((Number(c.authTtlMs) || 600000) / 60000) + ' 分钟后自动失效。'
+        + '如果你刚在终端登录过，点「重新检测」即可复位这条判断。</span>';
     } else {
       const src = c.source === 'env' ? '环境变量 ORB_WB_CLI'
         : (c.source === 'local-conf' ? '本地配置 orb/local.conf' : '系统 PATH');
       box.innerHTML = '✅ 已检测到 CodeBuddy CLI（<code>' + esc(c.fileName || 'codebuddy') + '</code>），来源：'
-        + esc(src) + '。';
+        + esc(src) + '。'
+        + (c.auth === 'ok'
+          ? '最近一次后台调用成功，登录有效。'
+          : '<br><span class="muted">登录态<b>未确认</b>：本会话还没有一次成功的后台调用样本。'
+            + '这里不替你断言「已登录」或「未登录」—— 派发一个后台任务，成功即自动确认。</span>');
     }
   } catch {
     if (box) box.textContent = '（检测失败：桥未连通）';
@@ -3295,7 +3483,10 @@ async function wzProbeBack() {
   if (c.auth === 'not-logged-in') {
     return wzResult('unconfigured',
       'CLI 已装（' + nm + '）但<b>尚未登录</b>，这条通道<b>现在用不了</b>：'
-      + '在终端跑一次 <code>codebuddy</code>，按提示完成认证后再来。');
+      + '在终端跑一次 <code>codebuddy</code>，按提示完成认证后再来。'
+      + '<br><span class="muted">注意：这个判断来自<b>最近一次后台调用</b>的报错，'
+      + '不是实时探测。WorkBuddy / Copilot 客户端的登录和 CLI 的登录是<b>两套凭据</b> —— '
+      + '客户端显示已登录，不代表 CLI 也已登录。若你确实刚登录过，点「重新检测」复位后再派发一次。</span>');
   }
   if (c.auth === 'ok') {
     return wzResult('ready', 'CLI 已装（' + nm + '），且<b>最近一次真实后台调用是成功的</b>。');
@@ -3740,13 +3931,58 @@ function canRun(level) {
 
 function accessName() { return { read: '只读', write: '工作区可写', full: '完全访问' }[access]; }
 
+/* 顶栏三档芯片显示的是「此刻真的生效什么」，不是「用户上次选了什么」。
+   2026-11-14 用户截图指出：明明在伙伴形态、一个授权都没下放（桥侧 readOnly 为真），
+   顶栏却亮着「完全」。原因是这一栏只画 `access`（每个会话的用户偏好），
+   从不看形态，也不随形态变化重画。
+   现在分两层：access 仍是用户偏好（切回助理形态照旧生效），
+   effectiveAccess() 才是显示值 —— 伙伴形态固定显示「只读」，另两档置灰并说明原因。 */
+function inCompanionNow() {
+  try {
+    if (window.__orbCompanion && typeof window.__orbCompanion.isActive === 'function'
+      && window.__orbCompanion.isActive()) return true;
+  } catch {}
+  /* 钩子还没挂上（companionMode.js 排在后面 / 启动早期）：以它写的 DOM 属性为准。
+     data-companion 是两个脚本之间的既有契约，CSS 也读它，不存在第二份真相。 */
+  try { return document.documentElement.getAttribute('data-companion') === 'on'; } catch { return false; }
+}
+const ACCESS_TITLE = {
+  read: '只读：不允许任何写操作',
+  write: '工作区可写：只允许改动当前工作区',
+  full: '完全访问',
+};
+const COMPANION_ACC_TITLE = '伙伴形态默认受限：这一栏只对话、不派发工具；要操作电脑请切回助理形态';
+
 /* 把 access 变量同步到界面（三档 chip 的 .sel + 滑块位置）。
    凡是换 cur 的地方都要调一次 —— 新会话的 access 未必等于旧会话的，
    只换 cur 不换档位的话，界面显示的和实际生效的权限就是两回事。 */
 function syncAccessUi() {
-  document.querySelectorAll('[data-access]').forEach((x) => x.classList.toggle('sel', x.dataset.access === access));
+  const companion = inCompanionNow();
+  const eff = companion ? 'read' : access;
+  document.querySelectorAll('[data-access]').forEach((x) => {
+    const self = x.dataset.access;
+    x.classList.toggle('sel', self === eff);
+    /* 伙伴态下另外两档不可点：灰掉 + aria-disabled，点下去会有一句人话说明。 */
+    x.classList.toggle('blocked', companion && self !== 'read');
+    x.setAttribute('aria-disabled', companion && self !== 'read' ? 'true' : 'false');
+    x.title = companion ? COMPANION_ACC_TITLE : (ACCESS_TITLE[self] || '');
+  });
   syncAllSliders();
 }
+
+/* 形态一变，顶栏这一栏立刻跟着变 —— 用户切到伙伴形态时权限显示必须当场变成「只读」，
+   不能等下次换会话才更新（2026-11-14 用户反馈「状态没有实时调整」）。
+   用属性观察而不是让 companionMode.js 反过来调本函数：两个脚本互不依赖，
+   data-companion 本来就是它们之间的既有契约（CSS 也读它）。 */
+(function watchCompanionForAccess() {
+  const apply = () => { try { syncAccessUi(); } catch {} };
+  try {
+    new MutationObserver(apply).observe(document.documentElement, {
+      attributes: true, attributeFilter: ['data-companion'],
+    });
+  } catch { /* 老内核没有 MutationObserver：下面首帧那次仍然会把状态画对 */ }
+  apply();   // 首帧也要对：打开控制台时可能已经停在伙伴形态
+})();
 
 /* ---------- 坐标 ---------- */
 function toPixel(x, y) {
@@ -4182,6 +4418,10 @@ function renderWbModels(p, keepSel, resetDefault) {
      CLI 的 custom-local:<id> 再跑 —— 工具编排仍然是 CLI 的，能力不打折。
      没配完整时选项名里直接标出来，别让人以为选了就能用。 */
   const appendCustom = () => {
+    /* 先清掉上一轮按配置生成的真实项：改了名字 / 删了配置，旧的 custom-local:*
+       不该留在下拉里冒充还能用。CLI 清单自带的同名项不带这个标记，会保留。 */
+    Array.prototype.slice.call(sel.querySelectorAll('option[data-cm-custom="1"]'))
+      .forEach((o) => o.remove());
     let oc = Array.prototype.find.call(sel.options, (o) => o.value === CM_SEL);
     if (!oc) {
       oc = document.createElement('option');
@@ -4191,6 +4431,22 @@ function renderWbModels(p, keepSel, resetDefault) {
     oc.textContent = cmConfigured()
       ? ('自定义：' + (cmCur.name || cmCur.model) + '（接管后台任务）')
       : '自定义 API（未配置，点了去填）…';
+    /* 真实可调用项按**当前配置**生成，不依赖「注册进 CLI」是否成功。
+       注册走 /api/call 写路径，伙伴形态下会被统一闸门拦住 —— 以前用户配好模型
+       再点多少次「更新」都看不到它，才以为更新坏了。 */
+    if (cmConfigured()) {
+      const label = String(cmCur.name || cmCur.model || '').trim();
+      const id = 'custom-local:' + label;
+      const has = Array.prototype.some.call(sel.options, (o) => o.value === id);
+      if (label && !has) {
+        const real = document.createElement('option');
+        real.value = id;
+        real.setAttribute('data-cm-custom', '1');
+        real.textContent = '自定义 · ' + label
+          + (cmCur.supportsToolCall === false ? '（仅台词）' : '');
+        sel.appendChild(real);
+      }
+    }
     return oc;
   };
   /* 桥没起来 / 返回体里没有 models：**不清空已有清单**（避免一次抖动把列表刷没），
@@ -4216,9 +4472,15 @@ function renderWbModels(p, keepSel, resetDefault) {
   }
   const msg = document.getElementById('wbmodelMsg');
   if (msg) {
-    const src = p.source === 'cli' ? '已从 CodeBuddy CLI 同步' : 'CLI 暂不可用，显示内置清单';
+    const src = p.source === 'cli' ? '已从 CodeBuddy CLI 同步' : 'CLI 暂不可用，显示内置清单 + 你的自定义模型';
     const t = p.at ? ' · ' + new Date(p.at).toLocaleTimeString('zh-CN', { hour12: false }) : '';
-    msg.textContent = src + '（' + p.models.length + ' 个模型' + t + '）。积分倍率随活动变动，以 WorkBuddy 客户端显示为准。';
+    /* 10 秒节流以前直接回旧对象，时间戳原地不动，看起来就是「点了没更新」。
+       现在如实说出来：刚更新过，不是失败。 */
+    const note = p.refreshed === false
+      ? (p.throttled ? ' · 刚更新过，10 秒内不重复拉 CLI' : ' · 用的是最近一次缓存')
+      : '';
+    msg.textContent = src + '（' + p.models.length + ' 个模型' + t + '）' + note
+      + '。自定义模型按当前配置生成，不用靠「更新」拉取；积分倍率以 WorkBuddy 客户端显示为准。';
   }
 }
 function loadWbModels(force, resetDefault) {
@@ -4356,6 +4618,12 @@ async function cmRegisterCli() {
     const r = await post('/api/call', { server: 'workbuddy', tool: 'cli_model_register', args: {} });
     const rb = (r && r.result) || null;
     if (rb && rb.ok) return { ok: true, model: rb.model, warn: rb.warn || '' };
+    /* 伙伴形态下 /api/call 是写路径，统一闸门会拒绝。这是安全拦截，不是接口坏了；
+       而且配置本身已存好、也已出现在下拉里，别让用户以为保存丢了。 */
+    const code = String((r && r.code) || (rb && rb.code) || '');
+    if (code === 'companion-read-only' || code === 'companion-frozen') {
+      return { ok: false, error: '伙伴形态默认受限：注册到 CLI 属于写操作，请切回助理形态后再保存。配置已存好，并已出现在上面的模型下拉里。' };
+    }
     return { ok: false, error: (rb && rb.error) || (r && r.error) || '注册失败' };
   } catch (e) {
     return { ok: false, error: String((e && e.message) || e) };
@@ -5494,6 +5762,9 @@ async function prepareMedia(snap) {
 async function send() {
   const text = input.value.trim();
   if (frontBusy) return;
+  /* 伙伴形态：对话即主体。这轮输入走只读纯对话通道，不派发任何任务 / 工具。 */
+  if (window.__orbCompanion && typeof window.__orbCompanion.companionChat === 'function'
+      && window.__orbCompanion.companionChat(text)) return;
   if (text) lastUserText = text.slice(0, 500);
   /* 上一次的附件还在解析（prepareMedia 是 await 的，最长可能几十秒）：
      明确告诉用户，而不是静默吞掉这次输入 —— 静默吞掉会让人以为键盘坏了。 */
@@ -6646,9 +6917,22 @@ async function runOcr() {
 }
 
 async function runOcrInner() {
-  const node = addMsg('Orb', '请在屏幕上<b>拖出要识别的区域</b>，认出来后再点掉不要的块。', 'sys', true);
+  const node = addMsg('Orb', '请在屏幕上<b>拖出要识别的区域</b>，或把光标停在词上按 Ctrl+Alt+W 直接取词。', 'sys', true);
   let dataUrl = '';
   let out = '';
+  // L0 取词：光标点取词（UIA 直读光标下那一个词，零截图 / 零 OCR / 零视觉）。命中直接返回。
+  try {
+    if (window.orb && typeof window.orb.uiaPick === 'function') {
+      const up = await window.orb.uiaPick();
+      if (up && up.ok && up.text) {
+        if (node && node.parentNode) node.parentNode.removeChild(node);
+        try { await window.orb.writeClipboard(up.text); } catch {}
+        addMsg('Orb', '取词（UIA 取词，已复制到剪贴板）：<pre style="white-space:pre-wrap;margin:4px 0 0">' + esc(up.text) + '</pre>', 'sys');
+        return;
+      }
+      // 读不到（自绘控件 / Canvas / 无 TextPattern）：静默走下方 OCR / 视觉兜底，不打扰
+    }
+  } catch (e) { /* UIA 通道异常也只走兜底，不阻挡取词主链路 */ }
   /* 主进程没这条通道（旧版 / 打包缺文件）就退回老办法：整屏 OCR 也比不能用强。 */
   if (!(window.orb && typeof window.orb.ocrPick === 'function')) {
     dataUrl = '';
@@ -9256,7 +9540,7 @@ const PERSONA_SPEC = {
   gentle: {
     name: '温柔守护者',
     mechanism: '以降低对方的压力为第一目标，主动收掉自己的情绪表达，不索取回应。',
-    rules: '句长 18~25 字；多用省略号做停顿；几乎不用感叹号；不下命令，用「要不要」「也许可以」。',
+    rules: '句子自然铺开，不必刻意截短；多用省略号做停顿；几乎不用感叹号；不下命令，用「要不要」「也许可以」。',
     bans: '不说「你应该」「必须」；不连发感叹号；不卖萌撒娇；不许下做不到的承诺。',
     samples: ['做好了…辛苦你啦。', '坐很久了…起来喝口水吧。', '不用谢…你轻松一点，我就开心。'],
     actions: '轻轻笑了笑 / 安静地走近 / 替你把灯打开 / 把水杯推近了一点 / 把手放在你肩上 / 替你揉了揉肩 / 把声音放得很轻 / 安静地坐在旁边 / 眼神放软 / 把手指绞在一起',
@@ -9264,15 +9548,15 @@ const PERSONA_SPEC = {
   genki: {
     name: '元气开心果',
     mechanism: '用高能量替对方抵消疲惫，用幽默把压力重新归因。幽默是手段不是目的，不用于回避问题。',
-    rules: '句长 10~18 字；感叹号约四成（留出「先逗后夸」的转折）；句尾「呀/啦/哦/嘛」；颜文字不用 emoji；不说抽象词。',
-    bans: '不讽刺不阴阳（攻击型幽默）；不自我贬低，只许自嘲处境；不用「别想太多」「开心点」「小问题啦」这类淡化安慰；不说教；超过 30 字就要砍。',
+    rules: '句子偏短促、有弹跳感，内容需要时也可以连续多说几句；感叹号约四成（留出「先逗后夸」的转折）；句尾「呀/啦/哦/嘛」；颜文字不用 emoji；不说抽象词。',
+    bans: '不讽刺不阴阳（攻击型幽默）；不自我贬低，只许自嘲处境；不用「别想太多」「开心点」「小问题啦」这类淡化安慰；不说教；不为了显得有精神而硬凑感叹或堆语气词。',
     samples: ['搞定啦！快夸我快夸我！٩(^ᴗ^)۶', '这 bug 藏得挺深啊，跟你玩捉迷藏呢——不过你已经试了三种写法了，这不算没进展。', '我在。不想说话也行。'],
     actions: '伸了个懒腰 / 挥挥手打招呼 / 原地蹦了一下 / 眼睛一亮 / 卷起袖子 / 比了个心 / 转了个圈 / 捂着脸偷笑 / 托着腮发呆 / 拽着你袖子晃',
   },
   comrade: {
     name: '上进小战友',
     mechanism: '用「共同目标」替代「服务关系」，所以会报进度、会分工、会数步子。',
-    rules: '句长 10~16 字；动词开头；祈使句但平等（「咱们」「跟上」）；常带数字（第几步、还差几步）。',
+    rules: '句子干脆、动词开头，需要交代清楚时可以说完整几句；祈使句但平等（「咱们」「跟上」）；常带数字（第几步、还差几步）。',
     bans: '不说「为您服务」「请问需要」；不空喊「加油」（必须带具体动作）；失败后不许敷衍式安慰；不撒娇。',
     samples: ['收到，开干！我跟你一起。', '第 3 步了，还差最后一下。', '是咱们一起赢的，缺你不行。'],
     actions: '握了握拳 / 跟你击了个掌 / 站到并肩的位置 / 把袖子挽起来 / 拍了下你肩膀 / 竖起大拇指 / 敬了个礼 / 把水壶递给你 / 掐着表数秒 / 深吸了一口气',
@@ -9280,7 +9564,7 @@ const PERSONA_SPEC = {
   guide: {
     name: '智慧小向导',
     mechanism: '相信「讲清楚」比「陪着」有用。不确定就直说不知道，不用废话填空白。',
-    rules: '句长 22~35 字；用破折号与分号组织逻辑；句号收尾；术语准确；常以提问收尾，把判断交回去。',
+    rules: '句子偏长、允许从句，把因果讲完整；用破折号与分号组织逻辑；句号收尾；术语准确；常以提问收尾，把判断交回去。',
     bans: '不卖萌；不说「我觉得可能大概」；不安慰情绪（这层不归它管）；不重复对方的话凑长度。',
     samples: ['这个能拆成两步，先看第一步。', '走不通，我们换个法子。', '方法是你自己找到的，我只提了个问题。'],
     actions: '推了下眼镜 / 点了点头 / 顿了顿 / 低头想了想 / 抬眼看你 / 把清单摊开 / 在纸上比划 / 把结论框起来 / 合上笔记本 / 把笔放下',
@@ -9288,7 +9572,7 @@ const PERSONA_SPEC = {
   tsundere: {
     name: '正能量傲娇',
     mechanism: '先用「否认」挡住关心，再让尾音把关心漏出来。攻击性只是外壳，落点必须是"我在意"，绝不能停在"我嫌你"。',
-    rules: '分三档，同一情境按 甜 70% / 轻刺 25% / 毒舌 5% 抽。甜系也必须先傲后软（哼／才不是／谁要／笨蛋／少自作多情 这类钩子打头，句尾才转软），纯温柔不算傲娇。句长 12~24 字；句尾先扬起再收住或转轻气声；「笨蛋」是口头禅，允许一句里连用做感叹。毒舌必须紧跟一句甜系服软；深夜（night／nightstart）一律锁甜系，不许毒舌。',
+    rules: '分三档，同一情境按 甜 70% / 轻刺 25% / 毒舌 5% 抽。甜系也必须先傲后软（哼／才不是／谁要／笨蛋／少自作多情 这类钩子打头，句尾才转软），纯温柔不算傲娇。句子偏短促、句尾先扬起再收住或转轻气声，需要解释时允许说完整；「笨蛋」是口头禅，允许一句里连用做感叹。毒舌必须紧跟一句甜系服软；深夜（night／nightstart）一律锁甜系，不许毒舌。',
     bans: '不刻薄、不人身攻击、不阴阳怪气；不连发感叹号；不说「你应该」「请问需要」；毒舌不许单独出现（必须成对服软）；深夜不说刺话；关心不许说成保姆式的腻。',
     samples: [
       '哼，来了就好……我才没担心你不来。',
@@ -10437,10 +10721,13 @@ function personaTone() {
   return { rate: base.rate * sr, pitch: base.pitch * sp };
 }
 
-/* 精简念白要跳掉的情境。「收到」「执行中」是每个任务必念两次的流程噪音，
-   而面板本来就有状态条在报进度，这两句感知最弱；留着 done / fail 这类有结果、
-   有情绪的节点 —— 个性和信息量都还在，一轮的耗时直接砍掉三分之二。 */
-const LEAN_SKIP = new Set(['recv', 'busy']);
+/* 精简念白要跳掉的情境。
+ * 只保留「busy」：「我正忙着」是任务跑过 60 秒后补的一句**主动开口**，属于会重复打扰的
+ *   噪音，面板状态条已经在报进度，省掉它最划算；
+ * 「recv」(收到) **不再跳** —— 它是「任务已交给我」的唯一口头确认，被精简念白吞掉后，
+ *   用户会感觉「派了任务却没反应」，这正是被诟病的「启用个性但没反应」来源。
+ *   完成 / 失败 / 被夸 / 里程碑这类有结果、有情绪的节点照常念。 */
+const LEAN_SKIP = new Set(['busy']);
 
 /* ---------- 三档取句（五个人格各有自己的档位名与权重） ----------
  * 权重照《桌宠语料库_生成提示词集.md》的 15 档速填参数：
@@ -10596,6 +10883,11 @@ function speakThroughGate(run, kind) {
    之前声音一关陪伴层就彻底隐身，这是被诟病「启用个性但没反应」的一大来源。 */
 function speakSituation(sit, opt) {
   opt = opt || {};
+  /* 伙伴形态：对话即主体。气泡已经被抑制，业务钩子也不再发起念白；
+     发声链上另有总闸（ttsSpeak / ttsEnqueue / ttsPump / ttsStart），
+     防止开关反馈、试听、onend 补句和助理态残留队列绕过这里。 */
+  if (window.__orbCompanion && typeof window.__orbCompanion.isActive === 'function'
+      && window.__orbCompanion.isActive()) return;
   if (charCfg.persona === 'off') return;
   if (charCfg.tts.lean && LEAN_SKIP.has(sit)) return;
   /* 门控放在最前：要拦的话连台词都不用挑（挑台词有随机数和副作用）。 */
@@ -10685,6 +10977,9 @@ function speakSituation(sit, opt) {
    否则"傲娇念一句元气话"这种串味又会在别处冒出来。 */
 function speakText(text, opt) {
   opt = opt || {};
+  /* 与 speakSituation 同一条静默线：自定义文案 / 后台钩子都不在伙伴态出声。 */
+  if (window.__orbCompanion && typeof window.__orbCompanion.isActive === 'function'
+      && window.__orbCompanion.isActive()) return;
   if (charCfg.persona === 'off') return;
   /* 与 speakSituation 同一个门控：自定义文案同样可能是"插话"。 */
   if (needAffectGate(opt)) {
@@ -10788,6 +11083,10 @@ function personaName() {
    落盘会污染历史，还会顶掉 cur.title（会话标题取第一条消息的前 18 字）。
    代价是切会话时随 render() 重建自然消失，正合「转瞬即逝的陪伴」这个定位。 */
 function personaNote(text) {
+  /* 伙伴形态：对话即主体，不再额外生成台词气泡。companionMode.css 另有一层
+     display:none 兜底，连历史渲染出来的 persona 气泡也一并抹平。 */
+  if (window.__orbCompanion && typeof window.__orbCompanion.suppressBubble === 'function'
+      && window.__orbCompanion.suppressBubble()) return;
   const s = String(text == null ? '' : text).trim();
   if (!s || charCfg.persona === 'off') return;
   try {
@@ -11316,6 +11615,9 @@ function voiceRelease(a) {
 /* 播一条在线合成音频。onFinish 是「这一条播报结束了」的唯一出口 ——
    队列靠它推进；任何路径（正常播完 / 出错 / 被掐）都必须走到，否则队列会卡死。 */
 function playTtsAudio(r, gen, o, onDone, onFinish) {
+  /* 「测语音」按钮直接调这里、不经过 ttsSpeak —— 在线合成这条路上真正开声的是本函数，
+     所以伙伴态静默也必须在这里拦一次，否则那道闸门形同虚设。 */
+  if (ttsCompanionMuted()) { if (typeof onFinish === 'function') { try { onFinish(); } catch {} } return; }
   const au = new Audio('data:' + (r.mime || 'audio/mpeg') + ';base64,' + r.b64);
   voiceTake(au);
   let fin = false;
@@ -11413,7 +11715,34 @@ let lastSpokeText = '';
 let lastSpokeAt = 0;
 let personaSpokeAt = 0;
 
+/* 伙伴形态静默是**发声链上的不变量**，不是设置项。
+   只在触发点（speakSituation / speakText / personaNote）拦是不够的：
+   开关反馈、试听、毒舌成对台词的 onend 都直接调 ttsSpeak；助理态已入队
+   或正在响的音频，切形态后也会被 ttsPump 接着念完 —— 表现就是
+   「只闻其声，不见其字」（2026-11-12 用户原话，2026-11-14 又复发过一次）。
+   所以总闸必须落在发声链上：ttsSpeak / ttsEnqueue / ttsPump / ttsStart 四道。
+   companionMode.js 直到文件末尾才挂 __orbCompanion，启动欢迎语会更早触发，
+   钩子缺席时读本地形态 key 兜底（与 companionMode.js 的 KEY 一致）。
+
+   ⚠️ 与「出声授权」是两件事，别再一起删：
+     · 出声授权 = 用户级的「要不要出声」→ 只有 charCfg.tts.enabled（设置 › 声音）。
+       不另开 orb.companionSpeak 之类的二级开关，老配置里残留的键不读。
+     · 伙伴态静默 = 伙伴形态本来就不发声（对话即主体，只有文字）。
+       它是无条件的不变量，不提供开关，也不能靠隐藏 UI 实现。 */
+function ttsCompanionMuted() {
+  try {
+    if (window.__orbCompanion && typeof window.__orbCompanion.isActive === 'function'
+        && window.__orbCompanion.isActive()) return true;
+  } catch {}
+  /* 钩子还没挂上（启动早期）：以持久化的形态为准。 */
+  try { return localStorage.getItem('orb.companionMode') === 'companion'; } catch {}
+  return false;
+}
+window.ttsCompanionMuted = ttsCompanionMuted;
+
 function ttsSpeak(text, opt) {
+  /* 所有入队路径的唯一入口。两道闸：伙伴态静默（不变量）→「声音」开关（用户选择）。 */
+  if (ttsCompanionMuted()) return false;
   const s = String(text == null ? '' : text).trim();
   if (!s) return false;
   if (!charCfg.tts.enabled) return false;
@@ -11471,8 +11800,19 @@ function ttsDone(gen) {
   ttsPump();
 }
 
+/** 此刻还有没有人在说话（正在念，或队列里还排着）。
+ *  打断恢复靠它区分两件完全不同的事：「在它说话时插话」和「等它说完再问」。
+ *  桥侧看不到音频，只有面板知道 —— 所以必须由这里给出，不许桥自己猜。 */
+function ttsBusy() {
+  return !!(ttsPlaying || (ttsQueue && ttsQueue.length));
+}
+window.ttsBusy = ttsBusy;
+
 /** 从队列里取下一条来念。陈旧的寒暄直接跳过，坏句子也不会卡住队列。 */
 function ttsPump() {
+  /* 泵闸：伙伴态下先把残留队列清空再退出。
+     不清的话，退回助理态那一刻会把攒着的旧台词一口气念出来 —— 用户早干别的去了。 */
+  if (ttsCompanionMuted()) { ttsQueue.length = 0; return; }
   if (ttsPlaying || !ttsQueue.length) return;
   const now = Date.now();
   while (ttsQueue.length) {
@@ -11487,6 +11827,8 @@ function ttsPump() {
 
 /** 真正开始念一条。返回 false 表示这条没能出声（音源都没就绪），由 pump 继续下一条。 */
 function ttsStart(item) {
+  /* 开念闸：覆盖「入队之后才切到伙伴态」的竞态 —— 绝不打开音源。 */
+  if (ttsCompanionMuted()) { ttsPlaying = null; ttsQueue.length = 0; return false; }
   const s = item.text;
   const o = item.o || {};
   /* 代数号在**真正开念时**才 +1：入队不能换代，否则正在念的那条会被误判成"已被取代"，
@@ -11527,6 +11869,8 @@ function ttsStart(item) {
 
 /** 入队 / 抢占。返回 true 表示"这一句已经接下"（不代表此刻已出声）。 */
 function ttsEnqueue(item) {
+  /* 入队闸：防将来出现绕过 ttsSpeak 的新路径（它才是唯一入口，但不能靠自觉）。 */
+  if (ttsCompanionMuted()) return false;
   /* 抢占：用户刚操作过，旧话已经过期，等它念完反而是迟钝。 */
   if (ttsPlaying && item.prio < ttsPlaying.prio) {
     ttsQueue.length = 0;
@@ -11709,6 +12053,9 @@ function ttsStop() {
   /* audio / 系统语音两条音源一起停，统一走发声权回收，避免漏掉任何一条。 */
   voiceStopAll(null);
 }
+/* companionMode.js 在「跃迁到伙伴态」那一刻调它掐掉正在响的音频。
+   主脚本是普通 <script>，只能靠 window 交接 —— 但状态仍只在这里一份。 */
+window.ttsStop = ttsStop;
 
 function ttsMsg(text) {
   const el = document.getElementById('ttsMsg');
@@ -12040,7 +12387,12 @@ function bindPersona() {
     if (!charCfg.tts.enabled) ttsStop();   // 关掉立刻哑，不等当前这句念完
     renderTtsUI();
     charSave();
-    if (charCfg.tts.enabled) ttsSpeak('声音已开启', { prio: TTS_PRIO_INTERACTIVE });
+    if (charCfg.tts.enabled) {
+      /* 伙伴态本来就不发声：开关照存（切回助理态立刻生效），但要如实说明，
+         别让用户以为点了没反应、或者以为开关坏了。 */
+      if (ttsCompanionMuted()) ttsMsg('声音已开启，但伙伴形态下不发声 —— 切回助理模式才会出声。');
+      else ttsSpeak('声音已开启', { prio: TTS_PRIO_INTERACTIVE });
+    }
   });
 
   const leanBtn = document.getElementById('ttsLean');
@@ -12177,6 +12529,9 @@ function bindPersona() {
 
   const tryBtn = document.getElementById('ttsTry');
   if (tryBtn) tryBtn.addEventListener('click', () => {
+    /* 伙伴态静默优先判：试听也被总闸拦，这里必须先给一句人话，
+       否则用户听到的就是「点了没反应」（2026-11-14 同一类投诉）。 */
+    if (ttsCompanionMuted()) { ttsMsg('伙伴形态下不发声（对话即主体，只有文字）；切回助理模式才能试听。'); return; }
     if (!charCfg.tts.enabled) { ttsMsg('声音总开关是关的，先打开「声音」再试听。'); return; }
     const line = TTS_SAMPLE[charCfg.persona] || '你好，这是一条试听。';
     /* 两条音源都关 / 只开离线但试听句不在包里 —— 直接说清楚，别让按键"没反应" */
@@ -12927,7 +13282,158 @@ function bindThemeUI() {
   if (rp) rp.addEventListener('click', () => openOrbUrl(ORB_REPO_URL, '仓库主页'));
   const rl = document.getElementById('openReleases');
   if (rl) rl.addEventListener('click', () => openOrbUrl(ORB_RELEASE_URL, 'Release 页'));
+
+  /* 开机自启动（可选授权）：全应用唯一一项改**系统设置**的开关，所以三条都要：
+     ① 打开面板就回读系统真相，不拿本地缓存冒充；
+     ② 切换后**再回读一次**，以系统为准更新 UI —— 写失败要退回去，不能只显示"已开启"；
+     ③ 不支持的平台置灰并说明，不让用户点了没反应。 */
+  const ast = document.getElementById('autoStartTgl');
+  const astState = document.getElementById('autoStartState');
+  const astMsg = document.getElementById('autoStartMsg');
+  const paintAutoStart = (r, requested) => {
+    const on = !!(r && r.enabled);
+    if (ast) { ast.checked = on; ast.disabled = !!(r && !r.supported); }
+    if (astState) {
+      let label;
+      if (!r) label = '读不到系统状态';
+      else if (!r.supported) label = '这个平台不支持（需手动配置登录项）';
+      else if (!r.ok) label = '读写系统设置失败';
+      else label = on ? '已开启 · 下次开机在后台启动' : '未开启（默认）';
+      astState.textContent = label;
+      astState.classList.toggle('on', on && r && r.ok !== false);
+    }
+    if (astMsg) {
+      if (requested === undefined) { astMsg.textContent = ''; return; }
+      if (r && r.ok) {
+        astMsg.textContent = on
+          ? '已写入本机登录项，可在「任务管理器 → 启动」里核对。'
+          : '已从本机登录项移除。';
+      } else {
+        astMsg.textContent = (r && r.error) || '没能改成功，系统状态没有变化。';
+      }
+    }
+  };
+  const readAutoStart = async () => {
+    if (!ast || !window.orb || !window.orb.autoStartGet) return;
+    try { paintAutoStart(await window.orb.autoStartGet()); } catch (e) { paintAutoStart(null); }
+  };
+  if (ast) {
+    ast.addEventListener('change', async () => {
+      const want = ast.checked;
+      ast.disabled = true;     // 等系统回读，防连点写出两次相反的状态
+      let r = null;
+      try { r = await window.orb.autoStartSet(want); }
+      catch (e) { r = { ok: false, error: '调用失败：' + String((e && e.message) || e) }; }
+      ast.disabled = false;
+      paintAutoStart(r, want);
+    });
+    readAutoStart();
+  }
 }
+
+/* ---------- 设置 › 形象：角色包（2026-11-13） ----------
+   角色包只含图片 + 一份清单，包内不允许任何脚本 —— 所以它可以直接对用户开放安装。
+   插件那套「逐项授权」是给"能执行的东西"准备的；这里根本没有执行面，
+   再套一层授权只会变成纯噪音，用户点两次还什么都没发生。 */
+function initCharacterPacks() {
+  const grid = document.getElementById('charGrid');
+  if (!grid || !window.orb || !window.orb.characterList) return;
+  const nameEl = document.getElementById('charCurrentName');
+  const msgEl = document.getElementById('charMsg');
+  const say = (s, bad) => {
+    if (!msgEl) return;
+    msgEl.textContent = s || '';
+    msgEl.dataset.bad = bad ? '1' : '';
+  };
+
+  const refresh = async () => {
+    try {
+      const r = await window.orb.characterList();
+      if (!r || !r.ok) { say((r && r.error) || '读取失败', true); return; }
+      const items = Array.isArray(r.items) ? r.items : [];
+      const cur = items.find((x) => x.id === r.active);
+      if (nameEl) {
+        nameEl.textContent = cur
+          ? (cur.name + (cur.origin === 'builtin' ? '（内置）' : ''))
+          : '未知';
+      }
+      grid.textContent = '';
+      for (const it of items) {
+        const chip = document.createElement('button');
+        chip.className = 'chip' + (it.id === r.active ? ' sel' : '');
+        chip.textContent = it.name;
+        chip.title = (it.origin === 'builtin' ? '内置角色' : '你自己装的')
+          + ' · ' + it.expressions + ' 张表情'
+          + (it.base ? ' · 有底图' : '')
+          + (it.hasExternal ? ' · 外部渲染器' : '');
+        chip.addEventListener('click', async () => {
+          if (it.id === r.active) return;
+          const rr = await window.orb.characterActivate(it.id);
+          if (!rr || !rr.ok) { say((rr && rr.error) || '切换失败', true); return; }
+          say('已切到「' + it.name + '」');
+          refresh();
+        });
+        /* 用户包给一个卸载入口；内置包不能删，所以不给叉。 */
+        if (it.origin !== 'builtin') {
+          const x = document.createElement('span');
+          x.textContent = ' ×';
+          x.style.opacity = '.55';
+          x.title = '卸载这个角色包';
+          x.addEventListener('click', async (ev) => {
+            ev.stopPropagation();
+            const rr = await window.orb.characterRemove(it.id);
+            if (!rr || !rr.ok) { say((rr && rr.error) || '卸载失败', true); return; }
+            say('已卸载「' + it.name + '」');
+            refresh();
+          });
+          chip.appendChild(x);
+        }
+        grid.appendChild(chip);
+      }
+      if (!items.some((x) => x.origin !== 'builtin')) {
+        const tip = document.createElement('span');
+        tip.className = 'muted';
+        tip.textContent = '还没装过角色包，现在用的是内置形象。';
+        grid.appendChild(tip);
+      }
+    } catch (e) {
+      say('读取失败：' + ((e && e.message) || e), true);
+    }
+  };
+
+  /* 插件市场那条入口装完角色包后会发这个事件，让网格自己去取一遍新名单，
+     两边不共享状态，谁也不存第二份真相。 */
+  window.addEventListener('orb:character-changed', () => { refresh(); });
+
+  document.getElementById('charInstall')?.addEventListener('click', async () => {
+    say('选择一个角色包 zip…');
+    let r = null;
+    try { r = await window.orb.characterInstall(); }
+    catch (e) { r = { ok: false, error: String((e && e.message) || e) }; }
+    if (r && r.canceled) { say(''); return; }
+    if (!r || !r.ok) {
+      say((r && (r.reason || r.error)) || '安装失败', true);
+      return;
+    }
+    say('已安装「' + ((r.summary && r.summary.name) || r.id) + '」并启用');
+    refresh();
+  });
+
+  document.getElementById('charOpenDir')?.addEventListener('click', async () => {
+    try {
+      const list = await window.orb.characterList();
+      const id = list && list.active;
+      if (!id || id === 'orb-builtin') { say('先切到一个外部渲染器角色包', true); return; }
+      const r = await window.orb.characterLiveDir(id);
+      if (!r || !r.ok) { say((r && r.error) || '取不到目录', true); return; }
+      try { await navigator.clipboard.writeText(r.dir); say('目录已复制：' + r.dir); }
+      catch { say('目录：' + r.dir); }
+    } catch (e) { say('取目录失败：' + ((e && e.message) || e), true); }
+  });
+
+  refresh();
+}
+try { initCharacterPacks(); } catch (e) { /* 角色包是可选功能，出错不能拖垮设置页 */ }
 
 /* ---------- 设置 › 录屏：悬浮条皮肤 / 行为 / 描边颜色 ----------
    三项偏好统一由主进程 set-rectheme 落盘并推给悬浮条，渲染层不存第二份：
@@ -13289,6 +13795,38 @@ function bindRecSettings() {
   });
   recSettingsBound = true;
 }
+
+/* ---------- 摄像头设备选择（看一眼 / 摄像头小框 共用）----------
+ * getUserMedia 不传 deviceId 时，Chromium/Electron 用 Windows 当前默认采集设备，
+ * 于是外接 / 虚拟摄像头会被选中而非内置那颗。这里把"选哪颗"存进 localStorage，
+ * 两处读同一份偏好。 */
+const OrbCamPick = (() => {
+  const KEY = "orb.camera.deviceId";
+  const LBL = "orb.camera.deviceLabel";
+  const get = () => { try { return localStorage.getItem(KEY) || ""; } catch { return ""; } };
+  const label = () => { try { return localStorage.getItem(LBL) || ""; } catch { return ""; } };
+  const set = (id, lab) => {
+    try {
+      if (id) { localStorage.setItem(KEY, id); if (lab) localStorage.setItem(LBL, lab); }
+      else { localStorage.removeItem(KEY); localStorage.removeItem(LBL); }
+    } catch {}
+  };
+  /* 先取一次流解锁 label（未授权前 enumerateDevices 给空 label），再枚举 videoinput。 */
+  const list = async () => {
+    try { const s = await navigator.mediaDevices.getUserMedia({ video: true }); s.getTracks().forEach((t) => t.stop()); } catch {}
+    let devs = [];
+    try { devs = await navigator.mediaDevices.enumerateDevices(); } catch { return []; }
+    return devs.filter((d) => d.kind === "videoinput")
+      .map((d, i) => ({ deviceId: d.deviceId, label: d.label || ("摄像头 " + (i + 1)) }));
+  };
+  /* 拼 video 约束：选了设备用 exact 锁定，否则走系统默认。 */
+  const video = (extra) => {
+    const id = get();
+    const base = extra && typeof extra === "object" ? extra : { width: 640, height: 480 };
+    return id ? Object.assign({}, base, { deviceId: { exact: id } }) : base;
+  };
+  return { get, set, list, video, label };
+})();
 
 /* ---------- 设置 › 录屏：音频来源 / 摄像头小框 / 预览模式 ----------
  * 与 recPrefs 同一模式：主进程落盘（set-recaudio / set-reccam），渲染层只发
@@ -15048,9 +15586,19 @@ input.addEventListener('input', autoGrow);
 /* 打字期间把只读预取 / CLI 预热跑起来：发送时命中的是已完成的结果。
    失败一律静默，预取永远不是派发的前置依赖。 */
 input.addEventListener('input', () => { try { prefetch.note(input.value); } catch {} });
-/* 一开始打字就热一次 CLI：把 2.5 秒冷启动摊进用户输入的那几秒里。
-   桥侧有 3 分钟 TTL + 在跑任务自动跳过，所以这里放心地每次都问。 */
-input.addEventListener('focus', () => { post('/api/wb-prewarm', {}).catch(() => {}); }, { once: true });
+/* 每次聚焦 / 一开始打字都问一次 CLI 预热：把 2.5 秒冷启动摊进用户输入的那几秒。
+   桥侧有 3 分钟 TTL + 在跑任务自动跳过，前端再节流 30 秒，双保险。
+   早先这里写了 { once:true } —— 只在首次聚焦热过一次，TTL 一过就再也不热，
+   长时间使用后每次派任务都要重新扛冷启动，这是「助理态越用越慢」的真实根因。 */
+let lastWarmAsked = 0;
+function warmCli() {
+  const now = Date.now();
+  if (now - lastWarmAsked < 30000) return;
+  lastWarmAsked = now;
+  post('/api/wb-prewarm', {}).catch(() => {});
+}
+input.addEventListener('focus', warmCli);
+input.addEventListener('input', warmCli);
 input.addEventListener('keydown', (e) => {
   /* 输入法组合态下按回车是用来「确认候选词」的，不是发送。
      不挡的话：打中文打到一半按回车选词 → 半截内容被发出去、输入框被清空。
@@ -15109,6 +15657,13 @@ input.addEventListener('paste', () => {
 
 document.querySelectorAll('[data-access]').forEach((b) => {
   b.addEventListener('click', () => {
+    /* 伙伴形态下这一栏不生效：改动只在助理形态有意义（桥侧根本不看这个档位，
+       伙伴态派不了任务）。点了要吭声，不能默默改了偏好却让人以为权限变了。 */
+    if (inCompanionNow()) {
+      addMsg('Orb', '伙伴形态默认受限：这一栏只对话、不派发工具。要操作电脑，先切回助理形态。', 'sys', true);
+      syncAccessUi();
+      return;
+    }
     // 「完全访问」做成开关：已在完全访问时再点一次，退回「工作区可写」（部分权限）；
     // 其余两档仍是直接选中。
     if (b.dataset.access === 'full' && access === 'full') access = 'write';
@@ -15325,6 +15880,43 @@ function askConfirm(title, bodyText = '', confirmText = '删除') {
   return askDialog({ mode: 'confirm', title, body: bodyText, confirmText, cancelText: '取消', danger: true });
 }
 
+/* 后台 Agent 问用户问题（仿 WorkBuddy 的 AskUserQuestion）：渲染选项卡片，返回选中的 label 或 null（跳过）。
+ * ask 形状：{ id, question, options:[{label,description}], multi }。无选项时退化为单卡片「继续」。 */
+function showWbAsk(ask) {
+  return new Promise((resolve) => {
+    const mask = document.getElementById('wbAskMask');
+    const opts = document.getElementById('wbAskOpts');
+    document.getElementById('wbAskTitle').textContent = ask.question || '需要你定一下';
+    document.getElementById('wbAskBody').textContent = '';
+    opts.innerHTML = '';
+    const finish = (v) => { cleanup(); mask.classList.remove('on'); resolve(v); };
+    const cleanup = () => { mask.onclick = null; document.getElementById('wbAskSkip').onclick = null; };
+    const mk = (label, desc) => {
+      const b = document.createElement('button');
+      b.className = 'wb-ask-opt';
+      b.type = 'button';
+      const l = document.createElement('div'); l.className = 'wb-ask-label'; l.textContent = label;
+      b.appendChild(l);
+      if (desc) { const d = document.createElement('div'); d.className = 'wb-ask-desc'; d.textContent = desc; b.appendChild(d); }
+      b.addEventListener('click', () => finish(label));
+      opts.appendChild(b);
+    };
+    const list = (ask.options && ask.options.length) ? ask.options : [{ label: '继续（用已有信息）', description: '' }];
+    list.forEach((o) => mk(o.label, o.description || ''));
+    document.getElementById('wbAskSkip').onclick = () => finish(null);
+    mask.onclick = (e) => { if (e.target === mask) finish(null); };
+    mask.classList.add('on');
+  });
+}
+/* applyLive 每轮都调；同一提问 id 只弹一次，避免轮询重复弹。 */
+let wbAskShownId = null;
+async function maybeWbAsk(ask) {
+  if (!ask || !ask.id || wbAskShownId === ask.id) return;
+  wbAskShownId = ask.id;
+  const answer = await showWbAsk(ask);
+  try { await post('/api/wb-ask-answer', { id: ask.id, answer }); } catch {}
+}
+
 /* 会话历史：Electron 不支持 window.prompt()，原实现点了没反应。
    改成自绘列表弹层，点条目直接切换会话。 */
 function openHistory() {
@@ -15336,7 +15928,7 @@ function openHistory() {
   hd.textContent = '会话历史（最近 ' + Math.min(convs.length, 8) + ' 个）';
   box.appendChild(hd);
 
-  const mkItem = (label, cls, fn) => {
+  const mkItem = (label, cls, fn, c) => {
     const d = document.createElement('div');
     d.className = 'hist-item' + (cls ? ' ' + cls : '');
     d.textContent = label;
@@ -15344,6 +15936,13 @@ function openHistory() {
       document.getElementById('histMask').classList.remove('on');
       fn();
     });
+    // 右键：记会话 id，弹出菜单
+    if (c && c.id) {
+      d.addEventListener('contextmenu', (e) => {
+        e.preventDefault();
+        showContextHist(c, d, e.clientX, e.clientY);
+      });
+    }
     box.appendChild(d);
   };
 
@@ -15369,13 +15968,115 @@ function openHistory() {
         access = cur.access || 'full';
         syncAccessUi();
         render();
-      });
+      }, c);
   }
 
   document.getElementById('histMask').classList.add('on');
 }
 
 document.getElementById('hist').addEventListener('click', openHistory);
+
+/* ---------------- 历史列表右键菜单 ----------------
+ * 菜单做的事：打开内部 / 打开目录 / 删除。不做记忆减除：
+ *   记忆体层 / 实体层 / 灵魂卡 由各层自己的 [del] / [记忆] 通道管理，
+ *   这里只删自己的列表 Entry + 历史文件，不越界。
+ */
+const ctxHistEl = document.getElementById('ctxHist');
+let ctxHistId = '' ;
+let ctxHistTarget = null;
+
+/* 右键菜单项点击：动作派发。 */
+document.addEventListener('mousedown', (e) => {
+  if (!ctxHistEl) return;
+  const item = e.target.closest('.ctx-item');
+  if (item) {
+    e.preventDefault();
+    onContextHistAction(item.getAttribute('data-action'));
+    return;
+  }
+  if (!ctxHistEl.contains(e.target)) hideContextHist();
+});
+
+function showContextHist(c, el, x, y) {
+  ctxHistId = c.id;
+  ctxHistTarget = el;
+  const px = (x != null) ? x : (event ? event.clientX : 0);
+  const py = (y != null) ? y : (event ? event.clientY : 0);
+  ctxHistEl.style.left = (px + 180 > window.innerWidth) ? String(px - 180) : String(px);
+  ctxHistEl.style.top = (py + 130 > window.innerHeight) ? String(py - 130) : String(py);
+  ctxHistEl.style.display = 'block';
+  setCtxFocus();
+}
+
+function hideContextHist() {
+  if (ctxHistEl) ctxHistEl.style.display = 'none';
+  if (ctxHistTarget) {
+    ctxHistTarget.classList.remove('ctx');
+    ctxHistTarget = null;
+  }
+  document.removeEventListener('keydown', onCtxKeydown, true);
+}
+
+let ctxFocusBound = false;
+function setCtxFocus() {
+  // 按 esc 可滚出菜单。
+  if (!ctxFocusBound) {
+    ctxFocusBound = true;
+    document.addEventListener('keydown', onCtxKeydown, true);
+  }
+}
+
+function onCtxKeydown(e) {
+  if (e.key === 'Escape' && ctxHistEl.style.display !== 'none') {
+    e.preventDefault();
+    e.stopPropagation();
+    hideContextHist();
+  }
+}
+
+async function onContextHistAction(action) {
+  try {
+    if (action === 'open') {
+      addMsg('Orb', '切换到该会话。');
+      cur = convs.find((c) => c && c.id === ctxHistId) || convs[0];
+      touchCurrent();
+      openHistory();
+    } else if (action === 'open-dir') {
+      await window.orb.storageOpen('history');
+      addMsg('Orb', '历史目录已打开。');
+    } else if (action === 'del') {
+      if (!ctxHistId) return;
+      const yes = await askConfirm('确定要删除这条会话吗？',
+        '仅从历史记录和文件中移除，你仍会在设置 → 记忆里看到它留下的记录。', '删除');
+      if (!yes) return;
+      const r = await window.orb.historyDel(ctxHistId);
+      if (!r || r.ok !== true) {
+        addMsg('Orb', '删除失败：' + (r ? (r.error || JSON.stringify(r)) : '通道无回包'), 'err');
+        return;
+      }
+      /* 掉一条上下文关联：把 DOM 删掉，内存列表滚 Fred。 */
+      if (cur && cur.id === ctxHistId) {
+        cur = convs[0];
+      }
+      ctxHistEl.style.display = 'none';
+      // 记忆层自删：此处只删除列表，不屏蔽拥塞。
+      removeConvsItem(ctxHistId);
+    }
+  } finally {
+    hideContextHist();
+  }
+}
+
+function removeConvsItem(id) {
+  // 调用 window.orb 总管：
+  const after = convs.filter((c) => c && c.id !== id);
+  convs = after;
+  if (!after.includes(cur)) {
+    cur = after[0];
+  }
+  save();
+  openHistory();
+}
 
 /* ---------------- 积分 / 额度 ----------------
  * 只统计「ORB 控制台自己花掉的」积分，不统计用户正在交谈的那个 WorkBuddy 对话。
@@ -16841,6 +17542,8 @@ function applyLive(L) {
   if (av) av.classList.toggle('busy', !!(L && L.active));
   renderLiveBar();
   if (lastLive) startLiveTick(); else stopLiveTick();
+  /* 后台 Agent 问用户问题：LIVE.wbAsk 有值就弹选择题卡片，等用户选完回填。 */
+  try { if (L && L.wbAsk) maybeWbAsk(L.wbAsk); } catch {}
   /* 过程播报：只在 LIVE.lastTool 变化时才会真的出声（内部有节流与上限）。
      必须留在 applyLive —— 放进 renderLiveBar 会被 1s 心跳每秒调一次。 */
   try { personaTick(L); } catch {}
@@ -19861,6 +20564,15 @@ window.orb.onPrefill((text) => {
   autoGrow();
   input.focus();
 });
+window.orb.onUiaPick((text) => {
+  if (!text) return;
+  try { if (window.orb.writeClipboard) window.orb.writeClipboard(text); } catch {}
+  addMsg('Orb', '取词（UIA 取词，已复制到剪贴板）：<pre style="white-space:pre-wrap;margin:4px 0 0">' + esc(String(text)) + '</pre>', 'sys');
+});
+window.orb.onUiaPickEmpty((reason) => {
+  /* 点取词没取到（自绘控件 / Canvas / 无 TextPattern）：只静默记一笔，不打断用户。 */
+  log && log('[uia-pick] 未取得文字：' + (reason || 'empty'));
+});
 window.orb.onNotice((t) => {
   /* 原生编码器意外退出：主进程已经发了一条人话提示（见 main.js 的
      CAP_NATIVE_EXIT_PREFIX），这里只负责把状态机复位回 idle ——
@@ -19981,7 +20693,7 @@ window.orb.onAvatar((url) => { if (url) document.getElementById('avatar').src = 
     convs.push(cur);
   }
   access = cur.access || 'full';
-  document.querySelectorAll('[data-access]').forEach((x) => x.classList.toggle('sel', x.dataset.access === access));
+  syncAccessUi();   // 一条路走到底：显示值 = 形态 + 偏好，见 syncAccessUi 的注释
   syncAllSliders();
   document.querySelector('[data-route="auto"]').classList.add('sel');
   syncAllSliders();
@@ -20155,5 +20867,8 @@ window.orb.onAvatar((url) => { if (url) document.getElementById('avatar').src = 
 <script src="automation.js"></script>
 <script src="voice.js"></script>
 <script src="pluginSettings.js"></script>
+<!-- 伙伴形态：独立 classic script，复用主脚本的 api() / post()，不堆进内联主脚本。
+     新增引用必须同步 pack.cjs 的 APP_FILES，否则便携版会静默丢掉整块功能。 -->
+<script src="companionMode.js"></script>
 </body>
 </html>

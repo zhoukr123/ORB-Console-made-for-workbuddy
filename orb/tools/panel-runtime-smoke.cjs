@@ -88,6 +88,25 @@ for (const c of chans) {
  * 不会出现"其实在测别的桥"这种假绿。
  */
 let hits = 0;
+/* 伙伴形态控制面要回真实形状（面板会读 snapshot），其余路径仍保持
+   ok:false + error 的保守形状，面板不用为这个桩多写一条分支。 */
+let cmp = { mode: "assistant", state: "assistant-active" };
+/* 桩用的最小合法 PNG（16×16 纯色，由 pngDraw 自己生成后固定下来）。
+   用真 PNG 而不是假 base64：前端的 <img> 要真的能解码，才测得出「图被挂出来了」。 */
+const STUB_PNG_B64 = "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAFklEQVR42mPwW/ifJMQwqmFUw/DVAADuTe4QWkmjlQAAAABJRU5ErkJggg==";
+/* 记录伙伴对话请求体：验证前端只发 persona 枚举 id，不夹带提示词文本。 */
+const chatBodies = [];
+/* 主动开口领取次数：裁掉「数字生命状态」总览后，refreshLife() 只剩这一件事，
+   必须真发到桩上，否则就是「界面瘦了、主动开口也一起死了」的假绿。 */
+let drainHits = 0;
+const STUB_PERSONA_NAMES = {
+  gentle: "温柔守护者", genki: "元气开心果", comrade: "上进小战友",
+  guide: "智慧小向导", tsundere: "正能量傲娇", off: "纯工具（无人格）",
+};
+const cmpSnap = () => ({
+  ok: true, mode: cmp.mode, state: cmp.state,
+  readOnly: cmp.mode === "companion", readOnlyLocked: cmp.mode === "companion", stats: {},
+});
 const stub = http.createServer((req, res) => {
   /* 必须回 CORS 头：面板从 file:// 加载，源是 null，
      fetch 打 http://127.0.0.1 属于跨源；X-Orb-Token 不是简单头，还会先发 OPTIONS。
@@ -100,13 +119,193 @@ const stub = http.createServer((req, res) => {
   };
   if (req.method === "OPTIONS") { res.writeHead(204, cors); res.end(); return; }
   hits++;
-  req.on("data", () => { });
+  let raw = "";
+  req.on("data", (c) => { raw += c; });
   req.on("end", () => {
-    const ok = String(req.url || "").startsWith("/api/health");
-    /* 保守形状：ok:false + error，与"桥在但没令牌"完全同形，
-       面板不用为这个桩多一条特殊分支。 */
+    const p = String(req.url || "");
+    let body = {};
+    try { body = JSON.parse(raw || "{}"); } catch { /* 无 body 的 GET */ }
+    let reply = { ok: false, error: "smoke-stub" };
+    if (p.startsWith("/api/health")) reply = { ok: true };
+    else if (p.startsWith("/api/companion/status")) reply = cmpSnap();
+    else if (p.startsWith("/api/companion/mode")) {
+      if (body.mode === "assistant" || body.mode === "companion") {
+        cmp = { mode: body.mode, state: body.mode === "companion" ? "companion-active" : "assistant-active" };
+        reply = { ok: true, mode: cmp.mode, state: cmp.state,
+          readOnly: cmp.mode === "companion", snapshot: cmpSnap() };
+      }
+    } else if (p.startsWith("/api/companion/state")) reply = { ok: true, snapshot: cmpSnap() };
+    else if (p.startsWith("/api/companion/chat/stream")) {
+      /* 流式桩：分 3 段 SSE 推送，验证前端把 delta 原地拼成一条消息（不是三条、也不是走回退）。 */
+      chatBodies.push(body);
+      const sid = Object.prototype.hasOwnProperty.call(STUB_PERSONA_NAMES, body.persona) ? body.persona : "gentle";
+      res.writeHead(200, { ...cors, "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-cache" });
+      res.write("data: " + JSON.stringify({ type: "meta", persona: sid,
+        personaName: STUB_PERSONA_NAMES[sid], personaRejected: sid !== body.persona }) + "\n\n");
+      const chunks = String(body.text || "").includes("ZZ_DRAW_PROBE")
+        ? ["看这张：", "```orb-draw\n{\"w\":240,\"h\":140,\"bg\":\"#0e1116\",\"ops\":[{\"t\":\"rect\",\"x\":0,\"y\":0,\"w\":240,\"h\":140,\"fill\":\"#4ea1ff\"}]}\n```"]
+        : ["伙伴形态", "只读回复", "·流式增量"];
+      let si = 0;
+      const tick = () => {
+        if (si < chunks.length) {
+          res.write("data: " + JSON.stringify({ type: "delta", text: chunks[si] }) + "\n\n");
+          si += 1; setTimeout(tick, 20);
+        } else {
+          res.write("data: " + JSON.stringify({ type: "done", ok: true, text: chunks.join(""), usage: null }) + "\n\n");
+          res.end();
+        }
+      };
+      setTimeout(tick, 10);
+      return;
+    }
+    else if (p.startsWith("/api/companion/chat")) {
+      chatBodies.push(body);
+      /* 模拟服务端枚举校验与回显：非法 id 一律回退，方便前端验证「以服务端为准」。 */
+      const ok = Object.prototype.hasOwnProperty.call(STUB_PERSONA_NAMES, body.persona);
+      const id = ok ? body.persona : "gentle";
+      reply = { ok: true, text: "伙伴形态只读回复", readOnly: true,
+        persona: id, personaName: STUB_PERSONA_NAMES[id], personaRejected: !ok };
+    }
+    /* 观察层（2026-11-11 晚）：GET 读快照 + 偏好；POST 改开关。
+       桩里把「屏幕开、剪贴板关」这个混合态造出来，前端必须各画各的，不能一律当同一档。 */
+    else if (p.indexOf("/api/companion/life/observe") === 0) {
+      if (req.method === "POST") {
+        const b = body || {};
+        const scope = String(b.scope || "");
+        const mode = String(b.mode || "");
+        if (scope !== "screen.observe" && scope !== "clipboard.observe") {
+          reply = { ok: false, error: "scope 只能是 screen.observe / clipboard.observe" };
+        } else if (mode !== "off" && mode !== "auto") {
+          reply = { ok: false, error: "mode 只能是 off / auto" };
+        } else {
+          cmp.observePrefs = cmp.observePrefs || { screen: "auto", clipboard: "off" };
+          if (scope === "screen.observe") cmp.observePrefs.screen = mode;
+          else cmp.observePrefs.clipboard = mode;
+          reply = { ok: true, changed: 1, prefsWrite: true,
+            prefs: { "screen.observe": cmp.observePrefs.screen, "clipboard.observe": cmp.observePrefs.clipboard },
+            readOnly: cmp.mode === "companion" };
+        }
+      } else {
+        const pr = cmp.observePrefs || { screen: "auto", clipboard: "off" };
+        reply = { ok: true, readOnly: cmp.mode === "companion",
+          prefs: { "screen.observe": pr.screen, "clipboard.observe": pr.clipboard },
+          screenGranted: pr.screen === "auto", clipboardGranted: pr.clipboard === "auto",
+          framesFed: 18, framesKept: 4, framesSkipped: 14, clipFed: 0, clipChanged: 0,
+          byReason: { first: 1, sudden: 2, motion: 1, still: 0 },
+          imagesStored: 0, textsStored: 0, persistent: false, visionChannel: false,
+          feedModel: "passive-push", modelCalls: 0, outbound: 0, writes: 0,
+          recentKept: [], recentClip: [], clipEntries: 0 };
+      }
+    }
+    else if (p.startsWith("/api/companion/life/affect-state")) {
+      reply = { ok: true, readOnly: cmp.mode === "companion",
+        dims: { closeness: 0.62, trust: 0.58, energy: 0.51, calm: 0.47, curiosity: 0.55,
+          warmth: 0.64, playfulness: -0.12, guard: 0.04, steadiness: 0.6 },
+        fast: { arousal: 0.3, impulse: -0.2 },
+        mood: { id: "warm", label: "温暖" },
+        journal: { ok: true, entries: 7, checked: 7 },
+        simulated: true, isFeeling: false, notConscious: true,
+        claimsRealEmotion: false, claimsConsciousness: false,
+        storedText: false, storedPII: false, modelCalls: 0, writes: 0, outbound: 0 };
+    }
+    else if (p.indexOf("/api/companion/life/traces") === 0) {
+      reply = { ok: true, count: 9, chainOk: true, sessionBound: true, persistent: false,
+        memoryExported: false, memoryChannel: "renderer-ipc", toMemoryLevel: "fact",
+        recent: [], kinds: { "session.mode": 2, "session.chat": 5, "observe.toggle": 2 },
+        memoryRows: [
+          { level: "fact", title: "生活痕迹 #1 · session.mode",
+            content: "2026-11-11T12:00:00Z 发生 session.mode（来源 host，引用 to-companion）。这是结构化事件记录，不是回忆叙述，也不含任何内容原文。",
+            fact_key: "life-trace:1", keywords: ["生活痕迹", "session.mode", "host"], importance: 1 },
+        ], readOnly: cmp.mode === "companion" };
+    }
+    else if (p.indexOf("/api/companion/draw") === 0) {
+      /* 桩里给一张 1×1 的合法 PNG（最小合法 PNG 67 字节），前端只要验证 img 被挂出来。 */
+      reply = { ok: true, mime: "image/png", png: STUB_PNG_B64, w: 240, h: 140, bytes: 612,
+        ops: 4, drawnTexts: 13, caseFolded: 0, unsupportedGlyphs: 0, badColors: 0,
+        deterministic: true, generativeModel: false, textAsciiOnly: true,
+        modelCalls: 0, writes: 0, outbound: 0,
+        fidelity: "deterministic-render", readOnly: cmp.mode === "companion" };
+    }
+    else if (p.startsWith("/api/companion/life/event")) {
+      /* 主动表达链：M4 放行 → M5 白名单文本，零模型调用。 */
+      reply = { ok: true, admitted: true, text: "我在。", modelCalls: 0,
+        decision: { emit: true, reason: "value-pass", cost: 0 },
+        expression: { ok: true, gesture: "greet", bubble: "我在。", degraded: false, downloadAttempts: 0 } };
+    }
+    else if (p.indexOf("/api/companion/life/proactivity") === 0 && req.method === "POST") {
+      /* 常驻主动表达领取：默认 observe 队列恒空，绝不凭空弹话。
+         桩里刻意保持空队列，验证前端不会因此多出气泡；但领取动作本身必须发生。 */
+      drainHits++;
+      reply = { ok: true, items: [], count: 0, modelCalls: 0, readOnly: cmp.mode === "companion" };
+    }
+    else if (p.startsWith("/api/companion/life")) {
+      const readOnly = cmp.mode === "companion";
+      reply = { ok: true, readOnly, builtinSeeded: true, affectPersistence: "in-memory-only",
+        modules: { M2: "temporalStore.mjs", M3: "capabilityFlow.mjs", M4: "timingGate.mjs", M5: "expressionMap.mjs", M6: "recallIndex.mjs" },
+        memory: { records: 3, entities: 3, byKind: { soul: 1, principle: 1, fact: 1 }, currentSoulSeq: 1, currentSoulBuiltin: true },
+        timing: { emitCount: 0, suppressed: 0, modelCalls: 0, hidden: false, budget: { max: 3, used: 0, left: 3, windowMs: 600000 } },
+        expression: { mapped: 0, degraded: 0, downloadAttempts: 0, failedAssets: [], eventIds: [],
+          visualIds: ['still-warm', 'still-soft', 'still-bright', 'still-calm', 'still-rest', 'still-shy'],
+          noSound: true },
+        recall: { indexed: 0, withheld: 0, expired: 0, modelCalls: 0 },
+        capability: { allowed: 0, denied: 0, taintedBlocked: 0 },
+        affect: { count: 0, receipts: 0, erased: false, keyIncluded: false, plaintextInLogs: false },
+        /* 进阶层桩数据：影子介入 / 生命度量 / 成长模型三行必须真的渲染出来。 */
+        advance: {
+          ok: true, shadow: "observe", autoEmit: false, policyContextSource: "host-only",
+          metrics: {
+            pis: { available: false, score: null, reason: "no-annotations" },
+            ltrr: { available: false, score: null, reason: "memory-layer-not-wired" },
+            agency: { interruptions: 0, revocations: 0 },
+          },
+          policy: { blocked: 0, generations: 0, modelCalls: 0, failClosed: true },
+          external: { candidates: 0, writes: 0, outbound: 0 },
+          modelCalls: 0, writes: 0, outbound: 0,
+        },
+        models: {
+          ok: true,
+          journal: { ok: true, entries: 0, appendOnly: true },
+          skills: { total: 0, pending: 0, approved: 0, rejected: 0, registered: 0, executed: 0 },
+          self: { projection: true, writable: false },
+        },
+        idle: { ok: true, runs: 1, idleMs: 600000, idleThresholdMs: 600000, tickMs: 300000,
+          willRun: false, deferred: true, autoEmit: false,
+          last: { ok: true, counts: { journalEntries: 0, memoryRecords: 3, indexed: 0 } },
+          modelCalls: 0, writes: 0, outbound: 0 },
+        /* 生命感收口桩数据：16 行总览全部要能真实渲染，且模拟量 / 非意识必须显示。 */
+        proactivity: { ok: true, resident: true, mode: "observe", autoEmit: false,
+          timerAdded: false, candidates: 2, emitted: 0, pending: 0,
+          modelCalls: 0, writes: 0, outbound: 0 },
+        affectState: { ok: true, simulated: true, isFeeling: false, notConscious: true,
+          claimsConsciousness: false, mood: { label: "平稳" },
+          journal: { ok: true, entries: 1, appendOnly: true }, modelCalls: 0 },
+        ltrr: { ok: true, total: 0, layerWired: true,
+          result: { available: false, score: null, reason: "no-probes" },
+          modelCalls: 0 },
+        semantic: { ok: true, defaultMethod: "concept-lexical",
+          embeddingWired: false, semanticEmbeddingByDefault: false, modelCalls: 0 },
+        memoryView: { ok: true, readOk: true, total: 3, current: 3,
+          superseded: 0, tombstones: 0, matureProbes: 0, readOnly: true },
+        grounding: { enabled: true, injected: 1, withheld: 0, chars: 120,
+          simulated: true, affect: { disclosed: 0, plaintextInjected: false },
+          ignoredFields: 0, modelCalls: 0 },
+        /* 真实感收口桩数据：五行新增必须真的渲染出来。 */
+        confabulation: { ok: true, inspected: 7, rewritten: 2, totalHits: 3,
+          scope: 'deterministic-subset', coversAllSevenTypes: false,
+          modelCalls: 0, writes: 0, outbound: 0, persistent: false },
+        relational: { ok: true, turns: 7, challengeMiss: 1, challengeOpportunities: 3,
+          ambiguityViolations: 0, flatResonance: 1, llmJudge: false,
+          method: 'deterministic-lexical-proxy', benchmarkScore: null },
+        traces: { ok: true, count: 9, chainOk: true, sessionBound: true,
+          persistent: false, photos: false, narrative: false, writes: 0 },
+        cost: { maxTokens: 1600, historyMax: 8, historyChars: 800, chatTurns: 7,
+          guardRewrites: 2, outboundChatOnly: true, modelCalls: 0 },
+        personaDraft: { ok: true, total: 1, approved: 1, fidelity: 'descriptor',
+          executable: false, registered: 0, runtimeInjection: false,
+          buildTimeOnly: true, persistent: false } };
+    }
     res.writeHead(200, { ...cors, "Content-Type": "application/json" });
-    res.end(JSON.stringify(ok ? { ok: true } : { ok: false, error: "smoke-stub" }));
+    res.end(JSON.stringify(reply));
   });
 });
 
@@ -199,7 +398,281 @@ app.whenReady().then(async () => {
       const rt = document.getElementById('safReviewToggle');
       let toggle = false;
       if (rt) { const before = rt.getAttribute('aria-pressed'); rt.click(); toggle = rt.getAttribute('aria-pressed') !== before; rt.click(); }
+      /* 伙伴形态（2026-11-10）：真点一次主开关，验证「对话即主体、没有气泡」。
+         用对照法：助理态台词会出一条 persona 气泡，伙伴态同一句不再出气泡。
+         同时检查子菜单是否真的把原有 slotbox 按功能收了进去、独立 CSS 是否加载。 */
+      let cmpNoBubble = {}, cmpSwitch = {}, cmpLayout = {}, cmpPersona = {}, cmpLife = {}, cmpTts = {}, cmpPartition = {}, cmpNew = {};
+      try {
+        if (typeof charCfg !== 'undefined' && charCfg.persona === 'off') charCfg.persona = 'gentle';
+        const reset = document.getElementById('cmAssistant');
+        if (reset) { reset.click(); await new Promise((r) => setTimeout(r, 300)); }
+        const base = document.querySelectorAll('#msgs .msg.persona').length;
+        personaNote('伙伴形态冒烟·助理态对照');
+        const withAssistant = document.querySelectorAll('#msgs .msg.persona').length;
+        const go = document.getElementById('cmCompanion');
+        if (go) go.click();
+        await new Promise((r) => setTimeout(r, 450));
+        personaNote('伙伴形态冒烟·伙伴态抑制');
+        const withCompanion = document.querySelectorAll('#msgs .msg.persona').length;
+        cmpNoBubble = {
+          assistantAdded: withAssistant - base,
+          companionAdded: withCompanion - withAssistant,
+        };
+        /* 伙伴形态点发送：走只读纯对话通道，出现「我」的一条主体消息 + 一条 Orb 回复，
+           回复文本来自桩桥 /api/companion/chat，而不是任务派发结果。 */
+        const meBefore = document.querySelectorAll('#msgs .msg.me').length;
+        const orbBefore = document.querySelectorAll('#msgs .msg.orb').length;
+        const inp = document.getElementById('input');
+        /* 前端从 orb.character 读人格，只发 id；桩桥会回显确认的人格名。 */
+        try { localStorage.setItem('orb.character', JSON.stringify({ persona: 'tsundere' })); } catch (e) {}
+        if (inp) inp.value = '只读自检';
+        try { await send(); } catch (e) { /* 分流应立即 return */ }
+        if (inp) inp.value = '';
+        await new Promise((r) => setTimeout(r, 450));
+        const orbText = [...document.querySelectorAll('#msgs .msg.orb .body')]
+          .map((n) => n.textContent || '').join('|');
+        const chatRouted = document.querySelectorAll('#msgs .msg.me').length === meBefore + 1
+          && document.querySelectorAll('#msgs .msg.orb').length === orbBefore + 1
+          && orbText.includes('伙伴形态只读回复');
+        const comp = document.getElementById('cmCompanion');
+        const lock = document.getElementById('cmLockLine');
+        cmpSwitch = {
+          active: !!(window.__orbCompanion && window.__orbCompanion.isActive()),
+          hook: !!(window.__orbCompanion && window.__orbCompanion.suppressBubble()),
+          attr: document.documentElement.getAttribute('data-companion'),
+          pressed: comp ? String(comp.getAttribute('aria-pressed')) : '',
+          lockVisible: !!(lock && !lock.hidden),
+          chatRouted: chatRouted,
+          streamed: orbText.includes('·流式增量')
+            && document.querySelectorAll('#msgs .msg.orb').length === orbBefore + 1,
+        };
+        const pline = document.getElementById('cmPersonaLine');
+        const pval = document.getElementById('cmPersonaValue');
+        const ptext = pval ? String(pval.textContent || '') : '';
+        cmpPersona = {
+          visible: !!(pline && !pline.hidden),
+          text: ptext,
+          ok: !!(pline && !pline.hidden && ptext.includes('正能量傲娇')
+            && ptext.includes('服务端已确认')),
+          statusPersona: (window.__orbCompanion && window.__orbCompanion.getStatus)
+            ? window.__orbCompanion.getStatus().persona : '',
+        };
+        /* 数字生命状态总览已下架（2026-11-12）：21 行内部计数不向用户摊开。
+           主动开口领取改由 Node 侧 drainHits 单独验，不能随展示层一起被砍断。 */
+        const lifeBody = document.getElementById('cmLifeBody');
+        const greetText = [...document.querySelectorAll('#msgs .msg.orb .body')]
+          .map((n) => n.textContent || '').join('|');
+        /* 真正的 TTS 出口是主脚本的全局 ttsSpeak()（speakText / speakSituation 最终都调它）。
+           hook 不到它就不算验过 TTS 静默，避免「只验了气泡没响」的半假绿。 */
+        let ttsHookable = false, ttsCalls = 0;
+        try {
+          if (typeof ttsSpeak === 'function') {
+            const orig = ttsSpeak;
+            ttsSpeak = function () { ttsCalls++; return orig.apply(this, arguments); };
+            ttsHookable = true;
+            speakText('TTS_SILENT_MARKER_7788');
+            speakSituation('done');
+            ttsSpeak = orig;
+          } else { speakText('TTS_SILENT_MARKER_7788'); }
+        } catch (e) { /* hook 失败会由 hookable=false 暴露，不静默当通过 */ }
+        /* 2026-11-14 订正：伙伴态静默是发声链上的不变量，必须真的存在。
+           光验「marker 没出现在气泡里」是假绿 —— 那是 personaNote 干的活，与声音无关。
+           这里直接戳总闸：伙伴态下连 force:true 的试听都必须返回 false。 */
+        let forceMuted = null, modeGate = false;
+        try {
+          modeGate = typeof ttsCompanionMuted === 'function' && ttsCompanionMuted() === true;
+          if (typeof ttsSpeak === 'function') {
+            forceMuted = ttsSpeak('TTS_FORCE_MARKER_9911', { force: true, prio: 0 }) === false;
+          }
+        } catch (e) { forceMuted = null; }
+        const ttsTextLeaked = [...document.querySelectorAll('#msgs .msg .body')]
+          .some((n) => (n.textContent || '').includes('TTS_SILENT_MARKER_7788'));
+        cmpLife = {
+          /* 总览 DOM 必须真的不存在，不是 display:none 的假删。 */
+          lifeBoxGone: !document.getElementById('cmLifeBox') && !lifeBody,
+          ok: !document.getElementById('cmLifeBox') && !lifeBody,
+          greeted: greetText.includes('我在。'),
+        };
+        cmpTts = {
+          hookable: ttsHookable, calls: ttsCalls,
+          modeGate: modeGate, forceMuted: forceMuted,
+          markerLeaked: ttsTextLeaked,
+        };
+
+        const pane = document.querySelector('.setpane[data-pane="persona"]');
+        const sw = document.querySelector('.cm-switch');
+        const groups = [...document.querySelectorAll('.cm-submenu')]
+          .map((d) => d.querySelectorAll('.slotbox').length);
+        const moved = groups.reduce((s, n) => s + n, 0);
+        const leftover = pane
+          ? [...pane.children].filter((n) => n.classList.contains('slotbox') && !n.classList.contains('cm-master')).length
+          : -1;
+        /* 个性页原有五块设置必须全部被收进子菜单，一个都不许留在 pane 根下；
+           没分到内容的空子菜单必须隐藏，不留点不开的空壳。 */
+        const emptyHidden = [...document.querySelectorAll('.cm-submenu')].every((d) => {
+          const slot = d.querySelector('.cm-slot');
+          const has = slot && (slot.querySelector('.slotbox') || slot.querySelector('.field') || slot.querySelector('.note'));
+          return has ? !d.hidden : d.hidden;
+        });
+        cmpLayout = {
+          /* 组数会随子菜单增加（授权管理是第 8 组）：钉死「所有原有块都被搬走、
+             没有空壳」比钉一个固定数字更抗演进。 */
+          ok: groups.length >= 7 && leftover === 0 && moved >= 5 && emptyHidden,
+          groups: groups.length, moved: moved, leftover: leftover, emptyHidden: emptyHidden,
+          css: !!sw && getComputedStyle(sw).display === 'inline-flex',
+        };
+
+        /* 形态分区（2026-11-11 晚，2026-11-12 修订）：伙伴态只留伙伴专属的
+           grant（含归并后的观察授权）/ affect / companion，助理态只留 other；
+           voice 与 expression 是双模式共用设置，两种形态都必须在。
+           这里在两种形态下各读一次，确认「不是只靠 CSS 藏一半、另一边还露着」。 */
+        const byGroup = (g) => document.querySelector('.cm-submenu[data-group="' + g + '"]');
+        const vis = (g) => { const el = byGroup(g); return !!el && !el.classList.contains('cm-mode-off'); };
+        const readPartition = () => ({
+          grant: vis('grant'), affect: vis('affect'), companion: vis('companion'),
+          voice: vis('voice'), other: vis('other'), expression: vis('expression'),
+        });
+        const inCompanionMode = readPartition();
+        const backBtn = document.getElementById('cmAssistant');
+        /* 注意：这里**先不切回助理** —— 下面 cmpNew（观察开关点击 / 绘图流式）必须在伙伴态跑，
+           切回的动作放到 cmpNew 之后。 */
+        const voiceBox = byGroup('voice') ? byGroup('voice').querySelector('.slotbox') : null;
+        /* 声音 / 字幕是双模式共用的设置项：伙伴态不隐藏，静默由 TTS 总闸负责。 */
+        const voiceSharedInCompanion = (() => {
+          const g = byGroup('voice');
+          if (!g) return false;
+          const hit = [...g.querySelectorAll('.slotbox')].find((b) =>
+            String((b.querySelector('.slothead') || {}).textContent || '').indexOf('声音') === 0);
+          return !!hit && hit.getAttribute('data-cm-mode') === 'both';
+        })();
+        /* 「AI 台词」这块在伙伴态必须被藏起来：伙伴态不生成 persona_bundle，摆着就是假开关。 */
+        const aiLinesHiddenInCompanion = (() => {
+          const boxes = [...document.querySelectorAll('.cm-slot[data-group="expression"] .slotbox')];
+          const hit = boxes.find((b) => String((b.querySelector('.slothead') || {}).textContent || '').indexOf('AI 台词') === 0);
+          if (!hit) return null;
+          return hit.getAttribute('data-cm-mode') === 'assistant';
+        })();
+
+        /* ── 个性页裁剪后的接线契约（2026-11-12）─────────────────────────
+             · 观察授权：两个开关必须真的搬进 grant 组（不是复制一份假的），
+               独立 observe 子菜单与统计行都必须真删；点击仍能 POST 并回读；
+             · 心境：完整展示（label + 日志条数 + 模拟量）+ 11 根数值条恒显示，
+               「状态显示」开关与那段说明都不得再存在；
+             · 绘图：流式回复里的 orb-draw 代码块被摘出正文、挂成 img。 */
+        const bs = document.getElementById('cmWatchScreen');
+        const bc = document.getElementById('cmWatchClip');
+        const grantSlot = document.querySelector('.cm-slot[data-group="grant"]');
+        const observeInsideGrant = !!grantSlot && !!bs && !!bc
+          && grantSlot.contains(bs) && grantSlot.contains(bc);
+        const observeGroupGone = !document.querySelector('.cm-submenu[data-group="observe"]');
+        const observeStatsGone = !document.getElementById('cmObserveBody');
+        /* 观察授权必须和上方逐项能力用同一款浅色卡片，且开启时整行同步强调色。 */
+        const screenRow = document.getElementById('cmWatchScreenRow');
+        const clipRow = document.getElementById('cmWatchClipRow');
+        const observeRowsStyled = !!screenRow && !!clipRow
+          && screenRow.classList.contains('cm-grant-row') && clipRow.classList.contains('cm-grant-row')
+          && screenRow.contains(bs) && clipRow.contains(bc);
+        const screenRowOn = !!screenRow && screenRow.classList.contains('on');
+        const affectShowGone = !document.getElementById('cmAffectShow');
+        const affectNoteGone = !document.getElementById('cmAffectNote');
+        const screenLabel = bs ? String(bs.textContent || '') : '';
+        const clipLabelBefore = bc ? String(bc.textContent || '') : '';
+        if (bc) bc.click();
+        await new Promise((r) => setTimeout(r, 320));
+        const clipLabelAfter = bc ? String(bc.textContent || '') : '';
+        const clipRowOnAfter = !!clipRow && clipRow.classList.contains('on');
+        const bars = document.querySelectorAll('#cmAffectBars .cm-affect-bar').length;
+        const moodText = String((document.getElementById('cmAffectMood') || {}).textContent || '');
+
+        const orbNodesBefore = document.querySelectorAll('#msgs .msg.orb').length;
+        if (window.__orbCompanion) window.__orbCompanion.companionChat('ZZ_DRAW_PROBE');
+        await new Promise((r) => setTimeout(r, 700));
+        const drawBox = document.querySelector('#msgs .cm-draw');
+        const drawImg = drawBox ? drawBox.querySelector('img') : null;
+        const drawBody = document.querySelectorAll('#msgs .msg.orb')[orbNodesBefore]
+          ? String(document.querySelectorAll('#msgs .msg.orb')[orbNodesBefore].textContent || '')
+          : '';
+
+        /* 点「主动开口」必须当场有可见变化（2026-11-14 用户第二次反馈「点了没反应」）。
+           桩里没有 grant 路由 → 授权列表为空 → 走只读分支：按钮应闪出
+           「先下放一项能力」并带 blocked 样式，而不是原地不动。 */
+        let proBefore = '', proAfter = '', proBlocked = false, proTitle = '';
+        const proBtn = document.getElementById('cmProactive');
+        if (proBtn) {
+          proBefore = String(proBtn.textContent || '');
+          proTitle = String(proBtn.title || '');
+          proBtn.click();
+          await new Promise((r) => setTimeout(r, 60));
+          proAfter = String(proBtn.textContent || '');
+          proBlocked = proBtn.classList.contains('blocked');
+        }
+        /* 顶栏权限滑轨显示的是「此刻真的生效什么」。伙伴形态 + 没有授权 = 只读，
+           绝不能继续亮着「完全」（2026-11-14 用户截图指出的原样）。 */
+        const accSelEl = document.querySelector('[data-access].sel');
+        const accSelVal = accSelEl ? String(accSelEl.getAttribute('data-access') || '') : '';
+        const accFullEl = document.querySelector('[data-access="full"]');
+        const accFullBlocked = !!(accFullEl && accFullEl.classList.contains('blocked'));
+        cmpNew = {
+          /* 屏幕开 / 剪贴板关这个混合态必须各画各的 */
+          screenOn: /开$/.test(screenLabel),
+          clipOff: /关$/.test(clipLabelBefore),
+          /* 点一下剪贴板开关：POST 出去、值变化、界面回读成「开」 */
+          clipToggled: clipLabelBefore !== clipLabelAfter && /开$/.test(clipLabelAfter),
+          observeInsideGrant: observeInsideGrant,
+          observeGroupGone: observeGroupGone,
+          observeStatsGone: observeStatsGone,
+          observeRowsStyled: observeRowsStyled,
+          screenRowOn: screenRowOn,
+          clipRowOnAfter: clipRowOnAfter,
+          bars: bars,
+          affectShowGone: affectShowGone,
+          affectNoteGone: affectNoteGone,
+          mood: moodText,
+          moodFull: moodText.indexOf('温暖') >= 0 && moodText.indexOf('日志 7 条') >= 0
+            && moodText.indexOf('模拟量') >= 0,
+          /* 代码块被摘出正文、图被挂出来、正文里不留 JSON */
+          drawMounted: !!drawImg,
+          drawSrcIsPng: !!(drawImg && String(drawImg.src || '').startsWith('data:image/png;base64,')),
+          drawStripped: drawBody.indexOf('orb-draw') < 0 && drawBody.indexOf('"t":"rect"') < 0,
+          drawBar: drawBox ? String(drawBox.querySelector('.cm-draw-bar').textContent || '') : '',
+          /* 主动开口：点下去必须有可见反应（文案变化或 blocked），不能没声没息 */
+          proBefore: proBefore, proAfter: proAfter, proBlocked: proBlocked, proTitle: proTitle,
+          accSel: accSelVal, accFullBlocked: accFullBlocked,
+        };
+        cmpNew.ok = cmpNew.screenOn && cmpNew.clipOff && cmpNew.clipToggled
+          && cmpNew.observeInsideGrant && cmpNew.observeGroupGone && cmpNew.observeStatsGone
+          && cmpNew.observeRowsStyled && cmpNew.screenRowOn && cmpNew.clipRowOnAfter
+          && cmpNew.bars === 11 && cmpNew.affectShowGone && cmpNew.affectNoteGone
+          && cmpNew.moodFull
+          && cmpNew.drawMounted && cmpNew.drawSrcIsPng && cmpNew.drawStripped
+          && cmpNew.drawBar.indexOf('确定性渲染非文生图') >= 0
+          && cmpNew.proBefore !== '' && cmpNew.proAfter !== cmpNew.proBefore
+          && cmpNew.proBlocked === true
+          && cmpNew.accSel === 'read' && cmpNew.accFullBlocked === true;
+
+        /* 到这里才切回助理态：上面那些点击与流式都必须在伙伴态发生。
+           切回后重读一次分区，把「只有一边藏、另一边还露着」的假分区抓出来。 */
+        if (backBtn) { backBtn.click(); await new Promise((r) => setTimeout(r, 400)); }
+        const inAssistantMode = readPartition();
+        cmpPartition = {
+          companion: inCompanionMode,
+          assistant: inAssistantMode,
+          ok: inCompanionMode.grant === true && inCompanionMode.affect === true
+            && inCompanionMode.companion === true && inCompanionMode.voice === true
+            && inCompanionMode.other === false && inCompanionMode.expression === true
+            && inAssistantMode.grant === false && inAssistantMode.affect === false
+            && inAssistantMode.companion === false && inAssistantMode.voice === true
+            && inAssistantMode.expression === true,
+          aiLinesHiddenInCompanion: aiLinesHiddenInCompanion,
+          voiceBoxMoved: !!voiceBox,
+          voiceSharedInCompanion: voiceSharedInCompanion,
+        };
+      } catch (e) { cmpNoBubble = { err: String(e && e.message || e) }; }
+
       return {
+        cmpNoBubble: cmpNoBubble, cmpSwitch: cmpSwitch, cmpLayout: cmpLayout,
+        cmpPersona: cmpPersona, cmpLife: cmpLife, cmpTts: cmpTts,
+        cmpPartition: cmpPartition, cmpNew: cmpNew,
         btn: !!document.getElementById('teamModeBtn'),
         bound: typeof document.getElementById('teamModeBtn').onclick === 'function',
         tiers: document.querySelectorAll('#speakTiers .chip').length,
@@ -332,6 +805,23 @@ app.whenReady().then(async () => {
           return hidden && shown;
         })(),
         baseCss: (() => { const n = document.querySelector('.setsec-hd'); return !!n && getComputedStyle(n).display === 'flex'; })(),
+        /* 关于页「开机自启动」授权项（2026-11-13）：这是唯一会改系统设置的开关，
+           UI 骗人的代价最高 —— 所以要验的不是"好看"，是三条硬事实：
+           ① 它真的存在且是同一个拨杆组件；② **默认是关的**（没读完系统状态之前不许是开）；
+           ③ 状态文字跟着主题令牌走，不是写死颜色。 */
+        autoStart: (() => {
+          const t = document.getElementById('autoStartTgl');
+          if (!t) return null;
+          const track = t.parentElement && t.parentElement.querySelector('.switch-track');
+          const label = document.getElementById('autoStartState');
+          return {
+            exists: true,
+            isSwitch: !!track,
+            defaultOff: t.checked === false,
+            hasStateText: !!(label && (label.textContent || '').trim()),
+            themed: !!(label && getComputedStyle(label).color),
+          };
+        })(),
         govCards: ['stopReportBody', 'govNarrative', 'silentCardBody'].every((id) => !!document.getElementById(id)),
         /* 编排图编辑器（2026-11-08）：面板从"只能校验"变成"能编辑"。
            这里只验它真的挂上了、点开能画出骨架 —— 保存链路属于 API 冒烟的范围。
@@ -368,6 +858,7 @@ app.whenReady().then(async () => {
   console.log("DOM_PROBE=" + JSON.stringify(probe));
   console.log("ELECTRON_FATAL=" + JSON.stringify(fatal));
   console.log("STUB_HITS=" + hits);
+  console.log("STUB_DRAIN_HITS=" + drainHits);
   const good = !fatal.length && probe.btn && probe.bound
     && probe.tiers === 3 && probe.tierNames === "安静/标准/及时"
     && probe.mode === false && !(probe.panes || "").split(",").includes("team")
@@ -384,10 +875,36 @@ app.whenReady().then(async () => {
     && probe.autoLists === true && probe.govPlain === true
     && probe.recCompact === true && probe.artLogTogs === true && probe.slotmsgEmpty === true
     && probe.safNoPlugins === true
+    && probe.autoStart && probe.autoStart.exists === true
+    && probe.autoStart.isSwitch === true && probe.autoStart.defaultOff === true
+    && probe.autoStart.hasStateText === true
     && probe.graphEditor === true && probe.preflight === true
+    && probe.cmpLayout && probe.cmpLayout.ok === true && probe.cmpLayout.css === true
+    && probe.cmpSwitch && probe.cmpSwitch.active === true && probe.cmpSwitch.hook === true
+    && probe.cmpSwitch.attr === 'on' && probe.cmpSwitch.pressed === 'true'
+    && probe.cmpSwitch.lockVisible === true && probe.cmpSwitch.chatRouted === true
+    && probe.cmpSwitch.streamed === true
+    && probe.cmpNoBubble && probe.cmpNoBubble.assistantAdded === 1
+    && probe.cmpNoBubble.companionAdded === 0
+    && probe.cmpPersona && probe.cmpPersona.ok === true
+    && probe.cmpPersona.statusPersona === 'tsundere'
+    && probe.cmpLife && probe.cmpLife.ok === true && probe.cmpLife.greeted === true
+    && probe.cmpTts && probe.cmpTts.hookable === true
+    && probe.cmpTts.modeGate === true && probe.cmpTts.forceMuted === true
+    && probe.cmpTts.markerLeaked === false
+    && probe.cmpPartition && probe.cmpPartition.ok === true
+    && probe.cmpPartition.aiLinesHiddenInCompanion === true
+    && probe.cmpPartition.voiceBoxMoved === true
+    && probe.cmpPartition.voiceSharedInCompanion === true
+    && probe.cmpNew && probe.cmpNew.ok === true
+    && chatBodies.length >= 1 && chatBodies[chatBodies.length - 1].persona === 'tsundere'
+    && !Object.prototype.hasOwnProperty.call(chatBodies[chatBodies.length - 1], 'spec')
+    && !Object.prototype.hasOwnProperty.call(chatBodies[chatBodies.length - 1], 'system')
     /* hits 是"自证式绿灯"的解毒剂：至少要有几次请求落到桩上，才说明
        ?bridge= 真的生效、被测的就是本桩而不是恰好跑着的真实控制台。 */
-    && hits >= 3;
+    && hits >= 3
+    /* 裁掉数字生命总览后，主动开口领取必须仍真的发生（不是只留个空函数）。 */
+    && drainHits >= 2;
   console.log(good ? "PANEL_RUNTIME_OK" : "PANEL_RUNTIME_FAIL");
   try { stub.close(); } catch { /* 忽略 */ }
   dropTempPanel();

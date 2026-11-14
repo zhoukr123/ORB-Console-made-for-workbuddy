@@ -1,0 +1,181 @@
+/* 伙伴形态：主开关、子菜单、无气泡对话主体。
+   只走设计令牌，不写死色值 —— 深浅色主题切换时这一块必须跟着走。
+   单独成文件是为了不往 panel.html 的两万行内联主脚本 / panel.css 里继续堆。 */
+
+/* ---------- 主开关 ---------- */
+.cm-master { border-left: 2px solid var(--accent); }
+.cm-master .slothead { display: flex; align-items: baseline; gap: 8px; }
+.cm-master-row { align-items: center; }
+.cm-switch {
+  display: inline-flex; padding: 3px; gap: 3px;
+  background: var(--bg-sunken, var(--accent-soft));
+  border: 1px solid var(--border); border-radius: var(--r-lg, 16px);
+}
+.cm-opt {
+  appearance: none; cursor: pointer; font: inherit;
+  font-size: calc(12.5px * var(--fs-scale, 1));
+  padding: 6px 16px; border: 0; border-radius: calc(var(--r-lg, 16px) - 3px);
+  background: transparent; color: var(--fg-soft);
+  transition: background .18s var(--ease, ease), color .18s var(--ease, ease);
+}
+.cm-opt:hover { color: var(--fg); }
+.cm-opt.on { background: var(--accent); color: #fff; font-weight: 600; }
+.cm-opt:disabled { opacity: .55; cursor: not-allowed; }
+.cm-opt:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+.cm-lock { margin-top: 10px; display: flex; align-items: center; gap: 9px; flex-wrap: wrap; font-size: calc(11.5px * var(--fs-scale, 1)); }
+.cm-lock[hidden] { display: none; }
+.cm-lock-badge {
+  flex: 0 0 auto; padding: 2px 9px; border-radius: var(--r-sm, 8px);
+  background: var(--accent-soft); color: var(--accent-fg); font-weight: 600;
+}
+.cm-lock.warn .cm-lock-badge { background: var(--danger-soft, var(--accent-soft)); color: var(--danger, var(--accent-fg)); }
+.cm-status { margin-top: 8px; font-size: calc(11px * var(--fs-scale, 1)); color: var(--fg-muted); }
+.cm-status.offline { color: var(--danger, var(--accent-fg)); }
+.cm-persona {
+  margin-top: 6px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  font-size: calc(11px * var(--fs-scale, 1)); color: var(--fg-muted);
+}
+.cm-persona[hidden] { display: none; }
+.cm-persona-label {
+  flex: 0 0 auto; padding: 2px 8px; border-radius: var(--r-sm, 8px);
+  background: var(--accent-soft); color: var(--accent-fg); font-weight: 600;
+}
+.cm-persona.warn .cm-persona-value { color: var(--danger, var(--accent-fg)); }
+/* 数字生命状态总览 / 观察统计行已下架（2026-11-12），对应样式一并移除。
+   观察授权按钮现在归在授权管理里，用一条细线与上面的能力清单分开。 */
+.cm-grant-observe {
+  margin-top: 10px; padding-top: 9px;
+  border-top: 1px solid var(--border);
+  display: flex; flex-direction: column; gap: 8px;
+}
+.cm-grant-observe > .note { margin-top: 4px; }
+
+/* ---------- 形态分区（2026-11-11 晚） ----------
+   用户要求：开伙伴模式只看到伙伴模式能调的东西，开助理模式同理。
+   这只是**显示层**的取舍 —— 安全不靠它，桥侧 handle() 按默认受限 + 逐项授权把关。
+   用 !important 是因为要盖过各 slotbox 自己的布局 display（flex/grid 都有）。 */
+.cm-mode-off { display: none !important; }
+
+/* ---------- 情绪与状态（模拟量，界面必须写明非真实感受） ---------- */
+.cm-affect-mood {
+  font-size: calc(12px * var(--fs-scale, 1)); font-weight: 600; color: var(--fg);
+}
+.cm-affect-bars { display: flex; flex-direction: column; gap: 4px; margin: 6px 0 8px; }
+.cm-affect-bar {
+  display: flex; align-items: center; gap: 8px;
+  font-size: calc(11px * var(--fs-scale, 1)); color: var(--fg-muted);
+}
+.cm-affect-bar > .k { flex: 0 0 62px; color: var(--fg-soft); }
+.cm-affect-bar > .track {
+  flex: 1; height: 6px; border-radius: 3px; overflow: hidden;
+  background: var(--border); position: relative;
+}
+.cm-affect-bar > .track > .fill {
+  position: absolute; top: 0; bottom: 0; left: 0; border-radius: 3px;
+  background: var(--accent); transition: width .25s ease;
+}
+.cm-affect-bar > .v { flex: 0 0 40px; text-align: right; font-variant-numeric: tabular-nums; }
+html.no-motion .cm-affect-bar > .track > .fill { transition: none; }
+
+/* ---------- 绘图（对话里的 PNG） ---------- */
+.cm-draw {
+  margin: 8px 0 2px; max-width: 100%;
+  border: 1px solid var(--border); border-radius: 10px; overflow: hidden;
+  background: var(--bg-soft, rgba(127,127,127,.06));
+}
+.cm-draw img { display: block; width: 100%; height: auto; image-rendering: pixelated; }
+.cm-draw-bar {
+  display: flex; align-items: center; gap: 8px; padding: 6px 9px;
+  font-size: calc(11px * var(--fs-scale, 1)); color: var(--fg-muted);
+  border-top: 1px solid var(--border);
+}
+.cm-draw-bar > .sp { flex: 1; }
+.cm-draw-bar > button {
+  cursor: pointer; padding: 3px 9px; border-radius: 8px;
+  border: 1px solid var(--border); background: transparent;
+  color: var(--fg); font-size: inherit; font-family: inherit;
+}
+.cm-draw-bar > button:hover { background: var(--accent-soft); }
+
+/* ---------- 子菜单 ---------- */
+.cm-submenus { display: flex; flex-direction: column; gap: 10px; }
+.cm-submenu {
+  border: 1px solid var(--border); border-radius: var(--r-lg, 16px);
+  background: transparent; overflow: hidden;
+}
+.cm-submenu[hidden] { display: none; }
+.cm-submenu > summary {
+  cursor: pointer; list-style: none; padding: 9px 13px;
+  font-size: calc(12.5px * var(--fs-scale, 1)); font-weight: 600; color: var(--fg);
+  display: flex; align-items: center; gap: 8px;
+}
+.cm-submenu > summary::-webkit-details-marker { display: none; }
+.cm-submenu > summary::before {
+  content: ''; width: 6px; height: 6px; flex: 0 0 auto;
+  border-right: 1.5px solid var(--fg-muted); border-bottom: 1.5px solid var(--fg-muted);
+  transform: rotate(-45deg); transition: transform .18s var(--ease, ease);
+}
+.cm-submenu[open] > summary::before { transform: rotate(45deg); }
+.cm-submenu > summary:hover { background: var(--accent-soft); }
+.cm-submenu > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.cm-slot { padding: 0 10px 10px; }
+/* 搬进子菜单的原有 slotbox 不再自带一层外框，避免卡片套卡片。 */
+.cm-slot > .slotbox { border: 0; box-shadow: none; background: transparent; padding: 0; margin: 0 0 10px; }
+.cm-slot > .slotbox:last-child { margin-bottom: 0; }
+.cm-slot .note { line-height: 1.6; }
+.cm-slot .field[hidden] { display: none; }
+
+html.no-motion .cm-opt,
+html.no-motion .cm-submenu > summary::before { transition: none; }
+@media (prefers-reduced-motion: reduce) {
+  .cm-opt, .cm-submenu > summary::before { transition: none; }
+}
+
+/* ---------- 伙伴形态：气泡复用助理模式 ----------
+   用户要求：伙伴消息与助理模式一致（左右分栏 + 边框气泡），不再抹平。
+   只保留两处必要的伴侣态差异：
+   ① 隐藏 persona 台词气泡（伴侣态不额外生成，避免和对话主体重复）；
+   ② 把伴侣头像小标调淡，强调“在场陪伴”而非“系统提示”。 */
+html[data-companion="on"] .msg.persona { display: none !important; }
+html[data-companion="on"] .msg.orb::before { opacity: .22; }
+
+/* ---------- 实时听麦克风按钮（仅伴侣模式显示） ---------- */
+#companionMic {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 32px; height: 32px; padding: 0; border-radius: 9px;
+  border: 1px solid var(--border); background: var(--bg-soft, var(--bg));
+  color: var(--fg); cursor: pointer; flex: 0 0 auto;
+}
+#companionMic svg { width: 18px; height: 18px; display: block; }
+#companionMic:hover { border-color: var(--accent); color: var(--accent); }
+#companionMic[hidden] { display: none; }
+#companionMic.listening { color: var(--danger, #e5484d); border-color: var(--danger, #e5484d); }
+#companionMic.listening svg { animation: cmpMicPulse 1s ease-in-out infinite; }
+@keyframes cmpMicPulse { 0%, 100% { transform: scale(1); } 50% { transform: scale(1.18); } }
+
+/* ---------- 伴侣形态：授权管理 ----------
+   每项一个开关，点了即时授权 / 收回；危险项用红色描边提示。
+   只是「单个能力的下放」，不提供全局开关。 */
+.cm-grant-scenes { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0 10px; }
+.cm-grant-scenes .chip { font-size: 12px; }
+.cm-grant-scenes .chip[data-act="revokeAll"] { border-style: dashed; opacity: .8; }
+.cm-grant-list { display: flex; flex-direction: column; gap: 8px; }
+.cm-grant-row {
+  display: flex; flex-direction: column; gap: 2px;
+  padding: 8px 10px; border: 1px solid var(--border);
+  border-radius: 9px; background: var(--bg-soft, transparent);
+}
+.cm-grant-row.on { border-color: var(--accent); background: var(--accent-soft); }
+.cm-grant-row .chip { align-self: flex-start; }
+.cm-grant-desc { font-size: 12px; opacity: .7; line-height: 1.45; padding-left: 2px; }
+.chip.danger { border-color: var(--danger, #e5484d); }
+.chip.danger.on { background: var(--danger, #e5484d); color: #fff; border-color: var(--danger, #e5484d); }
+
+/* 点了也做不了事的按键要看得出来「现在点不了」，否则用户只会以为按键坏了。
+   刻意不用 disabled 属性：一旦 disabled 连 title 都不弹，等于把原因也一起锁死了。 */
+.chip.blocked {
+  opacity: .45;
+  cursor: not-allowed;
+  filter: grayscale(.35);
+}

@@ -18,6 +18,7 @@
  *    内置插件无 origin，走原来的轻量路径，不受影响。
  */
 import { createArtifactGate } from "./pluginArtifactGate.mjs";
+import { createCapabilityFlow } from "./capabilityFlow.mjs";
 
 const ID_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
 const LEVELS = new Set(["S", "A"]);
@@ -517,6 +518,16 @@ export function createPluginHost(opts = {}) {
   const artifactGate = opts.artifactGate || createArtifactGate({
     epochProvider: typeof opts.epochProvider === "function" ? opts.epochProvider : null,
   });
+  /* 统一 admission 刻意放在 register 内部：HTTP 注册入口、installAll、
+     ingestPlugin、台账恢复最终都落到这一层，外层装饰式检查会被旁路绕过。 */
+  const capabilityFlow = opts.capabilityFlow || createCapabilityFlow();
+  const admissionContext = typeof opts.admissionContext === "function"
+    ? opts.admissionContext : () => ({});
+  const admissionCtx = () => { try { return admissionContext() || {}; } catch { return {}; } };
+  /* P2（2026-11-13）：运行期闸门。注册拦得住、运行拦不住等于没拦 —— 以前
+     run() 只查注册表，伙伴态只要过了 ops 层就能执行任意插件。这里把裁决权交给宿主，
+     宿主可按「内置只读插件 / 外部插件 / 授权 token」区分；未注入时行为与旧版一致。 */
+  const invocationPolicy = typeof opts.invocationPolicy === "function" ? opts.invocationPolicy : null;
 
   const entries = new Map(); // id -> { plugin, builtin }
   const builtinIds = new Set();
@@ -542,7 +553,12 @@ export function createPluginHost(opts = {}) {
       run: plugin.run,
       /* 跨生态摄入时由 pluginEcosystem 盖上：executable / declarative / descriptor。
          内置插件没有这个字段（它们天然可执行），列表侧按 builtin 兜底。 */
-      fidelity: typeof plugin.fidelity === "string" ? plugin.fidelity : "",
+      /* P3：fidelity 是能力事实，不是标签。市场插件的 run 只回元信息，
+         哪怕包里带 scripts/ 也从未被加载执行，因此不能标 executable。
+         只有宿主显式标 __orbNative 的原生模块（run 是真实实现）才保留。 */
+      fidelity: plugin.fidelity === "executable" && plugin.__orbNative !== true
+        ? "declarative"
+        : (typeof plugin.fidelity === "string" ? plugin.fidelity : ""),
     };
   }
 
@@ -560,6 +576,14 @@ export function createPluginHost(opts = {}) {
       const v = artifactGate.validate(plugin, { approvedBy: plugin.approvedBy || "" });
       if (!v.ok) return { ok: false, error: `artifact-gate:${v.code}`, gate: v };
     }
+
+    /* 唯一收敛点：伙伴形态 / 急停只读、不可信清单、descriptor 声明危险能力，
+       无论从哪个入口进来都在这里被挡。本地无 origin 的注册不受影响。 */
+    const admission = capabilityFlow.admitRegistration(plugin, {
+      ...admissionCtx(),
+      originHash: plugin.originHash || (plugin.origin && (plugin.origin.hash || plugin.origin.originHash)) || null,
+    });
+    if (!admission.ok) return { ok: false, error: `capability-gate:${admission.code}`, gate: admission };
 
     const p = normalize(plugin);
     entries.set(p.id, { plugin: p, builtin: false });
@@ -615,6 +639,14 @@ export function createPluginHost(opts = {}) {
   function run(id, args) {
     const entry = entries.get(id);
     if (!entry) return { ok: false, error: "unknown-plugin" };
+
+    if (invocationPolicy) {
+      let decision = null;
+      try { decision = invocationPolicy(id, entry.plugin, args); } catch { decision = { ok: false, code: "invocation-policy-threw" }; }
+      if (decision && decision.ok === false) {
+        return { ok: false, pluginId: id, error: String(decision.code || "invocation-denied"), gate: decision };
+      }
+    }
 
     runs++;
     byId[id] = (byId[id] || 0) + 1;

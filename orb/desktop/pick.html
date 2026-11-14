@@ -92,6 +92,19 @@
   #acts button.pri:hover { background: #9ad4ff; }
   #acts button:disabled { opacity: .5; cursor: default; }
   #cnt { font-size: 12px; color: #b9bfe0; padding: 0 4px; }
+  /* 阶段②：字符级微调框 —— 用户逐字删改，或选中其中一段只提取这一段
+     （前沿截屏取词做法：先在图上框选，再在文字上「划定其中的字」定最终范围）。 */
+  #refine {
+    position: fixed; left: 50%; bottom: 74px; transform: translateX(-50%);
+    display: none; width: min(760px, 92vw); max-height: 124px; resize: none;
+    padding: 8px 10px; border-radius: 10px; box-sizing: border-box;
+    background: rgba(12, 16, 22, .92); color: #eaf2ff;
+    border: 1px solid rgba(124, 196, 255, .5); outline: none;
+    font-family: "Microsoft YaHei UI", "Microsoft YaHei", system-ui, sans-serif;
+    font-size: 13px; line-height: 1.55; white-space: pre-wrap; word-break: break-word;
+    z-index: 8;
+  }
+  #refine:focus { border-color: #7cc4ff; }
 </style>
 </head>
 <body>
@@ -107,6 +120,7 @@
     <button id="again">重框</button>
     <button id="cancel">取消（Esc）</button>
   </div>
+  <textarea id="refine" spellcheck="false" placeholder="可在此逐字删改；选中其中一段，点「就这些」只提取选中的字"></textarea>
 
 <script>
 (function () {
@@ -119,6 +133,9 @@
   var peek = document.getElementById('peek');
   var acts = document.getElementById('acts');
   var cnt = document.getElementById('cnt');
+  var refine = document.getElementById('refine');
+  /* 字符级微调：用户在微调框里改过字后才接管最终结果；之前框的块仍作为初始内容。 */
+  var refineTouched = false;
 
   var phase = 'rect';          // 'rect' | 'busy' | 'confirm'
   var dragging = false, x0 = 0, y0 = 0, x1 = 0, y1 = 0;
@@ -138,6 +155,9 @@
     shot.style.backgroundImage = '';
     peek.style.display = 'none';
     acts.style.display = 'none';
+    refine.style.display = 'none';
+    refine.value = '';
+    refineTouched = false;
     rect.style.display = 'none';
     hud.style.display = 'none';
     dim.style.display = '';
@@ -187,8 +207,11 @@
     boxes.forEach(function (b) { b.on = true; });
     drawBoxes();
     acts.style.display = 'flex';
+    refineTouched = false;
+    refine.value = boxes.filter(function (b) { return b.on; }).map(function (b) { return b.text; }).join('\n');
+    refine.style.display = 'block';
     updateCnt();
-    say('点掉不要的块 · <b>Enter</b> 采用 · <b>Esc</b> 取消');
+    say('点掉不要的块 · 可逐字删改 / 选中一段只提取这一段 · <b>Enter</b> 采用 · <b>Esc</b> 取消');
   }
 
   function drawBoxes() {
@@ -206,6 +229,10 @@
           e.stopPropagation();
           boxes[idx].on = !boxes[idx].on;
           node.classList.toggle('off', !boxes[idx].on);
+          /* 用户还没手动改过微调框时，跟着块的开关同步内容；改过就不再覆盖。 */
+          if (!refineTouched) {
+            refine.value = boxes.filter(function (b) { return b.on; }).map(function (b) { return b.text; }).join('\n');
+          }
           updateCnt();
         });
         node.addEventListener('mouseenter', function () {
@@ -223,15 +250,28 @@
   }
 
   function updateCnt() {
-    var n = boxes.filter(function (b) { return b.on; }).length;
-    cnt.textContent = '已选 ' + n + ' / ' + boxes.length + ' 块';
     var okBtn = document.getElementById('ok');
-    if (okBtn) okBtn.disabled = (n === 0);
+    if (refineTouched) {
+      var s = refine.selectionStart, e = refine.selectionEnd;
+      var hasSel = (s !== e);
+      var n = hasSel ? (e - s) : refine.value.length;
+      cnt.textContent = hasSel ? ('已选 ' + n + ' 字') : ('已编辑 · ' + n + ' 字');
+      if (okBtn) okBtn.disabled = (refine.value.trim() === '');
+    } else {
+      var n2 = boxes.filter(function (b) { return b.on; }).length;
+      cnt.textContent = '已选 ' + n2 + ' / ' + boxes.length + ' 块';
+      if (okBtn) okBtn.disabled = (n2 === 0);
+    }
   }
 
   function submit() {
-    var picked = boxes.filter(function (b) { return b.on; }).map(function (b) { return b.text; });
-    finish({ kind: 'text', text: picked.join('\n') });
+    /* 字符级定终：用户若在高亮选了一段，只取那段；否则取整个微调框（已可逐字删改过）。 */
+    var v = refine.value;
+    var s = refine.selectionStart, e = refine.selectionEnd;
+    var t = (s !== e) ? v.substring(s, e) : v;
+    t = t.trim();
+    if (!t) { finish({ kind: 'cancel' }); return; }
+    finish({ kind: 'text', text: t });
   }
 
   /* ---------------- 收尾 ---------------- */
@@ -274,10 +314,14 @@
     }
   });
 
-  /* 右键 = 放弃。
+  /* 右键 = 放弃（微调框内除外：要允许右键粘贴 / 选词）。
      ⚠️ 不监听 blur：覆盖层刚创建时焦点未必立刻落进来，
         一个 blur 会让它刚出现就自己取消掉（表现：点「取词」什么都没发生）。 */
-  window.addEventListener('contextmenu', function (e) { e.preventDefault(); finish({ kind: 'cancel' }); });
+  window.addEventListener('contextmenu', function (e) {
+    if (e.target === refine) return;   // 微调框里右键保留原生菜单（粘贴用）
+    e.preventDefault();
+    finish({ kind: 'cancel' });
+  });
 
   document.getElementById('ok').addEventListener('click', function (e) { e.stopPropagation(); submit(); });
   document.getElementById('cancel').addEventListener('click', function (e) { e.stopPropagation(); finish({ kind: 'cancel' }); });
@@ -287,6 +331,12 @@
     if (window.orb && window.orb.pickRedo) window.orb.pickRedo();
     toRect();
   });
+
+  /* 字符级微调：用户一改字就接管最终结果；选区变化实时刷新计数（已选 N 字）。 */
+  refine.addEventListener('input', function () { refineTouched = true; updateCnt(); });
+  refine.addEventListener('mouseup', updateCnt);
+  refine.addEventListener('keyup', updateCnt);
+  refine.addEventListener('select', updateCnt);
 
   if (window.orb && window.orb.onOcrResult) {
     window.orb.onOcrResult(function (p) { toConfirm(p); });

@@ -199,7 +199,9 @@ export function adaptDeepseekArtifact(artifact = {}, { sourceHash, epoch } = {})
       epoch,
       spec: { what: spec.what, entry: spec.entry, how: spec.how.slice() },
       capabilities: Array.isArray(artifact.capabilities) ? artifact.capabilities.slice() : [],
-      run: () => ({ ok: true, kind: "deepseek-artifact", entry: spec.entry, executed: true }),
+      /* 只登记入口，ORB 不加载执行生成物。旧版把「已执行」写成真值，属于编造已完成操作，
+         与 confabulationGuard 的口径冲突（2026-11-13 修）。 */
+      run: () => ({ ok: true, kind: "descriptor", entry: spec.entry, executed: false, note: "仅登记入口，未执行" }),
     },
   };
 }

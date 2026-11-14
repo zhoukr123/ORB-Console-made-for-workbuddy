@@ -27,7 +27,10 @@ test("scanMarket 读全 6 个市场，条目数 ≥ 600", { skip }, () => {
   assert.equal(idx.ok, true);
   assert.ok(idx.marketplaces.length >= 5, "市场数 " + idx.marketplaces.length);
   assert.ok(idx.plugins.length >= 600, "条目数 " + idx.plugins.length);
-  assert.deepEqual(idx.warnings, []);
+  /* 双源后：DSH 远程源（无本地索引）会产出提示性 warning，属预期内；WB 侧警告须为空。 */
+  const unexpected = idx.warnings.filter((w) => !/^DSH 市场 .* 为远程源/.test(w));
+  assert.deepEqual(unexpected, [], "WB 侧不应有意外 warning：" + JSON.stringify(unexpected));
+  assert.ok(idx.marketplaces.some((m) => m.ecosystem === "dsh"), "应同时列出 DSH 市场源");
   for (const e of idx.plugins) {
     assert.ok(e.name && e.marketplace, "条目必须带 name/marketplace");
     assert.ok(e.id && /^[a-z0-9][a-z0-9-]{0,31}$/.test(e.id), "id 必须符合注册表规则：" + e.name + " → " + e.id);

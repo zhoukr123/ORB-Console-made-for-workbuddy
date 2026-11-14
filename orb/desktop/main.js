@@ -1,6 +1,7 @@
 const {
   app, BrowserWindow, ipcMain, screen, Tray, Menu, session,
   globalShortcut, clipboard, shell, dialog, desktopCapturer,
+  nativeImage, powerMonitor,
 } = require("electron");
 const path = require("node:path");
 const fs = require("node:fs");
@@ -389,7 +390,13 @@ if (!gotSingleInstanceLock) {
   // 否则会残留第二个「点了没反应」的托盘图标。
   app.quit();
 } else {
-  app.on("second-instance", () => {
+  app.on("second-instance", (_e, argv) => {
+    /* 开机自启拉起的那一次不算「用户又点了一次图标」：它只是把进程补上，
+       不该把面板拍到正在开机的人脸上。 */
+    if (Array.isArray(argv) && argv.includes(AUTO_START_FLAG)) {
+      log("[app] 开机自启的第二个实例：已有一个在跑，不抢焦点");
+      return;
+    }
     log("[app] 检测到第二个实例，聚焦已有窗口");
     if (panel) openPanel();
     else if (ball) { ball.show(); ball.focus(); }
@@ -468,6 +475,9 @@ const state = {
      录屏默认开：录屏时用户就是要它消失；截屏默认关：面板收起是额外动作，
      有人就喜欢截完还能直接粘贴进对话框。 */
   recHideConsole: true, snipHideConsole: false,
+  /* 关面板时说过一次「还在托盘里」没有。只说一次：关窗不退是设计，
+     但第一次不解释会让人以为没退出（或者以为卡住了）。 */
+  trayHintShown: false,
   // 视觉决策循环：主力 + 备选，主力失败自动切备选。
   // apiKey 只存在本机 .orbdata 下，不上传任何地方。
   vision: {
@@ -1088,7 +1098,7 @@ function createBall() {
     sendToBall("motion", motionOn);
     /* 个性偏好同理：面板先报、球后加载的话，不补推球就一直按默认人格演，
        用户会以为"选了人格没反应"。 */
-    sendToBall("character", Object.assign({}, characterCfg, { gifMeta: animMeta() }));
+    sendToBall("character", Object.assign({}, characterCfg, { gifMeta: animMeta(), pack: characterPackPayload() }));
   });
 }
 
@@ -1302,6 +1312,93 @@ function sendToPanel(channel, payload) {
 function sendToBall(channel, payload) {
   if (ball && !ball.isDestroyed()) ball.webContents.send(channel, payload);
 }
+
+/* ---------------- 角色包（2026-11-13） ----------------
+ * 用户自装角色包：只收图片 + 清单，永远不执行包内代码。
+ * 主进程负责读盘、校验、转 data: URL；渲染层零 fs 权限，CSP 也不用放宽。
+ * 模块是 ESM，而这里是 CJS，所以走动态 import 预热（文件里已有同样先例），
+ * 在 whenReady 里 await 一次，之后全同步取用。 */
+let charStore = null;
+let charPackMod = null;
+async function initCharacters() {
+  if (charStore) return charStore;
+  try {
+    const [storeMod, packMod] = await Promise.all([
+      import("../characterStore.mjs"),
+      import("../characterPack.mjs"),
+    ]);
+    charPackMod = packMod;
+    charStore = storeMod.createCharacterStore({
+      root: path.join(app.getPath("userData"), storeMod.ROOT_DIRNAME),
+    });
+    log("[character] 角色包存储就绪：" + charStore.stats().userPacks + " 个用户包");
+  } catch (e) {
+    log("[character] 初始化失败：" + ((e && e.message) || String(e)));
+  }
+  return charStore;
+}
+
+/* pluginPack 同样是 ESM：解 zip 要用它，但只在真装包时才加载，不占启动时间。 */
+let pluginPackMod = null;
+async function readZipLazy(buf) {
+  if (!pluginPackMod) pluginPackMod = await import("../pluginPack.mjs");
+  return pluginPackMod.readZip(buf);
+}
+/* 只按文件头判断，不必等模块加载。规则与 pluginPack.looksLikeZip 完全一致 ——
+   有人会把 zip 存成 .orbchar 或别的后缀，按扩展名判断会误拒。 */
+function looksLikeZipLazy(buf) {
+  return Buffer.isBuffer(buf) && buf.length > 4 && buf[0] === 0x50 && buf[1] === 0x4b
+    && (buf[2] === 0x03 || buf[2] === 0x05 || buf[2] === 0x07);
+}
+
+/**
+ * 当前激活角色包 → 渲染层能直接吃的东西。
+ * 内置包返回 null（页面自己带资源，不需要 base64 搬运）。
+ */
+function characterPackPayload() {
+  if (!charStore || !charPackMod) return null;
+  try {
+    const id = charStore.activeId();
+    if (id === charPackMod.BUILTIN_ID) return null;
+    const m = charStore.get(id);
+    if (!m) return null;
+    const toUrl = (rel) => {
+      const a = charStore.asset(id, rel);
+      return a.ok ? "data:" + a.mime + ";base64," + a.data.toString("base64") : "";
+    };
+    const gifSrc = {};
+    for (const [k, rel] of Object.entries(m.expressions || {})) {
+      const u = toUrl(rel);
+      if (u) gifSrc[k] = u;
+    }
+    let base = "";
+    if (m.base) base = toUrl(m.base);
+    /* 外部渲染器：读它写出来的最新一帧当底图。没有就是空的，页面自会回落到内置图。 */
+    if (!base) {
+      const f = charStore.latestFrame(id);
+      if (f && f.ok) base = "data:" + f.mime + ";base64," + f.data.toString("base64");
+    }
+    return {
+      id: m.id, name: m.name, renderer: m.renderer, base, gifSrc,
+      idlePool: m.idlePool, affinity: m.affinity, loopMs: m.loopMs,
+    };
+  } catch (e) {
+    log("[character] 组装包失败：" + ((e && e.message) || String(e)));
+    return null;
+  }
+}
+
+/** 角色包有任何变化（装 / 卸 / 切换）后统一走这里重新下发。 */
+function pushCharacter() {
+  try {
+    sendToBall("character", Object.assign({}, characterCfg, { gifMeta: animMeta(), pack: characterPackPayload() }));
+    /* 切回内置时底图要回用户头像（没设头像就是 icon.png），否则会停在上一张包图上。 */
+    if (!characterPackPayload()) sendToBall("avatar", avatarDataUrl());
+  } catch (e) {
+    log("[character] 下发失败：" + ((e && e.message) || String(e)));
+  }
+}
+
 function sendToBar(channel, payload) {
   if (recbarWin && !recbarWin.isDestroyed()) {
     try { recbarWin.webContents.send(channel, payload); return true; } catch { /* 窗口正在销毁 */ }
@@ -2969,6 +3066,62 @@ function attachEditContextMenu(win) {
   });
 }
 
+/* ---------------- 开机自启动（可选授权，默认关） ----------------
+ * 这是整个应用里唯一一项会**改系统状态**的设置（Windows 往 HKCU 的 Run 项写一条）。
+ * 所以三条纪律：
+ *   ① 默认关，只有用户在「设置 → 关于」或托盘里显式打开才写；
+ *   ② 关掉就立刻删项，不留残影；
+ *   ③ 回读系统真相再回报，写失败（组策略 / 权限）绝不说"已开启"。
+ *
+ * 为什么默认关还有一个现实原因：开机自启会在用户没看着的时候拉起桥、屏幕感知与
+ * 主动开口。那属于「它在场」的范畴，必须由用户自己决定，不能替他决定。
+ */
+const AUTO_START_FLAG = "--orb-autostart";
+const IS_AUTOSTART = process.argv.includes(AUTO_START_FLAG);
+
+function autoStartArgs() {
+  /* 开发 / 便携态的启动方式是 `electron.exe <app目录>`（见「启动 ORB 控制台.cmd」）。
+     只登记 execPath 而不带 app 路径，开机后得到的是一个空的 Electron 窗口 —— 这条踩过。 */
+  return app.isPackaged ? [AUTO_START_FLAG] : [path.join(__dirname, ".."), AUTO_START_FLAG];
+}
+
+function autoStartGet() {
+  try {
+    const s = app.getLoginItemSettings({ path: process.execPath, args: autoStartArgs() });
+    return {
+      ok: true,
+      supported: process.platform !== "linux",   // Linux 需要写 .desktop，Electron 不管
+      enabled: !!s.openAtLogin,
+      execPath: process.execPath,
+      platform: process.platform,
+    };
+  } catch (e) {
+    return { ok: false, supported: false, enabled: false, error: String((e && e.message) || e) };
+  }
+}
+
+function autoStartSet(on) {
+  const want = on === true;
+  try {
+    app.setLoginItemSettings({
+      openAtLogin: want,
+      path: process.execPath,
+      args: autoStartArgs(),
+    });
+  } catch (e) {
+    return { ok: false, supported: false, enabled: false, requested: want,
+      error: "系统拒绝了这项改动：" + String((e && e.message) || e) };
+  }
+  const after = autoStartGet();
+  return {
+    ...after,
+    requested: want,
+    /* 回读对不上 = 没真写成。这时候必须报失败，不能让界面显示"已开启"。 */
+    ok: after.ok && after.enabled === want,
+    error: after.ok && after.enabled === want ? "" : "系统没有把这项改动落盘（可能被组策略或权限限制）",
+  };
+}
+
 function buildTray() {
   // 重建前必须先销毁旧托盘：否则每次调用都会多出一个图标，
   // 而旧图标的 JS 引用被覆盖后再也收不到事件 ——
@@ -2985,6 +3138,16 @@ function buildTray() {
         if (i.checked) startSelectionWatch();
         else { stopSelectionWatch(); if (toolbar && !toolbar.isDestroyed()) toolbar.hide(); }
         buildTray();
+      } },
+    /* 与「设置 → 关于」里的开机自启开关**同源**：都走 autoStartSet，两处永远一致。 */
+    { label: "开机自启动（可选授权）", type: "checkbox", checked: (() => {
+        try { return autoStartGet().enabled === true; } catch { return false; }
+      })(),
+      click: (i) => {
+        const r = autoStartSet(i.checked);
+        if (!r.ok) log("[autostart] 设置失败:", r.error || "unknown");
+        else log("[autostart]", r.enabled ? "已开启" : "已关闭");
+        buildTray();   // 重建以对齐系统回读值（写失败时勾选状态要退回去）
       } },
     { type: "separator" },
     { label: "打开控制台页面", click: () => shell.openExternal(`http://127.0.0.1:${PORT}`) },
@@ -3048,6 +3211,9 @@ function showContextMenu() {
 app.whenReady().then(async () => {
   // 没抢到单实例锁的进程不建任何 UI（它马上会退出）。
   if (!gotSingleInstanceLock) return;
+  /* 角色包存储要在建悬浮球之前就绪：球一创建就会向主进程要当前角色，
+     晚一步的后果是「装了包但开机后还是内置图」，看起来像没装成功。 */
+  await initCharacters();
   /* 前台探针在这里就拉起来常驻。
      否则它要等到第一次 nativeForegroundRect() 才 spawn，而那一次必然返回 null
      （探针还没回 ready）——「系统端唤起 Snipaste 时面板别缩回」的判据正是靠它，
@@ -3198,6 +3364,10 @@ app.whenReady().then(async () => {
   buildEditMenu();
   attachEditContextMenu(ball);
   attachEditContextMenu(panel);
+  /* 开机自启拉起时不亮面板、不抢焦点：只把悬浮球与托盘备好。
+     真正的"唤醒"仍然要用户自己点（球 / Ctrl+Space / 托盘）——
+     开机自启动的是**在场**，不是**打扰**。 */
+  if (IS_AUTOSTART) log("[boot] 由开机自启拉起：面板不自动弹出");
 
   if (state.docked) dock(state.docked);
   sendToBall("avatar", avatarDataUrl());
@@ -3241,6 +3411,9 @@ app.whenReady().then(async () => {
      npm 也拉不到包，所以改用这条"用户主动打点"的路子 —— 反而更可控，
      不会把误触和无关点击也录进去。录制没开时按了不做任何事。 */
   reg(hk.recordMark, () => sendToPanel("record-mark", Date.now()));
+
+  /* 光标点取词（默认 Control+Alt+W）：光标停在词上按一下即取，不拖拽也不截图。 */
+  reg(hk.pick, doUiaPickHotkey);
 }).catch((e) => {
   /* 启动链是一整条 async：中间任何一步抛了（比如托盘图标缺失导致 new Tray 失败）
      都会让后面全部不执行 —— 应用起来没球、没面板、没快捷键，而日志里只有一行
@@ -3270,6 +3443,8 @@ const HOTKEY_DEFAULTS = {
   // 录制打点：鼠标停在目标上按一下，就把"当前坐标点一次"记进自动化。
   // 用它来补上"手动鼠标操作录不进去"这个缺口（全局鼠标钩子需要原生模块，本机不可用）。
   recordMark: "F9",
+  // 光标点取词（L0 视觉降级）：光标停在词上按一下即取，零截图 / 零 OCR / 零视觉。
+  pick: "Control+Alt+W",
 };
 
 function loadHotkeys() {
@@ -3438,7 +3613,31 @@ ipcMain.on("hold", (_e, v) => {
   else scheduleClose(400);
 });
 ipcMain.on("panel-open", () => openPanel());
-ipcMain.on("panel-close", () => closePanel());
+ipcMain.on("panel-close", () => {
+  closePanel();
+  /* 关窗不退是既定设计（托盘还在、进程还在），但用户看不到这件事 ——
+     第一次收起时说一句，之后靠托盘图标自己记住，不再打扰。 */
+  if (!state.trayHintShown) {
+    saveState({ trayHintShown: true });
+    try {
+      if (tray && !tray.isDestroyed()) {
+        tray.displayBalloon({
+          title: "ORB 还在托盘里",
+          content: "面板已收起，进程没有退出。要真正结束请右键托盘图标 →「退出 Orb」。",
+        });
+      }
+    } catch { /* 气泡在某些系统上不支持，忽略 */ }
+  }
+});
+/* 开机自启动：只有用户显式开关才写系统设置，改动后立即回读真相。 */
+ipcMain.handle("autostart-get", () => autoStartGet());
+ipcMain.handle("autostart-set", (_e, on) => {
+  const r = autoStartSet(on === true);
+  if (r.ok) log("[autostart]", r.enabled ? "已开启" : "已关闭");
+  else log("[autostart] 设置失败:", r.error || "unknown");
+  try { buildTray(); } catch { /* 托盘没起来不影响结果回报 */ }
+  return r;
+});
 ipcMain.on("voice-start", () => {
   if (!panel || !panel.isVisible()) openPanel();
   sendToPanel("voice-start");
@@ -3508,8 +3707,138 @@ function sanitizeCharacter(raw) {
 }
 ipcMain.on("character", (_e, cfg) => {
   characterCfg = sanitizeCharacter(cfg);
-  sendToBall("character", Object.assign({}, characterCfg, { gifMeta: animMeta() }));
+  sendToBall("character", Object.assign({}, characterCfg, { gifMeta: animMeta(), pack: characterPackPayload() }));
 });
+
+/* ---------------- 角色包（用户自装） ----------------
+ * 只收图片 + 一份 json 清单，**永远不执行包内代码** —— 这是与插件系统最大的不同：
+ * 插件是后端纯 JS 对象，角色包是纯数据。所以它可以对用户开放安装，
+ * 而插件安装必须走逐项授权。 */
+safeHandle("character-list", async () => {
+  await initCharacters();
+  if (!charStore) return { ok: false, error: "角色包模块未就绪" };
+  return {
+    ok: true, items: charStore.list(), active: charStore.activeId(), stats: charStore.stats(),
+    builtin: charPackMod.BUILTIN_ID,
+  };
+}, { ok: false, error: "读取角色包失败" });
+
+safeHandle("character-activate", async (_e, id) => {
+  await initCharacters();
+  if (!charStore) return { ok: false, error: "角色包模块未就绪" };
+  const r = charStore.activate(String(id || ""));
+  if (r.ok) pushCharacter();
+  return r;
+}, { ok: false, error: "切换角色失败" });
+
+safeHandle("character-remove", async (_e, id) => {
+  await initCharacters();
+  if (!charStore) return { ok: false, error: "角色包模块未就绪" };
+  const r = charStore.remove(String(id || ""));
+  if (r.ok) pushCharacter();
+  return r;
+}, { ok: false, error: "删除角色失败" });
+
+/* 安装：选 zip → 解包 → 过契约校验 → 原子落地 → 自动启用。
+   「装了就生效」是有意的：多一步"还要再点启用"，用户会以为装失败了。 */
+safeHandle("character-install", async () => {
+  await initCharacters();
+  if (!charStore) return { ok: false, error: "角色包模块未就绪" };
+  const r = await dialog.showOpenDialog({
+    title: "安装角色包",
+    filters: [{ name: "角色包", extensions: ["zip", "orbchar"] }],
+    properties: ["openFile"],
+  });
+  if (r.canceled || !r.filePaths.length) return { ok: true, canceled: true };
+  const src = r.filePaths[0];
+  let size = 0;
+  try { size = fs.statSync(src).size; } catch { return { ok: false, error: "读取不到这个文件" }; }
+  /* 压缩包本身也要设上限：解压前的大小是最省事的一道闸，挡掉明显不是角色包的大文件。 */
+  if (size > 32 * 1024 * 1024) return { ok: false, error: "压缩包 " + (size / 1048576).toFixed(1) + "MB，超过 32MB 上限" };
+  let buf;
+  try { buf = fs.readFileSync(src); } catch (e) { return { ok: false, error: "读取失败：" + ((e && e.message) || e) }; }
+  if (!looksLikeZipLazy(buf)) return { ok: false, error: "这不是一个 zip 包（按文件头判断，不看扩展名）" };
+  const z = await readZipLazy(buf);
+  if (!z.ok) return { ok: false, error: "解包失败：" + String(z.error || "") };
+  const res = charStore.install({ files: z.entries });
+  if (res.ok) {
+    charStore.activate(res.id);
+    pushCharacter();
+    openPanel();
+  }
+  return res;
+}, { ok: false, error: "安装角色包失败" });
+
+/* 插件市场三种入口（选文件 / 选文件夹 / 拖入）共用这一条。
+   渲染层已经把文件读成 base64 传过来了，这里只做「校验 / 落地」两件事：
+   dryRun=true 只校验不落盘 —— 用户还没点确认，磁盘上不该有任何变化。 */
+safeHandle("character-install-files", async (_e, payload) => {
+  await initCharacters();
+  if (!charStore) return { ok: false, error: "角色包模块未就绪" };
+  const raw = (payload && Array.isArray(payload.files)) ? payload.files : [];
+  if (!raw.length) return { ok: false, error: "没有收到文件" };
+  const files = [];
+  for (const f of raw) {
+    const p = String((f && f.path) || "");
+    const b64 = String((f && f.b64) || "");
+    if (!p || !b64) continue;
+    files.push({ path: p, data: Buffer.from(b64, "base64") });
+  }
+  if (!files.length) return { ok: false, error: "没有可用的文件" };
+
+  /* 单个压缩包：先只念中央目录判断它到底是不是角色包，不解压一个字节。
+     答"不是"就回 not-a-character-pack，渲染层据此落回插件安装链路 ——
+     为了这一句话把 20MB 的插件包 inflate 一遍纯属浪费。 */
+  let packFiles = files;
+  if (files.length === 1 && looksLikeZipLazy(files[0].data)) {
+    if (!pluginPackMod) pluginPackMod = await import("../pluginPack.mjs");
+    const listing = pluginPackMod.zipNames(files[0].data);
+    const hasManifest = listing.ok && charPackMod.namesHaveManifest(listing.names);
+    if (!hasManifest) return { ok: false, code: "not-a-character-pack", reason: "压缩包里没有角色清单" };
+    const z = await readZipLazy(files[0].data);
+    if (!z.ok) return { ok: false, error: "解包失败：" + String(z.error || "") };
+    packFiles = z.entries;
+  }
+
+  if (payload && payload.dryRun === true) {
+    const v = charStore.validate(packFiles);
+    if (!v.ok) return v;
+    const m = v.manifest;
+    /* 只回结构与计数，不回路径与内容 —— 预览面板不需要知道它存在哪个子目录里 */
+    return {
+      ok: true, dryRun: true,
+      summary: charPackMod.summaryOf(m),
+      totalBytes: v.totalBytes,
+      fileCount: packFiles.length,
+      expressions: Object.keys(m.expressions || {}),
+      idlePool: m.idlePool,
+    };
+  }
+
+  const res = charStore.install({ files: packFiles });
+  if (res.ok) {
+    charStore.activate(res.id);
+    pushCharacter();
+  }
+  return res;
+}, { ok: false, error: "安装角色包失败" });
+
+/* 给用外部渲染器的人一份可复制的路径 —— 他的程序往这个目录写帧就行。 */
+safeHandle("character-live-dir", async (_e, id) => {
+  await initCharacters();
+  if (!charStore) return { ok: false, error: "角色包模块未就绪" };
+  const dir = charStore.liveDir(String(id || ""));
+  return dir ? { ok: true, dir } : { ok: false, error: "只有外部渲染器类型的角色包才有这个目录" };
+}, { ok: false, error: "取目录失败" });
+
+/* 读帧：外部渲染器模式下拉最新一帧。页面按 fps 轮询这里。 */
+safeHandle("character-frame", async (_e, id) => {
+  await initCharacters();
+  if (!charStore) return { ok: false, error: "角色包模块未就绪" };
+  const f = charStore.latestFrame(String(id || ""));
+  if (!f || !f.ok) return { ok: false, error: "还没有帧" };
+  return { ok: true, url: "data:" + f.mime + ";base64," + f.data.toString("base64"), etag: f.etag };
+}, { ok: false, error: "读帧失败" });
 
 /* 动图的真实循环时长：球要「只播一遍」就必须知道一张 GIF 转完一圈是多少毫秒。
    浏览器没有这个 API（currentTime / duration 都不给），所以只读 GIF 的块结构
@@ -3866,6 +4195,33 @@ safeHandle("history-load", () => {
     return [];   // 首次运行 / 文件损坏都走这里
   }
 }, []);
+
+/* 删条目：只改历史列表 + 磁盘文件。
+ * 注意不是「抹除所有痕迹」—— 记忆 / 实体 / 灵魂卡 / 生活痕迹延续自这段对话，
+ * 是人物推演的产出来自对话，不是从历史文件里长出来的，delete 一码归一码。
+ * 谈 degenerate 的「留痕」需求：只删列表 Entry，不做记忆清理。 */
+safeHandle("history-del", (_e, id) => {
+  // id 可能来自不安全的上下文：只能做白名单，不能额外给权限。
+  if (typeof id !== "string" || !/^[0-9a-fA-F]{32,64}$/.test(id)) {
+    try { log("[history] 非法会话 id：" + String(id ?? "").slice(0, 80)); } catch {}
+    return { ok: false, error: "非法id" };
+  }
+  try {
+    const raw = fs.readFileSync(historyFile(), "utf8");
+    const list = JSON.parse(raw);
+    if (!Array.isArray(list)) { log("[history] 列表不是数组，拒绝删除："); return { ok: false, error: "层" }; }
+    const nBefore = list.length;
+    const keeps = list.filter((c) => !(c && typeof c === "object" && c.id === id));
+    if (keeps.length === nBefore) return { ok: false, error: "not-found" };
+    const tmp = historyFile() + ".part";
+    fs.writeFileSync(tmp, JSON.stringify(keeps, null, 2), "utf8");
+    fs.renameSync(tmp, historyFile());
+    return { ok: true, removed: nBefore - keeps.length };
+  } catch (err) {
+    try { log("[history] 删除失败：" + String((err && err.message) || err)); } catch {}
+    return { ok: false, error: "层" };
+  }
+}, () => ({ ok: false, error: "ipc-fallback" }));
 
 safeHandle("history-save", (_e, data) => {
   try {
@@ -4312,6 +4668,148 @@ safeHandle("ocr-pick", async () => {
     restoreAfterPick();
   }
 }, () => ({ ok: false, error: "取词通道不可用" }));
+
+/* 光标点取词（L0 视觉降级）：不拖拽、不截图、不 OCR，UIA 直接读光标下那一个词。
+   返回 {ok,text} / {ok:false,reason}。主进程热键与面板取词走同一条实现。 */
+async function uiaPickWord() {
+  const ps1 = path.join(__dirname, "uia-point.ps1");
+  let b64;
+  try { b64 = Buffer.from(fs.readFileSync(ps1, "utf8"), "utf16le").toString("base64"); }
+  catch (e) { return { ok: false, reason: "script-missing", error: String((e && e.message) || e) }; }
+  return new Promise((resolve) => {
+    let out = "";
+    const p = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", b64], { windowsHide: true });
+    p.stdout.on("data", (d) => { out += d.toString("utf8"); });
+    p.stderr.on("data", () => {});
+    let finished = false;
+    const finish = (r) => { if (finished) return; finished = true; resolve(r); };
+    p.on("error", (e) => finish({ ok: false, reason: "spawn-error", error: String((e && e.message) || e) }));
+    p.on("close", () => {
+      const line = String(out || "").split("\n").map((s) => s.trim()).find((s) => s.startsWith("{"));
+      if (!line) return finish({ ok: false, reason: "no-output" });
+      try {
+        const j = JSON.parse(line);
+        if (j.ok) finish({ ok: true, text: String(j.text || "").trim() });
+        else finish({ ok: false, reason: j.reason || "uia-empty" });
+      } catch { finish({ ok: false, reason: "parse-error" }); }
+    });
+    const to = setTimeout(() => finish({ ok: false, reason: "timeout" }), 8000);
+    if (to.unref) to.unref();
+  });
+}
+
+/* 取词热键（默认 Control+Alt+W）：光标停在词上按一下即取，零截图 / 零 OCR。
+   结果经面板展示并写剪贴板；面板没开就先开再发。 */
+async function doUiaPickHotkey() {
+  const r = await uiaPickWord().catch(() => ({ ok: false, reason: "exception" }));
+  if (r && r.ok && r.text) {
+    try { await clipboard.writeText(r.text); } catch {}
+    if (panel && panel.isVisible()) sendToPanel("uia-pick", r.text);
+    else { prefillQueue.push(r.text); openPanel(); }
+  } else if (panel && panel.isVisible()) {
+    sendToPanel("uia-pick-empty", (r && r.reason) || "empty");
+  }
+}
+
+safeHandle("uia-pick", () => uiaPickWord(), () => ({ ok: false, reason: "unavailable" }));
+
+/* 屏幕观察 L0 来源：读前台窗口的整篇结构化文本（UIA DocumentRange），零截图 / 零 OCR /
+   零视觉。命中返回 {ok,text}；读不到返回 {ok:false,reason}，由 describeFrame 走视觉兜底。 */
+async function uiaScreenText() {
+  const ps1 = path.join(__dirname, "uia-screen-text.ps1");
+  let b64;
+  try { b64 = Buffer.from(fs.readFileSync(ps1, "utf8"), "utf16le").toString("base64"); }
+  catch (e) { return { ok: false, reason: "script-missing", error: String((e && e.message) || e) }; }
+  return new Promise((resolve) => {
+    let out = "";
+    const p = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", b64], { windowsHide: true });
+    p.stdout.on("data", (d) => { out += d.toString("utf8"); });
+    p.stderr.on("data", () => {});
+    let finished = false;
+    const finish = (r) => { if (finished) return; finished = true; resolve(r); };
+    p.on("error", (e) => finish({ ok: false, reason: "spawn-error", error: String((e && e.message) || e) }));
+    p.on("close", () => {
+      const line = String(out || "").split("\n").map((s) => s.trim()).find((s) => s.startsWith("{"));
+      if (!line) return finish({ ok: false, reason: "no-output" });
+      try {
+        const j = JSON.parse(line);
+        if (j.ok) finish({ ok: true, text: String(j.text || "").trim() });
+        else finish({ ok: false, reason: j.reason || "uia-empty" });
+      } catch { finish({ ok: false, reason: "parse-error" }); }
+    });
+    const to = setTimeout(() => finish({ ok: false, reason: "timeout" }), 8000);
+    if (to.unref) to.unref();
+  });
+}
+
+safeHandle("screen-ax-text", () => uiaScreenText(), () => ({ ok: false, reason: "unavailable" }));
+
+/* ---------- 屏幕感知节奏的三个底层能力（2026-11-13，对齐前沿桌宠） ----------
+ *   input-idle-ms   —— 距离上一次**真实输入**过了多久。事件驱动截屏全靠它：
+ *                      连续两次采样里 idle 突然归零 = 用户刚动过，这才是该看的时候。
+ *   screen-app-info —— 前台进程名（per-app 感知哈希缓存的 key）+ 窗口标题。
+ *   screen-ocr-text —— 三层阶梯的第二层：本地 OCR。UIA 拿不到（画布 / 图片 / 自绘界面）
+ *                      才走它；它拿不到才轮到视觉模型花钱。 */
+
+/** 系统空闲时长。powerMonitor 给的是秒，这里统一成毫秒（前端只认毫秒）。 */
+safeHandle("input-idle-ms", () => {
+  try {
+    const sec = Number(powerMonitor.getSystemIdleTime()) || 0;
+    let state = "active";
+    try { state = String(powerMonitor.getSystemIdleState(60) || "active"); } catch {}
+    return { ok: true, idleMs: Math.max(0, Math.round(sec * 1000)), state };
+  } catch (e) {
+    return { ok: false, idleMs: null, error: String((e && e.message) || e) };
+  }
+}, () => ({ ok: false, idleMs: null, error: "读不到系统空闲时长" }));
+
+/** 前台应用（exe / pid / 标题）。读不到就诚实返回 ok:false —— 节奏模块会退到 other 档。 */
+safeHandle("screen-app-info", async () => {
+  try {
+    const n = await nativeForegroundRect();
+    if (n && n.ok) {
+      return {
+        ok: true, exe: String(n.exe || ""), pid: Number(n.pid) || 0,
+        title: String(n.title || ""), source: "native",
+      };
+    }
+    /* 常驻探针没就绪时不退到 PowerShell（1~3 秒，会把这个 500ms 级的调用拖死），
+       直接如实说没有 —— 调用方按 other 档处理，不会因此看不到东西。 */
+    return { ok: false, reason: "probe-not-ready" };
+  } catch (e) {
+    return { ok: false, reason: "probe-error", error: String((e && e.message) || e) };
+  }
+}, () => ({ ok: false, reason: "unavailable" }));
+
+/** 抓一张整屏图 → 本地 OCR → 只回文字。不给覆盖层、不给用户交互，纯后台。 */
+safeHandle("screen-ocr-text", async (_e, opts) => {
+  const o = opts && typeof opts === "object" ? opts : {};
+  const w = Math.max(320, Math.min(1600, Math.round(Number(o.width) || 1280)));
+  const h = Math.max(180, Math.min(900, Math.round(Number(o.height) || 720)));
+  try {
+    if (typeof ocrViaBridge !== "function") return { ok: false, layer: "ocr", reason: "no-ocr" };
+    const sources = await desktopCapturer.getSources({ types: ["screen"], thumbnailSize: { width: w, height: h } });
+    if (!sources || !sources.length) return { ok: false, layer: "ocr", reason: "no-source" };
+    let primary = "";
+    try { primary = String(screen.getPrimaryDisplay().id); } catch {}
+    const src = sources.find((s) => String(s.display_id) === primary) || sources[0];
+    const img = src && src.thumbnail;
+    if (!img || img.isEmpty()) return { ok: false, layer: "ocr", reason: "empty-frame" };
+    const size = img.getSize();
+    /* 用 nativeImage 把位图转 JPEG：**只在这一行短暂驻留内存**，函数返回后无人引用。
+       建议在临时变量里转完就丢，别挂到模块作用域。 */
+    const jpg = nativeImage.createFromBitmap(img.toBitmap(), { width: size.width, height: size.height })
+      .toJPEG(72);
+    if (!jpg || !jpg.length) return { ok: false, layer: "ocr", reason: "encode-failed" };
+    const dataUrl = "data:image/jpeg;base64," + jpg.toString("base64");
+    const ocr = await ocrViaBridge(dataUrl);
+    const text = String((ocr && ocr.text) || "").replace(/\s+/g, " ").trim();
+    if (!text) return { ok: false, layer: "ocr", reason: "no-text" };
+    return { ok: true, layer: "ocr", text: text.slice(0, 900), chars: Math.min(text.length, 900) };
+  } catch (e) {
+    return { ok: false, layer: "ocr", reason: "error", error: String((e && e.message) || e) };
+  }
+}, () => ({ ok: false, layer: "ocr", reason: "unavailable" }));
 
 /** 一次「抓图 → OCR → 确认」。返回 { ok, text?, dataUrl?, cancelled?, redo? }。 */
 async function ocrOnce(shot, rect) {
@@ -5439,6 +5937,37 @@ function purgeVidxMedia() {
   if (r.failed) log("[vidx] 有", r.failed, "个媒体文件删不掉（可能被占用），下轮再试");
 }
 const VIDX_PURGE_EVERY = 6 * 60 * 60 * 1000;
+
+/* 伙伴形态 · 屏幕观察：抓**一帧**低分辨率缩略图，交给渲染进程转给桥算变化分。
+   与 cap-sources / cap-open（录屏）刻意分开的三条理由：
+     ① 录屏链路要开视频流、要编码、要落盘；这里只要一张 320×180 的位图，然后立刻丢；
+     ② 面板侧拿不到录屏会话 id，也就无法顺带拿到其它帧 —— 授权面越小越好；
+     ③ 桥那边没有保存像素的地方（screenAware 只算分），所以这一帧的生命周期就在这一次 IPC 里。
+   macOS 需要用户在「系统设置 › 隐私与安全性 › 屏幕录制」里给本应用授权，Windows 无需额外操作。 */
+safeHandle("cap-frame", async (_e, opts) => {
+  const o = opts && typeof opts === "object" ? opts : {};
+  const w = Math.max(64, Math.min(1280, Math.round(Number(o.width) || 320)));
+  const h = Math.max(36, Math.min(720, Math.round(Number(o.height) || 180)));
+  const sources = await desktopCapturer.getSources({
+    types: ["screen"],
+    thumbnailSize: { width: w, height: h },
+  });
+  if (!sources || !sources.length) return { ok: false, error: "没有可用的屏幕源（可能未授予屏幕录制权限）" };
+  let primary = "";
+  try { primary = String(screen.getPrimaryDisplay().id); } catch { /* 取不到就用第一个源 */ }
+  const src = sources.find((s) => String(s.display_id) === primary) || sources[0];
+  const img = src && src.thumbnail;
+  if (!img || img.isEmpty()) return { ok: false, error: "这一帧是空的（可能未授予屏幕录制权限）" };
+  const size = img.getSize();
+  /* toBitmap() 给的是 BGRA、行优先、无 padding —— screenAware.toGrid 就是按这个格式解的。 */
+  const buf = img.toBitmap();
+  if (!buf || !buf.length) return { ok: false, error: "取位图失败" };
+  return {
+    ok: true, w: size.width, h: size.height,
+    bgra: buf.toString("base64"),
+    ref: String(src.display_id || ""),
+  };
+}, () => ({ ok: false, error: "抓帧失败（详见 .orbdata/orb.log）" }));
 
 safeHandle("cap-sources", async () => {
   /* types 必须显式给：不带 types 时 Electron 会连音频源一起枚举，

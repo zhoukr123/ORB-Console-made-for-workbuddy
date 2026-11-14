@@ -46,6 +46,10 @@ contextBridge.exposeInMainWorld("orb", {
 
   /* 状态 */
   getState: () => ipcRenderer.invoke("get-state"),
+  /* 开机自启动（设置 → 关于 里的可选授权项）。改了系统设置，所以只走 invoke，
+     返回值一定是"回读系统后的真相"，不是用户点了个什么就报什么。 */
+  autoStartGet: () => ipcRenderer.invoke("autostart-get"),
+  autoStartSet: (on) => ipcRenderer.invoke("autostart-set", on === true),
   getBridgeToken: () => ipcRenderer.invoke("bridge-token"),
   getVisionKey: (slot) => ipcRenderer.invoke("get-vision-key", slot),
   setVision: (patch) => ipcRenderer.invoke("set-vision", patch),
@@ -96,6 +100,8 @@ contextBridge.exposeInMainWorld("orb", {
   /* 会话历史（落盘到 <存储根>/history/conversations.json） */
   historyLoad: () => ipcRenderer.invoke("history-load"),
   historySave: (data) => ipcRenderer.invoke("history-save", data),
+  /* 会话历史右键菜单：只删列表 + 磁盘文件，不接触记忆/实体/灵魂卡/痕迹/调优层。 */
+  historyDel: (id) => ipcRenderer.invoke("history-del", id),
 
   /* 长期文件的存储根目录：录屏 / 历史 / 截图都挂在它下面。
      注意这里不给 fs、不给 shell、也不给通用 invoke ——
@@ -105,6 +111,19 @@ contextBridge.exposeInMainWorld("orb", {
   storageSet: (dir) => ipcRenderer.invoke("storage-set", dir),
   storageMigrate: () => ipcRenderer.invoke("storage-migrate"),
   storageOpen: (kind) => ipcRenderer.invoke("storage-open", kind),
+
+  /* 取词 L0：光标点取词（UIA 直读光标下那一个词，零截图 / 零 OCR / 零视觉）。
+     命中返回 {ok,text}，否则 {ok:false,reason}，由面板走 OCR / 视觉兜底。 */
+  uiaPick: () => ipcRenderer.invoke("uia-pick"),
+  /* 屏幕观察 L0 来源：读前台窗口整篇结构化文本（UIA DocumentRange），零视觉。 */
+  screenAxText: () => ipcRenderer.invoke("screen-ax-text"),
+  /* 屏幕观察 L1：后台整屏 OCR（不出覆盖层、不打断用户），UIA 拿不到时用它。
+     仍然只回文字，像素在主进程内转完 JPEG 就丢。 */
+  screenOcrText: (opts) => ipcRenderer.invoke("screen-ocr-text", opts || {}),
+  /* 感知节奏的两个观测量：距上次真实输入的毫秒数 / 前台应用 exe 与标题。
+     事件驱动截屏和 per-app 缓存都靠这两个，读不到就诚实返回 ok:false。 */
+  inputIdleMs: () => ipcRenderer.invoke("input-idle-ms"),
+  screenAppInfo: () => ipcRenderer.invoke("screen-app-info"),
 
   /* 长期记忆引擎（仿 dsh-meow-memory）：检索/读写都经主进程，渲染层只拿结果。
      同样守白名单——不给 fs、不给通用 invoke。recall 用于派发任务前注入上下文。 */
@@ -138,6 +157,10 @@ contextBridge.exposeInMainWorld("orb", {
   /* 屏幕录制：抓流与编码在渲染进程（MediaRecorder 直出 MP4），
      主进程负责落盘收尾。capChunk 传 ArrayBuffer，不接受 base64。 */
   capSources: () => ipcRenderer.invoke("cap-sources"),
+  /* 伙伴形态 · 屏幕观察（2026-11-11 晚）：抓**一帧**低分辨率缩略图就返回，
+     不开视频流、不建会话、不落盘。返回 { ok, w, h, bgra(base64) }，
+     渲染层转手交给桥算变化分，然后这份 buffer 就没有第二次用途了。 */
+  capFrame: (opts) => ipcRenderer.invoke("cap-frame", opts || {}),
   capOpen: (opts) => ipcRenderer.invoke("cap-open", opts),
   capChunk: (sessionId, data) => ipcRenderer.invoke("cap-chunk", sessionId, data),
   capClose: (sessionId, opts) => ipcRenderer.invoke("cap-close", sessionId, opts),
@@ -300,6 +323,17 @@ contextBridge.exposeInMainWorld("orb", {
   /* 面板指定悬浮球播某张动图（专属行为用：傲娇害羞、温柔晚安睡觉…）。
      只传动图 id，球的播放/关停/时长逻辑都在它自己那边。 */
   onGesture: (cb) => on("gesture", cb),
+  /* 角色包（2026-11-13）：用户自装的形象包。全部是数据，没有"执行"这个动作 ——
+     包内只允许图片与清单，任何脚本整包拒绝（见 orb/characterPack.mjs）。 */
+  characterList: () => ipcRenderer.invoke("character-list"),
+  characterInstall: () => ipcRenderer.invoke("character-install"),
+  characterActivate: (id) => ipcRenderer.invoke("character-activate", String(id || "")),
+  characterRemove: (id) => ipcRenderer.invoke("character-remove", String(id || "")),
+  characterLiveDir: (id) => ipcRenderer.invoke("character-live-dir", String(id || "")),
+  characterFrame: (id) => ipcRenderer.invoke("character-frame", String(id || "")),
+  /* 插件市场三入口（选择文件 / 选择文件夹 / 拖入）统一走这条：`files` 是
+     [{ path, b64 }]，`dryRun: true` 只校验不落盘（用来判断"这到底是不是角色包"）。 */
+  characterInstallFiles: (payload) => ipcRenderer.invoke("character-install-files", payload),
   /* 面板：发出任务的瞬间报一下，让悬浮球点头。 */
   taskSent: () => ipcRenderer.send("task-sent"),
   /* 指定手势：让球播某张动图（见 onGesture）。 */
@@ -307,6 +341,9 @@ contextBridge.exposeInMainWorld("orb", {
   onPrefill: (cb) => on("prefill", cb),
   onRecordMark: (cb) => on("record-mark", cb),   // 录制时的手动打点热键
   onNotice: (cb) => on("notice", cb),
+  /* 取词 L0：光标点取词命中后主进程把词推回来（零截图 / 零 OCR）。 */
+  onUiaPick: (cb) => on("uia-pick", cb),
+  onUiaPickEmpty: (cb) => on("uia-pick-empty", cb),
   /* 录制时的音频电平（0..100，每秒一帧）—— 设置页那两条电平条用它 */
   onCapLevel: (cb) => on("cap-level", cb),
   onPinState: (cb) => on("pin-state", cb),

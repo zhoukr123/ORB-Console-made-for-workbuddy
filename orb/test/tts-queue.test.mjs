@@ -31,6 +31,10 @@ let ttsAudio = null;
    它在 panel.html 更靠前的位置。真实面板里它负责掐掉 liveAudio，
    这里音频层全是桩，补一个空实现让 ttsKillSound 可跑；不改调度语义。 */
 function voiceStopAll(keep) { if (!keep) ttsAudio = null; }
+/* 伙伴态总闸 ttsCompanionMuted() 定义在 panel.html 更靠前的位置，不在抽取区间内；
+   队列调度单测只覆盖助理态行为，补一个恒 false 的桩。
+   伙伴态真行为由 test/companionTtsMute.test.mjs 单独验证。 */
+function ttsCompanionMuted() { return false; }
 function charNum0(v, lo, hi, def) { const n = Number(v); return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : def; }
 function ttsSpeak(text, opt) {
   const s = String(text == null ? '' : text).trim();

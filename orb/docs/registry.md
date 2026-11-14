@@ -6,7 +6,7 @@
 
 ## 一、桥侧模块（orb/*.mjs）
 
-共 105 个。按文件名排序，不按重要性 —— 排序规则一旦掺入主观判断就会天天变。
+共 165 个。按文件名排序，不按重要性 —— 排序规则一旦掺入主观判断就会天天变。
 
 **故意不记行数**：行数每次修 bug 都变，把它放进文档等于让「漂移检测」
 每次提交都红一次，红到最后就没人看了。
@@ -15,7 +15,11 @@
 
 | 模块 | 它是什么 | 对外导出 |
 |---|---|---|
+| `affectAppraisal.mjs` | affectAppraisal.mjs — 对话内容 / 背景 → 白名单情绪事件（2026-11-13） | `IDLE_MS` `MAX_EVENTS_PER_TURN` `MAX_TEXT_CHARS` `MOOD_LABELS` `appraiseBackground` `appraiseText` `appraiseTurn` |
 | `affectGate.mjs` | Affect Gate：只回答一个问题——「ORB 此刻该不该主动开口」。 | `DEFAULT_SPEAK_TIER` `GATES` `SPEAK_TIERS` `SPEAK_TIER_IDS` `createAffectGate` `inferTierFromText` |
+| `affectSessions.mjs` | affectSessions.mjs — 情绪按会话保存（2026-11-13 用户口径落地） | `createAffectSessions` `normalizeSessionId` |
+| `affectState.mjs` | 模拟情绪状态层（simulated affect state）——「会变的心，不是一堆记忆」。 | `DENY` `DIMS` `EVENT_IDS` `FAST` `MOOD` `MOOD_ANCHOR` `MOOD_IDS` `MOOD_VALUES` `createAffectState` |
+| `affectVault.mjs` | 情感域隔离 vault（构建期内建，零外部依赖）。 | `DENY` `createAffectVault` |
 | `anchorResolver.mjs` | anchorResolver（确定性锚定解析，可单测） | `ACTION_ERROR_CODES` `AGENT_DESKTOP_LIMITS` `ANCHORABLE` `DEGRADATION_CODES` `DEGRADE_TO` `ELEMENT_BACKENDS` `ELEMENT_REF_SCHEMA_VERSION` `REF_BINDING_ERRORS` `V13_METRICS` `V13_THRESHOLDS` `addDeltaToArgs` `bindRefVersion` `buildTreeSelector` `checkRefBinding` `classifyActionError` `classifyAgentDesktopError` `createAnchorResolver` `createTreeCache` `decideDegradation` `decideEscalation` `isSelfElectronWindow` `matchTreeNode` `normalizeElementRef` `normalizeElementRefWithBinding` `parseSnapshotTree` `preferSnapshotRef` `primaryPoint` `pruneSnapshotTree` `refBindingExtra` `resolveTreeNode` `treeFingerprint` `validateRefBinding` `verifyEffect` |
 | `apiChannel.mjs` | API 通道的用户开关 —— 宿主侧**唯一**状态源。 | `USER_DISABLED` `createApiChannel` `defaultState` `normalizeState` |
 | `appIntent.mjs` | 应用意图解析：静态能力表 + 查表函数，不猜、只查表。 | `APPS` `APP_COUNT` `CONFIDENCE_GATE` `DEEP_LINKS` `FORBIDDEN_SCHEMES` `LAUNCH_EVIDENCE` `appMatrix` `canDirectOpen` `deepLinkAudit` `extractKeyword` `findApp` `namedBrowser` `planClientLaunch` `registerDeepLink` `resolveAppAction` `resolveClientAction` `resolveDeepLink` `resolveWebLanding` `wantsClient` |
@@ -31,21 +35,43 @@
 | `batchA.mjs` | 报告B §7 批次A 第 5、6 项 —— 纪律层纯函数（单一真相源）。 | `DEGRADE_CODES` `SEARCH_LIKE_KEYS` `UNTRUSTED_SOURCES` `V12_CONTRACT` `authorizeDomain` `classifyDegrade` `degradeRecord` `isPrivateHost` `isSearchLike` `isUntrustedSource` `searchExemptAudit` `structuredMarker` |
 | `bridge.mjs` | ORB 桥：面板（Electron 渲染进程）与外部能力之间的唯一进出通道。 | — |
 | `browserProvider.mjs` | 浏览器操控 Provider 协议：ORB 侧纯逻辑状态机。 | `BROWSER_METHODS` `BROWSER_PROTOCOL_VERSION` `createBrowserProvider` |
+| `capabilityFlow.mjs` | M3 capabilityFlow —— 值级污点 + sink 策略表 + 注册统一准入（构建期内建，零外部依赖）。 | `DANGEROUS_CAPABILITIES` `DENY` `READ_ONLY_SINKS` `SINKS` `TAINT` `createCapabilityFlow` `derive` `parseUntrusted` `tag` |
 | `capabilityRegistry.mjs` | 能力清单（capabilityRegistry） | `AGENT_DESKTOP_VERSION` `CAPABILITIES` `ELEMENT_REF_SCHEMA_VERSION` `authorizedByOf` `capabilityManifestEntry` `confirmRequiredSet` `governWrite` `isReadOnly` `isStopExempt` `manifestFor` `requiresConfirmOf` `revocableOf` `revocableSet` `stopExemptSet` `table` `toMarkdown` |
+| `characterPack.mjs` | C-3 characterPack —— 可安装角色包的契约与校验（2026-11-13）。 | `DENY` `EXPR` `EXPR_IDS` `EXPR_OPTIONAL` `LIMITS` `MODEL_KEYS` `RENDERER` `SCHEMA` `builtinManifest` `checkCompleteness` `checkEntry` `checkPack` `locateManifest` `looksLikeVrm` `namesHaveManifest` `parseManifest` `safeRel` `summaryOf` |
+| `characterStore.mjs` | C-3 角色包存储与生命周期（2026-11-13）。 | `ACTIVE_FILE` `BUILTIN_ID` `ROOT_DIRNAME` `STAGING_DIR` `createCharacterStore` `mimeOf` |
+| `chatGrounding.mjs` | 对话接地（chat grounding）：把记忆 / 情感域 / 模拟状态**由服务端**拼进伙伴态 system。 | `FOOTER` `HEADER` `LIMIT` `buildGroundingBlock` `eligible` `neutralizeText` |
 | `cmdDanger.mjs` | 命令通道危险判定（硬闸） | `commandChannelArgs` `hardDangerOp` |
 | `cmdGuard.mjs` | 命令通道准入闸门（纯逻辑，便于单测；bridge 直接调用）。 | `createCommandGate` |
 | `cmdchan.mjs` | （无头部说明） | `buildOpenWith` `classifyApp` `copyEntry` `launchApp` `moveEntry` `normalizeCmdOp` `renameEntry` `runCommandOp` `writeTextFile` |
+| `companionMode.mjs` | 伙伴形态可信内核（构建期内建，零外部依赖）。 | `CAPABILITY_MAX` `CHAT` `DENY` `GROUNDING_MAX` `MODE` `READ_ONLY_METHODS` `READ_ONLY_SINKS` `SIDE_EFFECT_GET_PATHS` `SINKS` `STATE` `createCompanionMode` `sanitizeChatPayload` |
+| `companionPersona.mjs` | 伙伴形态人格规格（构建期内建，服务端权威，零外部依赖）。 | `CHAT_RULES` `DEFAULT_PERSONA` `DRAW_CAPABILITY` `PERSONA_IDS` `PERSONA_OFF` `PERSONA_SPEC` `buildChatSystemPrompt` `normalizePersonaId` `personaSummary` `withCapability` `withGrounding` |
+| `companionPlugins.mjs` | companionPlugins.mjs — 10 维差距的原生只读插件（2026-11-13） | `AMBIENT_EVENTS` `companionPluginDefs` `createAmbientSignalSourcePlugin` `createAuditExportPlugin` `createEcosystemExportPlugin` `createGroundingSourcePlugin` `createIdleConsolidationPlugin` `createObservationBudgetPlugin` `createProspectiveIntentPlugin` `createRecallPolicyPlugin` `createScreenTextStructPlugin` |
+| `companionStrategy.mjs` | 表达策略层（expression strategy）—— 让情绪影响**说什么**，而不只是说不说。 | `FRESH_MS` `LABEL` `PERIOD_QUIET` `STRATEGY` `TEXT` `chooseStrategy` |
+| `confabulationGuard.mjs` | 确定性「自信编造」终检（epistemic grounding gate） | `CODES` `MAX_TEXT` `createConfabulationGuard` `inspectReply` |
+| `consequenceModel.mjs` | 个人世界模型 / 后果预测（consequence model）—— G3 的收敛版。 | `DECISION_LOSS_SILENT` `EVENT_IDS` `JUST_SPOKE_MS` `JUST_SPOKE_PENALTY` `PERSONA_NEUTRAL` `PERSONA_PROFILE` `PRESSURE_FULL_MS` `PRESSURE_WEIGHT` `PRIOR` `REASON` `VERDICT` `createConsequenceModel` `personaProfile` |
+| `consolidationGate.mjs` | consolidationGate.mjs — 睡眠巩固的调度闸门（2026-11-13） | `GATE` `createGate` |
+| `contextTax.mjs` | 上下文税统计（PART A.1）。 | `CATEGORIES` `estTokens` `measure` |
+| `coopanionSafety.mjs` | Coopanion 安全直觉（PART B.3）。 | `GRANT_EXPLAIN` `HARD_REJECT_KEYWORDS` `USER_INPUT_FREEZE` `assess` `directiveOnUserInput` `explainGrant` |
 | `costLedger.mjs` | 成本账本（costLedger） | `DEFAULT_PRICING` `createCostLedger` `estimateTokens` |
+| `creditLedger.mjs` | creditLedger.mjs — 收益分配：把「有用」记到具体动作与记忆条目上（2026-11-13） | `CHANNEL` `OUTCOME` `createCreditLedger` |
+| `desktopAgent.mjs` | desktopAgent.mjs — 伙伴形态电脑操纵的原生执行适配器（2026-11-13） | `ACTIONS` `DEFAULT_GRANT_TOKENS` `DESKTOP_OPS` `DESKTOP_SINKS` `createDesktopAgent` `sanitizeAction` |
+| `digitalLife.mjs` | 数字生命编排层：把 M2 / M3 / M4 / M5 / M6 与情感域串成一条链。 | `DENY` `MODULES` `createDigitalLife` |
 | `dispatcher.mjs` | 任务派发器（dispatcher） | `createDispatcher` `keywords` |
 | `dreamConsolidator.mjs` | Dream 记忆整理层（桥侧纯逻辑，可单测） | `CONSOLIDATION_PHASES` `DEFAULT_QUOTA` `TRUST_LEVELS` `UNVERIFIED_PREFIX` `createDreamConsolidator` `isEligible` `similarity` |
 | `dsh-mcp-launcher.mjs` | dsh-mcp 启动器 | — |
+| `dshAdapter.mjs` | dshAdapter.mjs — DeepSeek Harness 插件 → ORB 控制台的「转译适配层」 | `DSH_CLI_DEFAULT_CMD` `DSH_STORE_FILE` `downloadBuffer` `extractTarGz` `findDshManifest` `installDshPlugin` `installFromDshLocalDir` `parseDshCliList` `probeDshCli` `readPersistedDsh` `resolveDshSource` `translateDshManifest` `writePersistedDsh` |
+| `ecosystemReplay.mjs` | ecosystemReplay.mjs — 整包导出 / 导入重放（2026-11-13） | `MAX_ITEMS` `MAX_PACK_CHARS` `MAX_STR` `PACK_FORMAT` `TICKET_TTL_MS` `buildEcosystemPack` `createEcosystemReplay` `packDigest` `sanitizeManifest` `stableStringify` `verifyPack` |
+| `emotionRegulation.mjs` | emotionRegulation.mjs — 情绪自主调节（2026-11-13） | `FAMILY` `LABEL` `RUMINATION_TURNS` `choose` |
 | `epoch.mjs` | 能力时钟：给「一次副作用」签发 capability，执行前后校验是否仍属当代。 | `createEpochClock` |
 | `events.mjs` | 事件记录：采样/限流、UIA 退化、脱敏转义、凭据不进日志、events.jsonl 幂等 flush。 | `REASON_CODES` `createEventRecorder` |
 | `executionBridge.mjs` | 执行桥接层：把治理层决策翻译成两条执行通道的真实指令形态。 | `planExecution` `runPlan` `toBrowserCall` `toDesktopCall` |
 | `expertContract.mjs` | 专家契约（expertBook）：把"这个专家能做什么"从散落的代码变成一份可校验的声明。 | `DEFAULT_BOOK` `DEFAULT_CONTRACT` `SCOPES` `arbitrate` `createExpertBook` `defaultBookPath` `normalizeContract` `toMarkdown` |
 | `expertTeam.mjs` | 专家团模式 = 任务分配机制（orchestrator-workers），**不是**审查/复核机制。 | `LEAD` `WORKER_ROLES` `WORKER_STATUS` `createExpertTeam` |
 | `exporter.mjs` | 导出器：各格式纯函数 + 原子落盘。零三方依赖，fs/时间均可通过 opts 注入。 | `CSV_BOM` `EXPORT_SECTIONS` `buildSource` `createExporter` `evidenceSection` `markTempDisposition` `sectionToggle` |
+| `expressionMap.mjs` | M5 expressionMap —— 结构事件 → 姿态 / 气泡白名单映射（构建期内建，零外部依赖）。 | `DENY` `EVENT` `EVENT_IDS` `STATE` `STATE_IDS` `VISUAL_IDS` `createExpressionMap` |
+| `externalEvents.mjs` | 不可信外部事件源（ComBodied 的事件式感知，ORB 收敛版）。 | `ACTOR_EXTERNAL` `SOURCES` `TAINT_UNTRUSTED` `createExternalEvents` |
 | `fastPath.mjs` | 快速筛查：大文件/录屏音轨绝不进模型输入，只给 header/时长/内容哈希/采样窗口。 | `REASON_CODES` `createFastPath` |
+| `fatigue.mjs` | fatigue.mjs — 用精力项判生理疲劳，并按时段决定要不要提醒休息（2026-11-13 用户口径） | `STAGES` `assess` `energyDrag` `isRestPeriod` |
 | `freetier.mjs` | 自由路由（FreeTier） | `createFreeTier` `intentToCmdOp` `normalizeIntent` `parseOpenIntent` |
 | `governanceCore.mjs` | 治理总闸：四档矩阵的唯一真相源。 | `MODES` `TIERS` `describeMode` `enabledGovernance` `isTierAEnabled` `isTierBEnabled` `resolveMode` |
 | `guiLock.mjs` | GUI 独占锁（guiLock） | `createGuiLock` |
@@ -53,11 +79,28 @@
 | `injectable.mjs` | 可注入纪律条款汇总 —— 单一真相源。 | `SECTIONS` `render` |
 | `intentFallback.mjs` | 意图兜底：schema 约束的「只能选、不能造」（2026-11-07） | `FALLBACK_CACHE_MAX` `buildIntentSystemPrompt` `buildIntentUserPrompt` `createIntentFallback` `extractJson` `needsFallback` `validateIntentResult` |
 | `intentMissLog.mjs` | 意图未命中日志（2026-11-07 · 数据驱动扩词表） | `MAX_MISS_ENTRIES` `MAX_MISS_TEXT` `createMissLog` `missKey` `missLog` |
+| `interoception.mjs` | interoception.mjs — 内感受：把「身体状态」变成**判断语境**，而不只是一堆数字 | `TONE` `feel` `proactivityScale` |
+| `interruptRecovery.mjs` | interruptRecovery.mjs — 打断恢复：被打断的那一轮怎么收尾、下一轮怎么接 | `KIND` `STALE_MS` `WINDOW_MS` `asksToResume` `classify` `createInterruptTracker` |
+| `interventionPolicy.mjs` | 可接受的介入政策（ComBodied arXiv:2608.10915 的 admissible intervention policy 落地）。 | `DENY` `POLICY_FIELDS` `STAGE` `createInterventionPolicy` |
+| `intrinsicMotives.mjs` | 内在动机 / 自生成目标（intrinsic motives）—— G4 的收敛版。 | `DENY` `GOAL` `GOAL_IDS` `GOAL_TEXT` `NEED` `NEED_IDS` `SIGNAL` `SIGNAL_IDS` `createIntrinsicMotives` |
+| `lifeAdvance.mjs` | 进阶能力编排层：介入政策 / 生命度量 / 不可信外部事件源。 | `DENY` `SHADOW` `createLifeAdvance` `policyContextFromForm` |
+| `lifeIdle.mjs` | 空闲巩固（sleep-time compute 的 ORB 收敛版） | `IDLE_MS` `TICK_MS` `createLifeIdle` |
+| `lifeMetrics.mjs` | 生命度量：把「像不像生命」从口号变成可断言的指标。 | `METRIC` `createLifeMetrics` |
+| `lifeModels.mjs` | 成长日志 / 只读自我模型 / 技能候选批准链。 | `CANDIDATE` `DENY` `createLifeModels` |
+| `lifeProactivity.mjs` | 常驻主动开口（resident proactivity）—— 让伙伴「不是只有被问才回应」。 | `DEFAULT_TTL_MS` `DENY` `EVENT` `EVENT_IDS` `GRANT_SCOPE` `MAX_LOG` `MAX_TTL_MS` `MODE` `REASON_TEXT` `createLifeProactivity` `senseTime` |
+| `lifeTraces.mjs` | 生活痕迹层（life traces）——「人设能写，生活痕迹写不出来」的 ORB 收敛版。 | `DENY` `GENESIS` `KIND` `KIND_IDS` `MAX_ENTRIES` `SOURCE` `createLifeTraces` |
 | `logBus.mjs` | 日志总线：枚举校验 + 白名单 + 脱敏转义 + 限流 + 按天分类 jsonl 轮转。 | `CATEGORIES` `LEVELS` `RETENTION_DAYS` `createLogBus` |
+| `ltrr.mjs` | LTRR（Long-Term Retention & Recall）—— 跨周记忆保持率，可测但不伪造。 | `REASON` `WEEK_MS` `createLtrr` |
 | `mdEscape.mjs` | ESM 侧入口：实现只有 desktop/mdEscape.cjs 一份，这里做转发。 | — |
 | `memoryBudget.mjs` | I-08 动态记忆预算 | `BASE_BUDGET` `BUDGET_MODES` `HARD_CAP` `MEMORY_TIERS` `budgetFor` `createMemoryBudget` |
+| `memoryDecay.mjs` | memoryDecay.mjs — 艾宾浩斯遗忘曲线（记忆逐时间遗忘，2026-11-13） | `HITS_MAX` `TIERS` `createHitStore` `evictable` `powerRetention` `retention` `retentionOf` `score` `stabilityOf` `tierFor` `trimRanked` |
+| `memoryView.mjs` | 桥侧只读记忆视图（memory view）—— 把七层记忆库接进伙伴态链路。 | `LEVEL_TIER` `WEEK_MS` `createMemoryView` `isCurrent` |
+| `mindWander.mjs` | mindWander.mjs — 走神 / 默认模式网络（DMN），2026-11-13 | `ENGINE` `POLICY` `PROMPT` `plan` `quotaLeft` |
+| `moodCongruence.mjs` | moodCongruence.mjs — 心境一致性检索 + 去偏（mood-congruent retrieval, 2026-11-13） | `DEBIAS_AT` `MOOD_VALENCE` `debias` `moodDelta` `valenceOf` |
 | `mousehook.mjs` | ══════════ 全局鼠标钩子 ══════════ | `hookState` `mouseHookRunning` `startMouseHook` `stopMouseHook` `suppressMouseHook` |
+| `narrativeSelf.mjs` | 叙事自我 / 自传索引（narrative self）—— 回答「我是谁」不再只靠一张静态人格卡。 | `DENY` `KIND` `KIND_IDS` `MAX_ENTRIES` `OUTCOME` `OUTCOME_IDS` `PERSONA_IDS` `PERSONA_NAME` `SHARED_PERSONA` `createNarrativeSelf` |
 | `observeRouter.mjs` | Observe 路由：只记录判定，绝不建 Ticket、绝不执行任何动作。 | `REASON_CODES` `createObserveRouter` |
+| `openThreads.mjs` | C-1 openThreads —— 未完成线程（分支森林）· 纯逻辑，零模型、零 IO、零随机。 | `ANCHOR_MAX` `DUE` `MAX_HITS` `MAX_THREADS` `OPEN_DUE_MS` `ORB_DUE_MS` `ORIGIN` `STAKE` `STATE` `STATE_IDS` `TTL` `clampAnchor` `createOpenThreads` `hints` `stakeWeight` |
 | `orb-mcp-server.mjs` | orb-mcp-server —— 把 ORB 的原生能力包成一个标准 MCP server。 | — |
 | `outbox.mjs` | 发件箱（outbox） | `createOutbox` `dedupeKeyOf` |
 | `outcomeEvidence.mjs` | 界面证据候选（outcomeEvidence） | `diffLines` `stabilize` |
@@ -69,21 +112,32 @@
 | `p2SiteAdapter.mjs` | P2 · 站点适配器：capability 表 + actionGate 闸门 + 通用兜底。 | `CHANNELS` `CONFIDENCE_THRESHOLD` `DEEP_ADAPTED_SITES` `GENERIC_FALLBACK` `INJECTABLE_ADAPTER_RULE` `SITE_CAPABILITIES` `SITE_STATS` `actionGate` `assertVisionDecisionOnly` |
 | `p3VerifyLite.mjs` | P3 · 亲测验收 Lite + 五段验收引擎。 | `INJECTABLE_VERIFY_RULE` `STAGES` `STAGE_CHECKS` `VERIFY_SIGNALS` `checkStage` `claimDone` `verifyLite` |
 | `perfBaseline.mjs` | 性能基线：只生成 20×3 采样计划与采集/统计机制，不产生任何结果。 | `createBaseline` |
+| `personaDraft.mjs` | 人格共创草稿（descriptor，不是运行时注入通道） | `DENY` `FIDELITY` `STATUS` `createPersonaDraft` |
+| `personaMemory.mjs` | 人格专属记忆（character private memory）—— 激活某个人格时，只带出这个人的自我、规矩与常谈。 | `ALL_LEVELS` `HEADER` `OWNER_SHARED` `PRIVATE_LEVELS` `SEED` `SEED_IDS` `SHARED_LEVELS` `blockFor` `filterRows` `isPrivate` `seedFor` `snapshot` |
 | `personaSlots.mjs` | 语气三槽（personaSlots）：给五个性格再叠一层"此刻该用什么温度说话"。 | `SLOTS` `createPersonaSlots` `targetSlot` |
 | `pluginAdapters.mjs` | pluginAdapters.mjs — 跨生态「插件消费层」（已进 orb/，与 pluginHost / pluginArtifactGate 同目录） | `ARTIFACT_ORIGINS` `adaptAgentPack` `adaptDeepseekArtifact` `adaptMcpConnector` `adaptSkill` `adaptWorkbuddyPlugin` `createArtifactGate` `createDemoHostAsync` `createPluginHost` `detectPluginKind` `mcpToolAdapter` `safeId` |
 | `pluginArtifactGate.mjs` | pluginArtifactGate.mjs — ORB 生成物「纯逻辑验收闸门」 | `ACCEPTANCE_SECTIONS` `ARTIFACT_ORIGINS` `GATE_CODES` `createArtifactGate` |
 | `pluginEcosystem.mjs` | pluginEcosystem.mjs — 共享插件生态（统一摄入层，已进 orb/，桥侧 plugin.install 直接调用） | `ARTIFACT_ORIGINS` `FIDELITY` `adaptBrowserExtensionDescriptor` `adaptUnknownDescriptor` `createArtifactGate` `createPluginHost` `detectPluginKind` `dryRunManifest` `ingestPlugin` `installAll` `installManifest` `mcpToolAdapter` |
+| `pluginHooks.mjs` | pluginHooks.mjs — 原生只读插件的注册与调度（2026-11-13） | `HOOKS` `HOOK_IDS` `createPluginHooks` |
 | `pluginHost.mjs` | pluginHost.mjs — 插件转化底座（方案条目 I-23 窄版：协议底座 + 前 2 项 S 级工具） | `BUILTIN_PLUGINS` `createPluginHost` |
-| `pluginMarket.mjs` | pluginMarket.mjs — WorkBuddy 插件市场的只读索引（离线、真实数据） | `MANIFEST_CANDS` `PLUGIN_ROOT` `readSource` `safeId` `scanMarket` `searchMarket` |
-| `pluginPack.mjs` | pluginPack.mjs — 本地插件包的拆包与落盘（「把插件包拖进来」的后端） | `PACK_LIMITS` `locateRoot` `looksLikeZip` `packHash` `readZip` `safeRelPath` `synthesizeSkillManifest` `unpackTo` |
+| `pluginMarket.mjs` | pluginMarket.mjs — WorkBuddy 插件市场的只读索引（离线、真实数据） | `DSH_MARKETPLACES` `MANIFEST_CANDS` `PLUGIN_ROOT` `fetchDshCatalog` `mergeDshCatalog` `readSource` `safeId` `scanMarket` `searchMarket` |
+| `pluginPack.mjs` | pluginPack.mjs — 本地插件包的拆包与落盘（「把插件包拖进来」的后端） | `PACK_LIMITS` `locateRoot` `looksLikeZip` `packHash` `readZip` `safeRelPath` `synthesizeSkillManifest` `unpackTo` `zipNames` |
+| `pngDraw.mjs` | 确定性绘图 → PNG（deterministic drawing to PNG）——「AI 能真的画出东西」。 | `DENY` `FONT_GLYPHS` `LIMIT` `encodePng` `renderDrawing` |
 | `policyTransition.mjs` | 策略换代纯逻辑状态机：先投递收敛通知，待在途 ticket 完成 checkpoint 或干净回滚并静默后再提交换代；自维护 policyEpoch，与带外急停完全正交，全程不触发即时终止动作。 | `POLICY_CHANGE_KINDS` `POLICY_ERRORS` `POLICY_PHASES` `assertSeparateFromStop` `createPolicyTransition` `drainPlan` |
 | `probe.mjs` | 环境探测器（probe） | `createProber` |
+| `recallIndex.mjs` | M6 recallIndex —— BM25 + 时间窗本地召回（构建期内建，零外部依赖）。 | `REFUSE` `createRecallIndex` `tokenize` |
 | `receipts.mjs` | 效果收据：幂等键绝不重复发、settle 落结果、内存归属带 interruption。 | `createReceipts` |
 | `rectest.mjs` | 录屏模块实机验证（rectest） | — |
 | `refBinding.mjs` | ref 版本绑定（11-07 增量简报 §1）：agent-desktop v1.1.0 已证实、当前 v1.2.0。 | `AGENT_DESKTOP_LIMITS` `AGENT_DESKTOP_VERSION` `ELEMENT_REF_SCHEMA_VERSION` `REF_BINDING_ERRORS` `bindRefVersion` `capabilityManifestEntry` `classifyAgentDesktopError` `refBindingExtra` `validateRefBinding` |
+| `relationalMetrics.mjs` | 关系能力影子指标（CompanionBench 四能力的 ORB 收敛版） | `CAPABILITY` `createRelationalMetrics` `signals` |
 | `releaseManifest.mjs` | 发布安装清单：签名 / 来源 / 新鲜度「分列判定」+ 组件分组 + 体积评估（纯模块，可单测）。 | `COMPONENT_GROUPS` `MANIFEST_SCHEMA_VERSION` `ZIP_TARGET_BYTES` `assessTrust` `classifyFreshness` `classifySignature` `classifySource` `componentGroupOf` `evaluateSize` `summarizeComponents` |
+| `repairLoop.mjs` | repairLoop.mjs — 冲突与修复（2026-11-13 必须补的一项） | `ACTION` `INCIDENT` `SEVERITY` `classify` `createRepairLoop` `plan` |
 | `runtime.mjs` | 前台通道运行时（windows-mcp 的宿主）——**单一真相源**。 | `PROC_KIND_MATCHERS` `RUNTIME_DIR` `RUNTIME_PY` `hasWindowsMcp` `matchProcKind` `resolvePython` `windowsMcpArgs` `windowsMcpEnv` |
 | `safetyOverview.mjs` | 安全子菜单的只读概览。 | `OVERVIEW_LABELS` `containsNumeric` `safetyOverview` |
+| `screenAware.mjs` | 屏幕与剪贴板观察层（screen & clipboard awareness）——「看见变化，不是看见你」。 | `DENY` `GRID` `KEEP_REASON` `MODE` `SCOPE` `SCOPES` `THRESHOLD` `createScreenAware` `score` `toGrid` |
+| `screenCadence.mjs` | screenCadence.mjs — 屏幕感知的「什么时候看、看哪一层、多久看一次」 | `APP_CACHE_MAX` `APP_PROFILES` `CADENCE` `classifyApp` `createScreenCadence` |
+| `screenEvidence.mjs` | screenEvidence.mjs — 屏幕证据层：「提问那一刻手上已经有什么」 | `CACHE_MAX` `FRESHNESS` `createScreenEvidence` `freshnessOf` `gate` `keyOf` `normExe` `wantsScreen` `wantsVisual` |
+| `screenPercept.mjs` | 屏幕观察的「看见了什么」（screen perception notes）——常驻描述环形缓冲 + 调用预算 + 注入块。 | `BLOCK_MAX_CHARS` `BUDGET` `DENY` `FOOTER` `HEADER` `KEEP` `MAX_CHARS` `createScreenPercept` |
 | `searchCredentials.mjs` | 批次C · 外部检索的**可插拔凭据来源**（默认 inert）。 | `CREDENTIAL_SOURCES` `DEFAULT_CREDENTIAL_SOURCE` `createCredentialProvider` |
 | `searchL4.mjs` | 报告B §7 批次B 第8项：V-06 **L4 契约层**。 | `L4_FIELDS` `L4_REASON_CODES` `L4_SCHEMA_VERSION` `l4Schema` `l4Unavailable` `normalizeL4` |
 | `searchOrchestrator.mjs` | 批次C · 结果回填编排（报告 §7 第 10 项）。 | `ACTIONS` `DOC_REASON_CODES` `INTENT_VERBS` `MAX_DOC_ENTRIES` `MAX_DOC_ENTRIES_LIMIT` `MAX_QUERY_LEN` `SEARCH_DOC_SCHEMA_VERSION` `buildSearchDoc` `firstRealSearchVerb` `intentVerbs` `normalizeText` `orchestratorSchema` `parseProduceIntent` `parseSearchToClipboardIntent` `parseSearchToDocIntent` `realSearchVerbs` `safeResultUrl` `splitClauses` `toHalfWidth` `trimQueryEdges` |
@@ -91,6 +145,7 @@
 | `searchProviderAdapters.mjs` | 批次C · 外部检索 provider 适配器注册表（2026-11-06；2026-11-06 晚扩展）。 | `ADAPTERS` `ADAPTER_IDS` `DEFAULT_ADAPTER_ID` `getAdapter` `listAdapters` |
 | `searchUrl.mjs` | 开窗原语：把用户输入规范化为可安全交给系统浏览器打开的 http(s) URL。 | `SEARCH_ENGINE_NAMES` `SEARCH_MAX_LEN` `isKnownEngine` `searchEngineUrl` `searchUrl` |
 | `selftest.mjs` | Orb 全链路自检 | — |
+| `semanticRecall.mjs` | 语义召回增强（concept-level recall）—— 补上「换个说法就找不到」的缺口。 | `CONCEPTS` `createSemanticRecall` `expandConcepts` |
 | `semanticRouter.mjs` | 语义路由（方案 I-26）——只做「这句话该走哪一档」的判定，不调模型、不改调度。 | `TIERS` `createSemanticRouter` |
 | `session.mjs` | 会话生命周期：起止 / lastActive / 跨午夜归结束日 / stop 冻结只读快照。 | `createSessionManager` |
 | `siteCapabilityData.mjs` | 站点能力数据表（规模化登记 · 诚实版） | `CATEGORIES` `DATA_SOURCE` `DEEP_ADAPTED_SITES` `SITE_ENTRIES` `SITE_STATS` `TIERS` `VERIFIED_SITES` `assertNoInventedSelectors` `buildCapabilityTable` `classify` `lookupSite` |
@@ -101,11 +156,16 @@
 | `taskRouter.mjs` | 任务 → 通道 分类器（taskRouter） | `HIGH_CONFIDENCE` `MID_CONFIDENCE` `classifyCommandable` `planTask` `planTaskProbed` `probeCommandable` |
 | `team.mjs` | 专家团（阶段一形态）：单模型多视角 + 确定性校验器。 | `BUILTIN_EXPERTS` `createTeam` |
 | `telemetry.mjs` | 机器遥测（方案 I-12a）——只读一次性快照。 | `createTelemetry` |
+| `temporalGap.mjs` | temporalGap.mjs — 时间感：不只是「现在几点」，而是「隔了多久、这次和上次比是什么样」 | `DAYPARTS` `GAPS` `dayPart` `describe` `gapBand` `humanize` |
+| `temporalStore.mjs` | M2 temporalStore —— 双时态 append-only 存储（构建期内建，零外部依赖）。 | `KIND` `REFUSE` `createTemporalStore` |
 | `textGate.mjs` | 文本闸门：零模型调用、纯确定性规则。 | `createTextGate` |
 | `ticketControl.mjs` | 工单急停 / 引导：global 暂停只挡新工单，在跑的 isBlocked 永远 false。 | `createTicketControl` |
 | `ticketStore.mjs` | 工单存储（ticketStore） | `TERMINAL` `createTicketStore` |
+| `timingGate.mjs` | M4 timingGate —— 纯逻辑时机判定（构建期内建，零外部依赖，零模型调用）。 | `ACTION` `AGING` `INTENT` `REASON` `USER_STATE` `createBudget` `createTimingGate` |
 | `trajectory.mjs` | 工单轨迹（trajectory） | `createTrajectory` |
 | `upgrade.mjs` | 升级器（upgrade）：把"从哪升到哪、为什么升、属于哪个世代"收敛成一种形状。 | `LADDERS` `createUpgrade` |
+| `userModelView.mjs` | 用户模型 / 心智理论只读投射（user model）—— G2 的收敛版。 | `DEPTH` `FORBIDDEN` `PERIOD` `createUserModelView` |
+| `userMood.mjs` | userMood.mjs — 按用户说的话判定此刻心情（确定性、零模型、不存原话） | `analyze` `eventsFrom` `feedbackHint` |
 | `v13LoopGuard.mjs` | V-13 / C-07 降级纪律 + 视觉循环预算（纯模块，可单测）。 | `DEGRADATION_CODES` `DEGRADE_TO` `V13_METRICS` `V13_THRESHOLDS` `createVisualLoopBudget` `decideDegradation` `isSelfElectronWindow` |
 | `v13Metrics.mjs` | V-13 / C-07 落地：五项指标 + 降级阈值 + 记录表（纯模块，可单测）。 | `DANGER_LABEL_RE` `V13_METRICS` `V13_THRESHOLDS` `computeTreeMetrics` `createV13RecordingTable` `evaluateMetric` |
 | `vidxSynth.mjs` | 看视频产物 → 「内容提要 + 关键截图」MD 合成器。 | `findVidxJob` `synthesizeVidxMd` |

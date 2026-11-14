@@ -29,10 +29,16 @@ const only = onlyArg ? new Set(onlyArg.split(",").map((s) => s.trim()).filter(Bo
 const STEPS = [
   { name: "test", label: "单元测试（全部 *.test.mjs）", cmd: process.execPath, args: ["--test", "test/*.test.mjs"], mustMatch: /^\s*[ℹ#]\s*fail 0\s*$/m },
   { name: "pack", label: "打包闭包（清单 ↔ 实际依赖）", cmd: process.execPath, args: ["tools/check-pack-closure.mjs"], mustMatch: /PACK_CLOSURE OK/ },
+  /* 导入利用审计：import 了就必须用。留着不用的导入会让「接线了」变成假信号 ——
+     第五轮扫空壳时，最容易骗过检查的正是这种「看起来接好了」的一行 import。 */
+  { name: "imports", label: "导入利用审计（import 了就必须真用）", cmd: process.execPath, args: ["tools/audit-imports.mjs", "--strict"], mustMatch: /IMPORTS_CLEAN/ },
   { name: "panel", label: "面板静态自检（语法 / id / 硬编码色）", cmd: process.execPath, args: ["tools/check-panel.mjs"], mustMatch: /PANEL_OK/ },
   { name: "registry", label: "注册表文档与源码一致", cmd: process.execPath, args: ["tools/gen-registry-doc.mjs", "--check"], mustMatch: /REG_OK/ },
   { name: "caps", label: "急停豁免清单文档一致", cmd: process.execPath, args: ["tools/gen-capabilities-doc.mjs", "--check"], mustMatch: /CAP_OK/ },
   { name: "smoke", label: "自动化 API 冒烟（真起桥）", cmd: process.execPath, args: ["tools/smoke-automation-api.mjs"], mustMatch: /SMOKE pass=\d+ fail=0/ },
+  /* 安全关键：伙伴态「默认受限 + 逐项授权」不能只靠单测，必须真起桥验证
+     「未授权的写请求被挡在路由之前」。独立实例、独立端口，不碰生产 .bridge.json。 */
+  { name: "companion", label: "伙伴形态安全闸门（真起桥）", cmd: process.execPath, args: ["tools/smoke-companion-mode.mjs"], mustMatch: /COMPANION_SMOKE pass=\d+ fail=0/ },
   /* 接线审计：跨 4 层的每一处「少一行」，静态扫一遍就能拦住。
      --strict 会在遇到审查过的冗余面时失败，发布门禁用默认模式即可。 */
   { name: "wiring", label: "接线审计（preload↔主进程↔桥↔ops）", cmd: process.execPath, args: ["tools/wiring-audit.mjs"], mustMatch: /WIRING_AUDIT_OK/ },

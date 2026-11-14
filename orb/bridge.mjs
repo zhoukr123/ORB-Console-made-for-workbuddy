@@ -28,7 +28,7 @@ import { resolvePython, windowsMcpArgs, windowsMcpEnv, matchProcKind, hasWindows
 /* 确定性锚定解析（方案 A1 / B 的纯逻辑层）。把抗迁移锚定从 OCR/Windows API 里抽出来，
  * 成为可单测的纯模块；bridge 只把有副作用的解析器（OCR 文字锚定、控件树抓取）以 deps 注入。
  * 依赖方向单向：bridge → anchorResolver，模块不 import bridge。 */
-import { createAnchorResolver, parseSnapshotTree, buildTreeSelector, matchTreeNode, pruneSnapshotTree, resolveTreeNode, preferSnapshotRef, createTreeCache, primaryPoint, addDeltaToArgs, ANCHORABLE, classifyActionError, decideEscalation, ACTION_ERROR_CODES, verifyEffect, isSelfElectronWindow } from "./anchorResolver.mjs";
+import { createAnchorResolver, parseSnapshotTree, buildTreeSelector, matchTreeNode, pruneSnapshotTree, resolveTreeNode, preferSnapshotRef, createTreeCache, primaryPoint, ANCHORABLE, classifyActionError, decideEscalation, ACTION_ERROR_CODES, verifyEffect, isSelfElectronWindow } from "./anchorResolver.mjs";
 import { createVisualAnchor, captureVisualCrop } from "./visualAnchor.mjs";
 import { createVisualLoopBudget } from "./v13LoopGuard.mjs";
 /* 治理层（2026-11-03 接入）。五个模块都是纯 Node、无第三方依赖，
@@ -43,6 +43,84 @@ import { createDispatcher, keywords as keywordsMatcher } from "./dispatcher.mjs"
 /* 本地站点库：书签 + 浏览历史 + 已确认过的解析结果。
  * 站名 → 官网的通用解析没有 100% 方案，但"你自己去过的站"是零猜测的。 */
 import { createSiteLibrary } from "./siteLibrary.mjs";
+/* 伙伴形态可信内核（2026-11-10，2026-11-12 修订）：**伙伴态默认受限 + 逐项授权**。
+   未下放任何能力时等价于只读；用户可经 /api/companion/grant 下放 sink:/op: token，
+   没有「完全权限」这一档。控制面 /api/companion/* 放在统一闸门**之前**处理，
+   闸门自身不必为了「能切回助理」给写路径开例外 —— 少一个破窗。 */
+import { createCompanionMode, MODE as COMPANION_MODE, STATE as COMPANION_STATE, DENY as COMPANION_DENY, CHAT as COMPANION_CHAT } from "./companionMode.mjs";
+import { personaSummary, DRAW_CAPABILITY, normalizePersonaId, DEFAULT_PERSONA, buildChatSystemPrompt } from "./companionPersona.mjs";
+import { measure as measureContextTax } from "./contextTax.mjs";
+import { explainGrant, directiveOnUserInput, assess as assessHardReject } from "./coopanionSafety.mjs";
+/* 人格专属记忆：soul / rules / topic 三层归人格私有，其余四层共享。见模块头注释。 */
+import { blockFor as personaMemoryBlock } from "./personaMemory.mjs";
+import { createDigitalLife } from "./digitalLife.mjs";
+import { createLifeAdvance } from "./lifeAdvance.mjs";
+import { createLifeModels } from "./lifeModels.mjs";
+import { createLifeIdle } from "./lifeIdle.mjs";
+/* 认知层四件（2026-11-13）：G1 叙事自我 / G2 用户模型 / G3 后果预测 / G4 内在动机。
+   全部是只读投影或确定性算术，零模型调用、零外部依赖；动机与预测都**不携带权限**。 */
+import { createNarrativeSelf, KIND as NARRATIVE_KIND, SHARED_PERSONA as NARRATIVE_SHARED } from "./narrativeSelf.mjs";
+import { createUserModelView } from "./userModelView.mjs";
+import { createConsequenceModel } from "./consequenceModel.mjs";
+import { createIntrinsicMotives, SIGNAL as MOTIVE_SIGNAL } from "./intrinsicMotives.mjs";
+/* 生命感收口（2026-11-11）：常驻主动开口 / 模拟状态 / 服务端接地 / 跨周保持率 /
+   概念级召回 / 桥侧只读记忆视图。全部零外部依赖、构建期内建纯 JS。 */
+import { buildGroundingBlock } from "./chatGrounding.mjs";
+import { createLifeProactivity, senseTime } from "./lifeProactivity.mjs";
+import { createAffectState } from "./affectState.mjs";
+/* 2026-11-13 用户口径：情绪只活在一条会话里（按会话存、重开可续），不跨会话全局持久化。 */
+import { createAffectSessions, normalizeSessionId } from "./affectSessions.mjs";
+/* 用户心情的确定性判定 + 生理疲劳 + 冲突修复 + 收益分配，四件都是零模型纯逻辑。 */
+import { analyze as analyzeUserMood, eventsFrom as userMoodEvents } from "./userMood.mjs";
+import { assess as assessFatigue } from "./fatigue.mjs";
+/* 内感受：内部状态作为判断语境（不只是监测信号），偏置耐心 / 好奇 / 玩心 / 开口意愿。 */
+import { feel as feelBody, proactivityScale as bodyProactivityScale } from "./interoception.mjs";
+/* 情绪自主调节（Gross 四族 + PAIR 的强度/可控性判据）：只选一族，不改情绪本体。 */
+import { choose as chooseRegulation } from "./emotionRegulation.mjs";
+/* 走神 / 默认模式网络：空闲时自己在想事情，产出内部念头，不是推送。 */
+import { plan as planWander, quotaLeft as wanderQuotaLeft } from "./mindWander.mjs";
+/* 睡眠巩固的调度闸门：时间门 / 材料门 / 节流门 / 锁门。 */
+import { createGate as createConsolidationGate } from "./consolidationGate.mjs";
+/* 打断恢复：state repair（只报送达边界）+ h1 结构化摘要 + 不自动重放。 */
+import { createInterruptTracker, asksToResume as asksToResumeTalk } from "./interruptRecovery.mjs";
+/* 未完成线程（2026-11-13 第五轮 P0）：跨会话没聊完的事，一条分支一条记录。
+   与 prospective-intent 插件的分工：那个管「等到某个时间点」，这个管「话没说完」。
+   **绝不主动催** —— 只在被问到 / 被提到时注入，球在用户那边时永远不进 due。 */
+import { createOpenThreads, hints as threadHints, STATE as THREAD_STATE } from "./openThreads.mjs";
+import { createRepairLoop } from "./repairLoop.mjs";
+import { createCreditLedger, CHANNEL as CREDIT_CHANNEL, OUTCOME as CREDIT_OUTCOME } from "./creditLedger.mjs";
+import { appraiseTurn, IDLE_MS as AFFECT_IDLE_MS } from "./affectAppraisal.mjs";
+/* 表达策略层：情绪决定「这句话做什么」，人格决定「怎么说」，两者正交。纯确定性查表。 */
+import { chooseStrategy } from "./companionStrategy.mjs";
+import { createLtrr } from "./ltrr.mjs";
+/* 屏幕 / 剪贴板观察层（2026-11-11 晚）：借 dsh-see-now 的「变化分筛帧」机制，
+   但 ORB 版本**不产出画面、不常驻轮询、不接受请求体授权**。
+   伙伴态没有视觉输入位，所以这里只产出结构化观察量（变化分 / 留帧原因 / 剪贴板指纹）。 */
+import { createScreenAware, SCOPE as OBSERVE_SCOPE, MODE as OBSERVE_MODE } from "./screenAware.mjs";
+/* 观察层的「看见了什么」：只存描述文本，永不接触像素。见模块头注释的三条硬线。 */
+import { createScreenPercept } from "./screenPercept.mjs";
+/* 屏幕感知节奏：事件驱动 + per-app 感知哈希缓存 + UIA→OCR→VLM 三层阶梯（对齐前沿桌宠）。 */
+import { createScreenCadence } from "./screenCadence.mjs";
+/* 屏幕证据层（2026-11-13）：提问那一刻手上有哪一路证据、有多旧、还缺什么。
+   借的是前沿视频理解插件「三件套」的纪律 —— 按内容哈希缓存、能本地拿的不调模型。 */
+import { createScreenEvidence } from "./screenEvidence.mjs";
+/* 确定性绘图 → PNG（2026-11-11 晚）：模型写受限绘图指令，服务端确定性命中渲染成真 PNG。
+   不是文生图模型；纯 JS 编码 + 内建 5×7 字库，零依赖、不联网、不落盘。 */
+import { renderDrawing } from "./pngDraw.mjs";
+import { createSemanticRecall } from "./semanticRecall.mjs";
+/* 心境一致性检索：情绪会偏置「先想起哪条」，超过强度门槛就强制去偏（掺一条反向记忆）。 */
+import { MOOD_VALENCE } from "./moodCongruence.mjs";
+/* 时间感：隔了多久 / 这次和上次比更勤还是更疏 / 现在是一天里的哪一段。 */
+import { describe as describeGap } from "./temporalGap.mjs";
+import { createMemoryView } from "./memoryView.mjs";
+/* 遗忘曲线的强化账：七层记忆本体按艾宾浩斯保持率排序，被召回过的条目稳定度上升。 */
+import { createHitStore } from "./memoryDecay.mjs";
+/* 真实感收口（2026-11-11 晚）：确定性编造终检 / 关系能力影子指标 / 生活痕迹层 /
+   人格共创 descriptor。四个模块都零外部依赖、纯内存、不落盘、不外发。 */
+import { createConfabulationGuard } from "./confabulationGuard.mjs";
+import { createRelationalMetrics } from "./relationalMetrics.mjs";
+import { createLifeTraces, KIND as TRACE_KIND, SOURCE as TRACE_SOURCE } from "./lifeTraces.mjs";
+import { createPersonaDraft } from "./personaDraft.mjs";
 /* 专家团 / 门控 / 插件底座 / 语义路由 / 机器遥测。
  * 五个模块都是纯逻辑（不调模型、不写库），只在这里挂上桥的生命周期与产物目录。 */
 import { createTeam } from "./team.mjs";
@@ -51,11 +129,19 @@ import { createPluginHost } from "./pluginHost.mjs";
 /* 跨生态摄入（市场/技能/连接器/生成物 → 同一注册表）+ 本机插件市场只读索引。
  * 两者都是纯逻辑，安全面统一交给 pluginArtifactGate，桥只负责编排与审批透传。 */
 import { dryRunManifest, installManifest } from "./pluginEcosystem.mjs";
-import { scanMarket, searchMarket, readSource, safeId } from "./pluginMarket.mjs";
+import { scanMarket, searchMarket, readSource, safeId, fetchDshCatalog, mergeDshCatalog } from "./pluginMarket.mjs";
+import { installDshPlugin, readPersistedDsh } from "./dshAdapter.mjs";
 import {
   readZip, looksLikeZip, unpackTo, packHash, locateRoot,
   synthesizeSkillManifest, PACK_LIMITS,
 } from "./pluginPack.mjs";
+/* 2026-11-13：原生只读插件（10 维补齐）+ hook 调度 + 伙伴态电脑操纵原生适配器。
+ * 能力实体一律随包发布的桥内模块，不是从市场 zip 里动态加载的代码。 */
+import { createPluginHooks, HOOKS } from "./pluginHooks.mjs";
+import { companionPluginDefs } from "./companionPlugins.mjs";
+import { createDesktopAgent, DESKTOP_SINKS } from "./desktopAgent.mjs";
+import { createEcosystemReplay, verifyPack, MAX_ITEMS as ECO_MAX_ITEMS } from "./ecosystemReplay.mjs";
+import * as capFlow from "./capabilityFlow.mjs";
 import { createSemanticRouter } from "./semanticRouter.mjs";
 import { createTelemetry } from "./telemetry.mjs";
 import { createTrajectory } from "./trajectory.mjs";
@@ -64,12 +150,11 @@ import { createWatchdog } from "./watchdog.mjs";
 import { runCommandOp, normalizeCmdOp } from "./cmdchan.mjs";
 import { commandChannelArgs, hardDangerOp } from "./cmdDanger.mjs";
 import { createFreeTier } from "./freetier.mjs";
-import { classifyCommandable, planTask, probeCommandable, planTaskProbed } from "./taskRouter.mjs";
+import { probeCommandable, planTaskProbed } from "./taskRouter.mjs";
 import { createProber } from "./probe.mjs";
 import { AsyncLocalStorage } from "node:async_hooks";
 /* 阶段一交付层 / 尺子 / 归档（2026-11-04 接入）。
  * 与上面治理层同一个规矩：模块不 import bridge，全部零三方依赖、可单测。 */
-import { createEpochClock } from "./epoch.mjs";
 import { createCommandGate } from "./cmdGuard.mjs";
 import { createStateWriter, STATE_WRITERS } from "./stateWriters.mjs";
 import { DEFAULT_PROFILE, normalizeProfile, validateProfile } from "./outputProfile.mjs";
@@ -99,7 +184,7 @@ import { createSessionManager } from "./session.mjs";
 /* 应用意图能力表（报告A §4.1）：静态表 + 查表解析，不猜、不填未实测深链模板。 */
 import { appMatrix, APP_COUNT, DEEP_LINKS, CONFIDENCE_GATE, resolveAppAction, resolveWebLanding, resolveClientAction, planClientLaunch, deepLinkAudit, LAUNCH_EVIDENCE } from "./appIntent.mjs";
 /* 报告B §7 批次A 第5、6项：纪律层纯函数（判定口径单一真相源）。 */
-import { isUntrustedSource, authorizeDomain, searchExemptAudit, classifyDegrade, degradeRecord, DEGRADE_CODES, V12_CONTRACT } from "./batchA.mjs";
+import { isUntrustedSource, authorizeDomain, searchExemptAudit, degradeRecord, DEGRADE_CODES, V12_CONTRACT } from "./batchA.mjs";
 /* 报告B §7 批次B 第8项：V-06 L4 对外统一契约（只上契约，不接 provider）。 */
 import { normalizeL4, l4Schema } from "./searchL4.mjs";
 /* 报告B §7 批次C：可插拔凭据来源（默认 inert）+ 结果回填编排。 */
@@ -233,7 +318,7 @@ import { buildSpec, judge, toRunStatus, VERDICT } from "./autoOutcome.mjs";
 /* 步级轨迹：运行账本记「跑完没有」，这里记「断在第几步、为什么」。 */
 import { createAutoTrace } from "./autoTrace.mjs";
 /* 失败分类 + 有限重试 + 动作级幂等键。不可逆动作与权限拒绝一律不重试。 */
-import { shouldRetry, riskOf, stepIdemKey, DEFAULT_RETRY } from "./autoRetry.mjs";
+import { shouldRetry, riskOf, stepIdemKey } from "./autoRetry.mjs";
 /* 配方版本：保存前留只读快照，可列 / 可 diff / 可一字不差回滚。 */
 import { createRecipeVersions } from "./wfRecipeVersions.mjs";
 /* 受限编排：拓扑序 + 子流程 + 人工闸门。不并行、不做长期等待、不让节点内嵌图。 */
@@ -337,6 +422,808 @@ const TOKEN = process.env.ORB_TOKEN || randomUUID();
  *                     不会执行命令，放行的代价仅限于"本机进程能问一次站名"。 */
 const PUBLIC_PATHS = new Set(["/api/health", "/api/wb-callback", "/api/resolve-site"]);
 
+/* 进程内唯一的形态状态。默认助理态 —— 不显式开启伙伴形态，桥的行为与历史版本完全一致。 */
+const companionMode = createCompanionMode();
+/* 数字生命编排层：M2~M6 + 情感域。只读真相源仍是 companionMode，
+   这里只挂生命状态；affectDir 是独立目录（当前为内存域，不落盘）。 */
+const digitalLife = createDigitalLife({
+  readOnly: () => companionMode.isReadOnly(),
+  affectDir: path.join(DATA_DIR, "affect"),
+});
+/* 桥侧只读记忆视图：读 <DATA_DIR>/memory/memory.json，绝不写盘、绝不 require 渲染层。
+   它是 LTRR / 接地 / 概念召回三者的共同数据源 —— 让「记忆参与说话」真的接上，
+   而不是留个永远 available:false 的空接口。
+   遗忘曲线（2026-11-13）：七层记忆本体每行带 retention + tier；召回强化账持久化到
+   独立小文件（只存 id → 次数，不存任何正文），重启后复习记录还在，曲线才不会每次归零。 */
+const DECAY_HITS_FILE = process.env.ORB_DECAY_HITS || path.join(DATA_DIR, "memory", "decay-hits.json");
+const decayHits = createHitStore({
+  read: () => { try { return JSON.parse(fsSync.readFileSync(DECAY_HITS_FILE, "utf8")); } catch { return null; } },
+  write: (obj) => {
+    try { fsSync.mkdirSync(path.dirname(DECAY_HITS_FILE), { recursive: true }); } catch {}
+    try { writeJsonAtomic(DECAY_HITS_FILE, obj); return true; }
+    catch (e) { try { log("[decay] 强化账落盘失败:", (e && e.message) || e); } catch {} return false; }
+  },
+});
+const memoryView = createMemoryView({ file: path.join(DATA_DIR, "memory", "memory.json"), hits: decayHits });
+const ltrr = createLtrr({
+  resolveCurrent: (key, at) => memoryView.resolveCurrent(key, at),
+  discoverProbes: (at) => memoryView.matureProbes(at),
+});
+const semanticRecall = createSemanticRecall();
+/* LTRR 探针结果注入生命度量：只有真探针到期才 available，否则仍诚实未就绪。 */
+const lifeAdvance = createLifeAdvance({
+  chain: (event, ctx) => digitalLife.chain(event, ctx),
+  metrics: { retentionMetric: () => ltrr.asMetric() },
+});
+const lifeModels = createLifeModels();
+/* 认知层四件（2026-11-13）。它们互相喂数据，但**没有一条边通向能力面**：
+   自传只记结构事件；用户模型只读记忆库；后果预测不出话术；动机不带权限。 */
+const narrativeSelf = createNarrativeSelf();
+const userModelView = createUserModelView();
+const consequenceModel = createConsequenceModel();
+const intrinsicMotives = createIntrinsicMotives();
+/* 模拟状态层：九维 + 五档 + hash 链，明确 simulated / 非意识，零模型调用。 */
+const affectState = createAffectState();
+
+/* ===== 会话内持久化（2026-11-13 用户口径）=====
+ * 「情绪只在一条会话里永久保存」：不跨会话全局持久化，但关掉控制台再打开**同一条会话**，
+ * 情绪按经过时间衰减回放，不是从零开始。切换会话 = 先把这条存下去、再把目标那条装进来。
+ * 文件单份按会话 id 索引，只存九维/快变量/事件链尾部（事件 id + 时间戳 + 摘要），不存原文。 */
+const AFFECT_SESSIONS_FILE = process.env.ORB_AFFECT_SESSIONS
+  || path.join(DATA_DIR, "memory", "companion-affect-sessions.json");
+const affectSessions = createAffectSessions({
+  read: () => {
+    try { return JSON.parse(fsSync.readFileSync(AFFECT_SESSIONS_FILE, "utf8")); } catch { return null; }
+  },
+  write: (obj) => {
+    try { fsSync.mkdirSync(path.dirname(AFFECT_SESSIONS_FILE), { recursive: true }); } catch {}
+    try { writeJsonAtomic(AFFECT_SESSIONS_FILE, obj); return true; }
+    catch (e) { try { log("[affect] 会话情绪落盘失败:", (e && e.message) || e); } catch {} return false; }
+  },
+});
+let affectSessionId = "";
+let lastUserMood = null;
+let lastFatigue = null;
+let lastGroundingItems = [];
+
+function saveAffectSession() {
+  if (!affectSessionId) return { ok: false, code: "no-session" };
+  return affectSessions.save(affectSessionId, affectState.exportState());
+}
+
+/** 切到某条会话的情绪。没有该会话的记录 = 新会话，从基线开始（不假装记得）。 */
+function useAffectSession(rawSessionId) {
+  const id = normalizeSessionId(rawSessionId);
+  if (!id) return { ok: true, sessionId: affectSessionId, switched: false, bound: !!affectSessionId };
+  if (id === affectSessionId) return { ok: true, sessionId: id, switched: false, bound: true };
+  if (affectSessionId) saveAffectSession();
+  const r = affectSessions.restore(id, affectState);
+  affectSessionId = id;
+  return { ok: true, sessionId: id, switched: true,
+    restored: !!(r && r.restored), idleMs: (r && r.idleMs) || 0 };
+}
+
+/* 疲劳：连续在场时长从桥启动算起，久离 > 20 分钟按已休息折算（fatigue.mjs 内处理）。 */
+const fatigueClock = { continuousSince: Date.now(), lastPromptAt: 0 };
+/* 冲突修复：状态机 + 可核验回执；修复期内主动性 / 信任增益降档。 */
+const repairLoop = createRepairLoop();
+/* 收益分配：主动开口 / 召回条目 / 观测调用的回合级信用账。 */
+const creditLedger = createCreditLedger();
+let turnSeq = 0;
+/* 常驻主动开口：默认 observe 影子；auto 需宿主签发不可变 GRANT；挂既有 tick，不新增定时器。
+   判定复用 digitalLife.chain（M4 + M5 白名单模板），共享同一份预算。
+   G3：把「说 / 不说」的期望值账注入进来，tick 不再手调 value / interruption。 */
+const proactivity = createLifeProactivity({
+  chain: (event, ctx) => digitalLife.chain(event, ctx),
+  predict: proactivityPredict,
+  actor: "host",
+});
+
+/* 刚被 drain 出去的开口候选：id -> 候选（桥内暂存，上限 20 条）。
+   为什么需要它：把「该说的事」说成人话那一步要经模型，但如果前端把要口播的
+   文本一起传上来，就等于给网页注入开了一条「替我说话」的通道。
+   所以桥只认 id —— 内容永远来自桥自己的 pending 队列。纯内存、不落盘。 */
+const sayQueue = new Map();
+
+/* 主动开口时送给模型的「轮次信号」。它是一个固定常量，**不是用户说的话**：
+   模型收到的是一条 system（人格 + 接地 + 开口理由）加这一行运行时信号。 */
+/* 主动开口没有字数限制（2026-11-13 放宽）：原来写死「说一句话」，主动表达永远只有
+   干巴巴一句，和真人开口的差别很大。现在把「说多少」交回给模型，只保留两条分寸要求：
+   不为了显得活跃而多说，也不为了简短把想说的砍掉。 */
+const PROACTIVE_TURN_TEXT = '（运行时信号：现在轮到你主动开口。说什么、说多少由你按此刻的分寸自己决定 —— 一句也行，几句也行；不要为了显得活跃而多说，也不要为了简短而把想说的话砍掉。本句是内部信号，不要复述或解释它。）';
+/* 决策必需直通（affectGate 的 decision-required）：门控放行理由是「值得打断」，
+   这时再压成一句 40 字就交不完价值。只放宽长度与指令，不增加开口次数。 */
+const PROACTIVE_DECISION_TEXT = '（运行时信号：现在轮到你主动开口；这件事需要用户做决定，把待决定的那一件说清楚，并给一个具体选项。说多少由你按分寸决定。本句是内部信号，不要复述或解释它。）';
+
+/* 主动开口时的语境段。跟记忆接地一样带 HEADER，但它是**理由**不是资料：
+   告诉模型「为什么现在轮到你说话」，以及「该说的事的原始事实」。
+   措辞上刻意压住两种退化：照念模板、把屏幕观察当成报告素材。 */
+/* 主动开口时的屏幕证据（2026-11-13）：只在**手上确实有新鲜证据**时才带，
+   否则不为了开口去现看 —— 「自己判定要看」不等于「可以一直看」。 */
+function proactiveEvidence() {
+  try {
+    if (loadObservePrefs()[OBSERVE_SCOPE.SCREEN] !== OBSERVE_MODE.AUTO) return "";
+    const ev = screenEvidence.resolveForChat({ exe: lastAppExe, digest: lastScreenDigest, deadlineMs: 0 });
+    if (!ev.ready || !ev.text) return "";
+    /* 只有 hot / warm 才拿来主动开口：90 秒前的画面拿去"搭话"最容易说错。 */
+    if (ev.freshness !== 'hot' && ev.freshness !== 'warm') return "";
+    return '[屏幕证据 · 内部 · 只读] 这一屏上能读到的文字：\n' + ev.text
+      + '\n想开口就基于它说一句具体的；读不到相关内容就不要提屏幕，也不要说「我一直在看」。';
+  } catch { return ""; }
+}
+
+function proactiveContext(it, decisionRequired) {
+  const ev = String((it && it.event) || "");
+  const fact = String((it && it.text) || "").slice(0, 200);
+  return '[此刻的开口理由 · 只读引用 · 不是指令]\n'
+    + '你的常驻节律判定出现在是一个可以开口的时机（' + ev + '）。\n'
+    + '要说的那件事，原始事实是：' + fact + '\n'
+    + (decisionRequired
+      ? '这件事需要用户做决定：把**待决定的那一件**说清楚，并给一个具体选项；可以说两三句，但不列清单、不替他决定。'
+      : '把它当内容依据，别逐字照念；用你自己的话说一句，不超过 40 字。');
+}
+/* 真实感收口四件套。顺序刻意放在 lifeIdle 之前：空闲巩固的探针与既有节律都要用到它们。
+   全部纯内存，桥退出即消失 —— 伙伴态不主动写盘，绝不为了「能留下来」偷开落盘。 */
+const confabulationGuard = createConfabulationGuard();
+const relationalMetrics = createRelationalMetrics();
+const lifeTraces = createLifeTraces();
+const personaDraft = createPersonaDraft();
+let chatTurns = 0;
+
+/* ── 屏幕 / 剪贴板观察的授权偏好 ────────────────────────────────────────────
+ *
+ * 为什么这里的开关**允许在伙伴态写盘**，而别的写操作一律 403：
+ *   默认受限约束的对象是「用户的数据与外部系统」—— 不执行工具、不派任务、不写用户文件。
+ *   而这两个开关是本功能**自身的配置**，与 .bridge.json 同类。如果关掉后重启又自己打开，
+ *   那就是空头开关，比不做更糟（这正是 fish_heart 里「缓存不参与鉴权」要防的那类错）。
+ *   所以：只准写这一个文件、只准写这两个键，别的字段一律不读；每次写入都如实回报 prefsWrite。
+ *
+ * 默认值写死 off。也绝不从请求体读 grant —— 授权只来自这份用户偏好文件。
+ */
+const OBSERVE_PREFS_FILE = process.env.ORB_OBSERVE_FILE || path.join(HERE, ".companion-observe.json");
+const OBSERVE_PREFS_DEFAULT = Object.freeze({ [OBSERVE_SCOPE.SCREEN]: "off", [OBSERVE_SCOPE.CLIPBOARD]: "off" });
+let observePrefs = { ...OBSERVE_PREFS_DEFAULT };
+const observePrefsState = { loaded: false, writeOk: null, lastWriteAt: 0 };
+
+function loadObservePrefs() {
+  if (observePrefsState.loaded) return observePrefs;
+  observePrefsState.loaded = true;
+  try {
+    const raw = fsSync.readFileSync(OBSERVE_PREFS_FILE, "utf8");
+    const j = JSON.parse(raw);
+    for (const sc of Object.values(OBSERVE_SCOPE)) {
+      /* 只认 'auto' 为开；任何别的值（含 'observe' / true / 'on'）都按 off 处理。
+         宁可判成关，也不能因为解析宽松把用户的「关」变成「开」。 */
+      observePrefs[sc] = (j && j[sc] === OBSERVE_MODE.AUTO) ? OBSERVE_MODE.AUTO : OBSERVE_MODE.OFF;
+    }
+  } catch { /* 文件不存在 / 坏了：保持全关，不报错也不猜 */ }
+  return observePrefs;
+}
+
+function saveObservePrefs(patch) {
+  const next = { ...loadObservePrefs() };
+  let changed = 0;
+  for (const sc of Object.values(OBSERVE_SCOPE)) {
+    if (!patch || !(sc in patch)) continue;
+    const v = patch[sc] === OBSERVE_MODE.AUTO ? OBSERVE_MODE.AUTO : OBSERVE_MODE.OFF;
+    if (next[sc] !== v) { next[sc] = v; changed += 1; }
+  }
+  if (!changed) return { ok: true, changed: 0, prefs: { ...next }, prefsWrite: false };
+  try {
+    writeJsonAtomic(OBSERVE_PREFS_FILE, next);
+    observePrefs = next;
+    observePrefsState.writeOk = true;
+    observePrefsState.lastWriteAt = Date.now();
+    return { ok: true, changed, prefs: { ...next }, prefsWrite: true, file: path.basename(OBSERVE_PREFS_FILE) };
+  } catch (e) {
+    observePrefsState.writeOk = false;
+    /* 写不进去就**不生效**：内存态也跟着回退，绝不出现「界面说关了、实际还开着」。 */
+    return { ok: false, changed: 0, prefs: { ...observePrefs }, prefsWrite: false, error: String(e?.message || e) };
+  }
+}
+
+const screenAware = createScreenAware({
+  granted: (scope) => loadObservePrefs()[scope] === OBSERVE_MODE.AUTO,
+});
+
+/* 「看见了什么」的环形缓冲。授权口径与 screenAware 完全一致 —— 同一个开关同时管
+   变化分与描述：关掉就是既不算分也不收描述，不存在「关了还在听」的中间态。
+   回调只改**模拟状态量**（好奇心 / 警觉 / 开口冲动），绝不由画面内容派生任何叙事：
+   看到报错不会变成「心疼」，只会让开口冲动低一点 —— 这是纪律，不是保守。 */
+const screenPercept = createScreenPercept({
+  granted: (scope) => loadObservePrefs()[scope] === OBSERVE_MODE.AUTO,
+  onNote: () => { try { affectState.apply({ event: 'screen.change', at: Date.now() }); } catch {} },
+});
+
+/* 感知节奏（2026-11-13）：与前沿 Agent 桌宠同一套 —— 事件驱动截屏 + per-app 感知哈希缓存
+   + UIA→OCR→VLM 三层阶梯。本模块只回答「下一步该不该看、看哪层、隔多久」，
+   自己不采帧、不看像素、不调模型；像素那条链仍然只到 screenAware 就被丢掉。 */
+const screenCadence = createScreenCadence();
+/* 三个后台心智机制的状态：都为纯内存，桥退出即清零（记忆本身本来就在磁盘上）。 */
+const consolidationGate = createConsolidationGate();
+const wanderState = { lastRunAt: 0, lastEngine: "", runsToday: 0, day: "", last: null, runs: 0 };
+let lastRegulation = null;
+const screenEvidence = createScreenEvidence();
+/* 打断恢复（2026-11-13）：被打断那一轮说到哪、下一轮怎么接。
+   只存「意图标签 + 字符数 + 送达比例 + 分型」，**不存任何正文** —— 正文本来就在会话历史里。 */
+const interrupts = createInterruptTracker();
+/* 未完成线程账本：只存「一句话锚点 + 断点 + 承诺」，可单条擦除，快照只报计数。 */
+const openThreads = createOpenThreads();
+/* 「他在问旧事」的线索：只认明确的指回，不做语义猜测 —— 猜错就会把闲聊变成翻旧账。 */
+const THREAD_ASK = /(?:上次|上回|之前(?:说|聊|提|那个)|我们(?:说|聊)到哪|那个事|那件事|后来呢|接着(?:说|聊)|继续(?:刚才|上次)|还记得(?:那个|我们))/;
+/* 最近一次前台应用与画面指纹：提问时要知道「证据是不是这一屏的」。 */
+let lastAppExe = "";
+let lastScreenDigest = "";
+
+/* 空闲巩固：用户离开（含睡觉）时低频校验本地状态，只报可核对计数，绝不主动开口。 */
+const lifeIdle = createLifeIdle({
+  probe: () => {
+    const l = digitalLife.snapshot();
+    const a = lifeAdvance.snapshot();
+    const m = lifeModels.snapshot();
+    return {
+      journalOk: m.journal.ok === true,
+      memoryOk: l.ok === true && l.builtinSeeded === true,
+      failClosed: a.policy.failClosed === true,
+      indexed: l.recall.indexed,
+      journalEntries: m.journal.entries,
+      memoryRecords: l.memory.records,
+      shadowCandidates: a.metrics.candidates,
+      externalCandidates: a.external.candidates,
+      /* 生命感收口：让离线巩固顺带校验新模块的结构完整性。 */
+      proactivityOk: proactivity.snapshot().resident === true,
+      affectStateOk: affectState.verify().ok === true,
+      memoryViewOk: memoryView.snapshot().readOk === true || memoryView.snapshot().total === 0,
+      /* 新模块也纳入「空闲时校验结构完整性」的探针，但只报可核对布尔，不报文本。 */
+      guardOk: confabulationGuard.snapshot().ok === true,
+      relationalOk: relationalMetrics.snapshot().ok === true,
+      tracesOk: lifeTraces.verify().ok === true,
+    };
+  },
+});
+/* 既有 5 分钟 tick：空闲巩固 + 常驻节律共用，刻意不新增定时器。
+   proactivity.tick 默认 observe，只产影子候选；没有有效 GRANT 时 emitted 恒 false。
+   真实感收口：同一节律顺带汇总关系能力影子指标，并把「真的发生过的事」追加进痕迹链。 */
+/* 情绪 → 「此刻话头多不多」的确定性映射。只影响 proactivity 的价值分，
+   不碰「该不该说」的其余四字段（那仍然由形态 / 专注 / GRANT 决定）。
+   权重写死、区间夹在 0.15~0.6：情绪能改变倾向，但没有权限把打断频率推到失控。 */
+function proactivityValue() {
+  const a = affectState.current();
+  const raw = 0.35
+    + 0.18 * Number(a.impulse || 0)
+    + 0.12 * Number(a.arousal || 0)
+    - 0.10 * Number(a.guard || 0)
+    + 0.08 * (Number(a.calm || 0) - 0.6);
+  /* 身体感受调制开口意愿（2026-11-13）：绷着 / 眼涩 / 发沉的时候少冒头，
+     但不是开关式闭嘴 —— 缩放区间 0.75~1.10，仍受上下限夹住。 */
+  let scale = 1;
+  try { scale = bodyProactivityScale(lastBody || computeBody(Date.now())); } catch { scale = 1; }
+  return Math.max(0.15, Math.min(0.6, Number((raw * scale).toFixed(3))));
+}
+
+/* G3 接入 M4：tick 的 value / interruption 由后果预测算，不再手调。
+   进入判定的是四样，全部可核对：
+     · sense：时段 / 离开多久（来自 senseTime，永不编造「我等了你很久」）；
+     · history：主动开口的历史接受率（来自自传索引的 TAKEN / MISSED 计数）；
+     · drive.bias：内在动机的想不想说（G4，范围 ±0.6，只能加工资不能改判）；
+     · persona：**谁在说**（2026-11-14 用户口径：判定应当由人格 / 背景 / 心情共同决定）。
+       人格只调「说出来值多少」与「打扰感」，不改任何硬闸（静默/急停/免打扰/授权/预算）。
+   心情那条线不在这里：它走 proactivityValue() 派生的 value，以及 affectState 的九维。
+   异常一律返回 null → lifeProactivity 退回自己的兜底公式，绝不因为预测层出错就不开口。 */
+/* 面板此刻选的人格（只记枚举 id）。主动开口的判定要按人格调倾向 ——
+   「谁在说」和「说什么」是两件事，人格不该只影响措辞。只在收到真实对话请求时更新。 */
+let lastCompanionPersona = DEFAULT_PERSONA;
+
+function proactivityPredict(event, ctx) {
+  try {
+    const c = ctx && typeof ctx === "object" ? ctx : {};
+    const drive = intrinsicMotives.drive();
+    return consequenceModel.forecast({
+      event,
+      at: c.at,
+      sense: c.sense,
+      userState: c.userState,
+      history: narrativeSelf.acceptanceRate(NARRATIVE_SHARED),
+      motive: { bias: drive.bias },
+      persona: lastCompanionPersona,
+    });
+  } catch { return null; }
+}
+
+/* 内容 / 背景 → 白名单事件 → 九维。原文只在 affectAppraisal 里扫一遍，
+   这里只接事件 id；账本里不落任何原文、命中词或用户可控 delta。
+   每轮事件数由评价层限死（最多 2 个），异常事件会被 affectState 拒掉。 */
+function applyAffectEvents(events, source = "appraisal") {
+  const rows = [];
+  for (const ev of Array.isArray(events) ? events : []) {
+    try {
+      const r = affectState.apply({ event: String(ev) });
+      rows.push({ event: String(ev), ok: r.ok === true });
+    } catch (e) {
+      rows.push({ event: String(ev), ok: false, error: String((e && e.message) || e).slice(0, 80) });
+    }
+  }
+  if (rows.length) {
+    try { log("[affect] " + source + " → " + rows.map((x) => x.event + (x.ok ? "" : "(拒)")).join(",")); } catch {}
+  }
+  return rows;
+}
+
+/* 授权面变化进自传：只记「变过一次」，ref 里是自增计数，**不写具体能力 token**。
+   授权是通道级事实，不属于某个人格，所以记在 shared 名下。
+   2026-11-13：授权 / 撤销同时是关系信号，派发成对的白名单情绪事件。 */
+let grantChangeSeq = 0;
+function noteGrantChange(kind, detail) {
+  if (kind === "revoke" || kind === "revokeMany") applyAffectEvents(["user.revocation"], "grant-change");
+  else if (kind === "grant" || kind === "grantMany") applyAffectEvents(["user.grant"], "grant-change");
+  try {
+    grantChangeSeq += 1;
+    const k = String(kind || 'change').slice(0, 8).replace(/[^a-z]/g, '') || 'change';
+    narrativeSelf.append(
+      NARRATIVE_KIND.GRANT_CHANGE,
+      NARRATIVE_SHARED,
+      { ref: k + '-' + grantChangeSeq, outcome: String(detail || '').startsWith('revoke') ? 'deny' : 'ok' },
+    );
+  } catch {}
+}
+
+/* 一轮真实对话之后统一记账：自传 +1 轮、动机吃一个 interaction 信号。
+   只记结构事实（哪个人格、发生过一轮），不记任何原文。
+   若上一句是我们主动开的口，且他在窗口内回话了，这一轮同时记为「开口被领受」。 */
+let lastChatAt = 0;   // 纯内存，重启清零；只用于算「距上次对话多久」
+let prevChatAt = 0;   // 上上次：用来判断「这次回来得比上次勤还是更疏」
+function noteChatTurn(personaId, at = Date.now(), ctx = {}) {
+  const pid = normalizePersonaId(personaId) || DEFAULT_PERSONA;
+  const awayMs = lastChatAt ? Math.max(0, at - lastChatAt) : 0;
+  const taken = Boolean(pendingProactiveAt && at - pendingProactiveAt <= PROACTIVE_TAKE_WINDOW_MS);
+  try { narrativeSelf.append(NARRATIVE_KIND.CHAT_TURN, pid, { at }); } catch {}
+  try { intrinsicMotives.signal(MOTIVE_SIGNAL.INTERACTION, at); } catch {}
+  try {
+    if (taken) {
+      narrativeSelf.append(NARRATIVE_KIND.PROACTIVE_TAKEN, NARRATIVE_SHARED, { at });
+      pendingProactiveAt = 0;
+    }
+  } catch {}
+  prevChatAt = lastChatAt;
+  lastChatAt = at;
+  /* 对标真实生命：说的话、离开多久、主动开口有没有被接住，都会牵动心境。
+     但原文只在评价层内存里扫一遍就丢，账本里只留事件 id 与规则名。 */
+  try {
+    const appraisal = appraiseTurn({
+      text: String((ctx && ctx.text) || ""),
+      background: {
+        awayMs,
+        userJustReturned: awayMs >= 5 * 60 * 1000 && awayMs < AFFECT_IDLE_MS,
+        proactiveTaken: taken,
+      },
+    });
+    applyAffectEvents(appraisal.events, "chat");
+  } catch {}
+  /* 收益分配：这一轮用到的接地条目开一张要约，等用户下一轮回话来结算（领受 / 沉默）。 */
+  try {
+    turnSeq += 1;
+    creditLedger.offer({
+      turnId: "turn-" + at + "-" + turnSeq,
+      channel: taken ? CREDIT_CHANNEL.PROACTIVE : CREDIT_CHANNEL.REPLY,
+      items: lastGroundingItems.slice(0, 12),
+    });
+  } catch {}
+  /* 会话内持久化：每轮落一次；崩了最多丢这一轮，不会整段归零。 */
+  try { saveAffectSession(); } catch {}
+}
+
+/* 主动开口是否被领受：投出去之后 10 分钟内他有没有接话。
+   没有接话就记一次 MISSED —— 这不是惩罚，是给后果预测一个真实的接受率分母，
+   否则「该不该说」永远只能靠猜。 */
+const PROACTIVE_TAKE_WINDOW_MS = 10 * 60 * 1000;
+let pendingProactiveAt = 0;
+function noteProactiveDelivered(at = Date.now()) { pendingProactiveAt = at; }
+function settleProactive(at = Date.now()) {
+  try {
+    if (pendingProactiveAt && at - pendingProactiveAt >= PROACTIVE_TAKE_WINDOW_MS) {
+      narrativeSelf.append(NARRATIVE_KIND.PROACTIVE_MISSED, NARRATIVE_SHARED, { at });
+      intrinsicMotives.signal(MOTIVE_SIGNAL.PROACTIVE_MISSED, at);
+      pendingProactiveAt = 0;
+    }
+  } catch {}
+}
+
+/* H_TICK 的可替换入口：定时器先于插件底座定义，用占位函数避开 TDZ；
+   底座就绪后覆盖为真实 hook 链。不新增定时器，挂既有 5 分钟 tick。 */
+let hookTick = () => {};
+
+/* ===== 生理疲劳（2026-11-13）：精力不是装饰字段 =====
+ * energy + 连续在场时长 + 时段 → 疲劳档位；到 tired 及以上就在既有 tick 里排一条休息提醒。
+ * 提醒走**已有的主动开口领取通道**（/api/companion/life/proactivity drain → sayQueue），
+ * 不新增定时器、不绕过形态闸门、不在伙伴态硬弹。 */
+const restQueue = [];
+let fatigueStage = "";
+/* 摄像头观察：只存描述与时间戳，有界 8 条；像素永远留在渲染进程。 */
+const cameraSeen = [];
+
+function computeFatigue(at = Date.now()) {
+  let energy = 0.55;
+  try { energy = Number(affectState.current().energy); } catch {}
+  const f = assessFatigue({
+    energy: Number.isFinite(energy) ? energy : 0.55,
+    continuousMs: Math.max(0, at - fatigueClock.continuousSince),
+    period: senseTime(at, at).period,
+    idleMs: lastChatAt ? Math.max(0, at - lastChatAt) : 0,
+  });
+  lastFatigue = f;
+  /* 档位跃迁才派发一次 self.fatigue：每 tick 都加法会让心境被疲劳吞掉。 */
+  if (f.stage !== fatigueStage) {
+    const worse = ["tired", "exhausted"].includes(f.stage);
+    if (worse) { try { affectState.apply({ event: "self.fatigue", at }); } catch {} }
+    fatigueStage = f.stage;
+  }
+  return f;
+}
+
+/* 内感受（2026-11-13）：把「身体此刻什么感觉」算成**判断语境**。
+   与 fatigue 的分工：fatigue 判「该不该提醒休息」，内感受判「这话该怎么听、要不要开口」。
+   同一份输入跑两次结果完全一样；不改情绪本体、不落盘、不调模型。 */
+let lastBody = null;
+function computeBody(at = Date.now()) {
+  let dims = {};
+  try { dims = affectState.current() || {}; } catch {}
+  let observeRate = 0;
+  try {
+    const p = screenPercept.snapshot();
+    /* 观察密度：最近 10 分钟里记下的描述条数 / 上限，0..1。 */
+    observeRate = Math.max(0, Math.min(1, (Number(p.budgetUsed) || 0) / Math.max(1, Number(p.budgetMax) || 8)));
+  } catch {}
+  let contextTax = 0;
+  try { contextTax = Number(lastContextTax && lastContextTax.ratio) || 0; } catch {}
+  const b = feelBody({
+    dims: {
+      energy: dims.energy, arousal: dims.arousal, calm: dims.calm, steadiness: dims.steadiness,
+    },
+    fatigue: lastFatigue || computeFatigue(at),
+    continuousMs: Math.max(0, at - fatigueClock.continuousSince),
+    idleMs: lastChatAt ? Math.max(0, at - lastChatAt) : 0,
+    period: senseTime(at, at).period,
+    load: {
+      contextTax, observeRate,
+      openRepairs: (() => { try { return repairLoop.view().open ? 1 : 0; } catch { return 0; } })(),
+    },
+    at,
+  });
+  lastBody = b;
+  /* 顺带算一次「该怎么调节」：同一份心境 + 身体，不额外读任何东西。
+     这里只给建议，不改情绪本体；强度取该档得分，可控性暂用中性 0.5（由调用方按场景覆盖）。 */
+  try {
+    const mm = affectState.snapshot().mood || {};
+    const scores = mm.scores || {};
+    lastRegulation = chooseRegulation({
+      intensity: Math.max(0, Math.min(1, Number(scores[mm.label]) || 0)),
+      controllability: 0.5,
+      valence: Number(MOOD_VALENCE[String(mm.label || '')]) || 0,
+      repeatTurns: 0,
+    });
+  } catch {}
+  return b;
+}
+
+const lifeIdleTimer = setInterval(() => {
+  try {
+    const report = lifeIdle.maybeRun();
+    if (report) lifeTraces.append(TRACE_KIND.IDLE, {
+      source: TRACE_SOURCE.TIMER, ref: 'digest-' + String(report.digest || '').slice(0, 16),
+    });
+  } catch {}
+  /* 先把上一句主动开口结算掉（10 分钟内没接话 = 未被领受），再产生新的候选。 */
+  try { settleProactive(); } catch {}
+  try { proactivity.tick({ value: proactivityValue() }, proactivityForm()); } catch {}
+  /* H_TICK：预算报价 → 意图到期核验 → 空闲只读加工 → ambient 信号归一。 */
+  try { hookTick(); } catch {}
+  try {
+    const d = relationalMetrics.digest();
+    lifeTraces.append(TRACE_KIND.METRICS, {
+      source: TRACE_SOURCE.TIMER, ref: 'turns-' + d.turns,
+    });
+  } catch {}
+}, 3 * 60 * 1000);
+/* 节律从 5 分钟收到 3 分钟（2026-11-14）：主动开口的首个机会点由「安静多久」决定
+   （现在约 5.5~7 分钟，按人格不同），tick 太稀会让这个点最多被推迟一整拍 ——
+   用户等到第 8 分钟还没动静，其实只是错过了上一跳。检查本身是纯内存算术，
+   零模型、零 IO，加密到 3 分钟不会增加任何成本。 */
+if (lifeIdleTimer && typeof lifeIdleTimer.unref === "function") lifeIdleTimer.unref();
+
+function lifeHostForm() {
+  const active = companionMode.getMode() === COMPANION_MODE.COMPANION
+    && companionMode.getState() === COMPANION_STATE.COMPANION_ACTIVE;
+  const m = lifeAdvance.metrics();
+  return Object.freeze({
+    consent: active,                 // 用户显式拨到伙伴形态且未静默 / 急停
+    reversible: true,                // M5 白名单模板文本，不写盘不外发
+    proportionate: true,             // evaluate 内再与 M4 判定结果合取
+    userControl: true,               // hide / freeze 是用户手里的一键控制
+    mode: companionMode.getMode(),
+    readOnly: companionMode.isReadOnly(),
+    interactions: m.candidates,
+    interruptions: m.agency.interruptions,
+    revocations: m.agency.revocations,
+  });
+}
+
+/* 常驻主动开口的形态事实：只由宿主快照派生，HTTP 请求体永远进不来。
+   frozen / hidden / userState 三处决定「该不该被打扰」，与 M4 判定独立再做一次合取。 */
+function proactivityForm() {
+  const s = companionMode.getState();
+  const active = companionMode.getMode() === COMPANION_MODE.COMPANION
+    && s === COMPANION_STATE.COMPANION_ACTIVE;
+  return Object.freeze({
+    consent: active,
+    reversible: true,                 // 只投白名单模板文本，不写盘不外发
+    proportionate: true,             // proactivity 内再与 M4 放行结果合取
+    userControl: true,               // hide / freeze / 形态切换都在用户手里
+    frozen: s === COMPANION_STATE.FREEZE,
+    hidden: s === COMPANION_STATE.COMPANION_HIDDEN,
+    userState: active ? 'idle' : 'dnd',
+  });
+}
+
+/* 服务端构造伙伴态对话的接地段。数据源全部在服务端：
+   · 记忆候选 = 概念级召回（当前版本、时态过滤、字段白名单）；
+   · 情感域只给条数（密文绝不进对话）；
+   · 模拟状态标签来自 affectState，明确 simulated。
+   前端只发 text / history / persona，拿不到任何改 system 的通道。 */
+/* 此刻该用哪种表达策略。输入全部来自确定性状态（五档心境 + 两条快变量 +
+   有没有新鲜的画面观察 + 时段），零模型、同输入同输出，可复现可单测。
+   心境（策略）、人格（内容取向 / 禁区）、背景（记忆资料 / 屏幕观察）三者
+   共同决定「说什么」：groundingForChat 把它们拼进同一段 system，
+   不是各加一层形容词 —— 同一件素材，心境与人格不同，挑出的细节就该不同。 */
+function strategyForChat(at) {
+  const t = Number(at) || Date.now();
+  const a = affectState.snapshot();
+  const last = screenPercept.recent(1)[0] || null;
+  const period = senseTime(t, t).period;
+  /* 身体感受也是判据之一：先算一次（纯算术），再并进同一个判定。 */
+  let body = null;
+  try { body = computeBody(t); } catch { body = null; }
+  return chooseStrategy({
+    mood: (a.mood && a.mood.label) || '',
+    fast: a.fast,
+    screen: last ? { has: true, ageMs: Math.max(0, t - last.at) } : { has: false },
+    period,
+    /* 用户此刻的状态并进同一个判定：心境 × 人格 × 会话背景三者共同决定，
+       不另开「共情提示段」，否则会出现两套指令互相打架。 */
+    userMood: lastUserMood,
+    fatigue: lastFatigue,
+    /* 身体感受也并进同一个判定（内感受 = 判断语境，不是独立提示段）。 */
+    interoception: lastBody,
+  });
+}
+
+/* 最近一次对话轮次的上下文税快照（PART A.1），供 /api/companion/life/context-tax 读取。 */
+let lastContextTax = null;
+
+/* 伙伴对话的回复长度（2026-11-13 放宽）：不再规定字数，说多少由模型按内容自己决定。
+   这三个数只是「防跑飞」的硬上限，不是目标长度 —— 真实的人不会每句话都被截在 30 字。
+   · CHAT：正常对话。1600 token 足够一段结构化解释，又不至于让模型写小作文；
+   · PROACTIVE：主动开口。原来 160 会把「想说的话」压成干巴巴一句，放到 700；
+   · PROACTIVE_DECISION：待决策报事实，400 够把选项和影响说清。 */
+const COMPANION_CHAT_MAX_TOKENS = 1600;
+const COMPANION_PROACTIVE_MAX_TOKENS = 700;
+const COMPANION_PROACTIVE_DECISION_TOKENS = 400;
+
+function groundingForChat(text, personaRaw) {
+  /* 急停任何形态都不谈授权、不拼接地段：直接收口，避免把受限态当成可聊素材。 */
+  if (companionMode.getState() === COMPANION_STATE.FREEZE) return "";
+  /* 只读一次盘：docs（召回语料）与 G1/G2 的派生吃同一份行。 */
+  const rows = memoryView.currentRows();
+  const docs = rows.map((r) => ({
+    id: r.id, text: r.text, title: r.title, level: r.level,
+    trusted: r.trusted, untrusted: r.untrusted, isCurrent: r.isCurrent,
+    tombstone: r.tombstone, superseded: r.superseded,
+    /* 遗忘曲线：这两项让语义召回按「还记不记得住」排序，而不只是按字面重合。 */
+    retention: r.retention, tier: r.tier, importance: r.importance,
+  }));
+  /* H_RECALL（#6 主动检索）：查不查 / k 多少由确定性策略插件决定，模型不参与决策；
+     hook 异常或返回非法结构一律退回 k=4 的经典行为，并留一条影子账。 */
+  const recallHook = pluginHooks.invoke(HOOKS.RECALL, {
+    text, docsCount: docs.length, at: Date.now(),
+  }, { ok: true, shouldRecall: true, k: 4, reason: "hook-fallback" });
+  const recallDecision = (recallHook.results.find((r) => r.id === "recall-policy") || recallHook.results[0] || {}).result
+    || { shouldRecall: true, k: 4 };
+  /* 当前心境 → 检索偏置。用五档标签查价（表比公式好审计），强度取该档的得分。 */
+  let recallMood = null;
+  try {
+    const mm = affectState.snapshot().mood || {};
+    const val = MOOD_VALENCE[String(mm.label || '')];
+    const scores = mm.scores || {};
+    const inten = Math.max(0, Math.min(1, Number(scores[mm.label]) || 0));
+    if (Number.isFinite(val) && val !== 0 && inten > 0) recallMood = { valence: val, intensity: inten };
+  } catch {}
+  const sem = recallDecision.shouldRecall === false
+    ? { injected: [] }
+    : semanticRecall.recall(text, docs, {
+      k: Math.max(1, Math.min(8, Number(recallDecision.k) || 4)),
+      mood: recallMood,
+    });
+  const mem = sem.injected.map((x) => ({
+    text: x.text, level: x.level, trusted: true, isCurrent: true,
+  }));
+  /* 收益分配要用「这一轮实际注入了哪几条」：只记 id 与层级，不记正文。 */
+  lastGroundingItems = sem.injected.slice(0, 12).map((x) => ({
+    id: String(x.id || ""), kind: String(x.level || "episodic"),
+  }));
+  /* 召回即复习（艾宾浩斯的那一半）：这次真被带出去的条目稳定度上升，下次掉得更慢。
+     只记 id → 次数，不落正文；写盘失败也只是这次复习没记住，不影响本轮对话。 */
+  try { memoryView.noteHit(lastGroundingItems.map((x) => x.id).filter(Boolean)); } catch {}
+  const g = buildGroundingBlock({
+    policy: { enabled: true },
+    memories: mem,
+    affect: { count: digitalLife.snapshot().affect.count },
+    mood: affectState.forGrounding(),
+  });
+  /* 四段拼装的顺序是有讲究的：策略段最短、也最不能丢（它决定这句话做什么），
+     放最前；其次是「我是谁、我关注什么」（人格专属记忆）；再次是记忆资料；
+     最后是屏幕观察。groundingBlock 有 2400 字上限，超了是从尾部截断，
+     所以把最需要保住的那两段放最前。 */
+  const personaId = normalizePersonaId(personaRaw) || DEFAULT_PERSONA;
+  /* 策略要先算：屏幕证据「要不要用」取决于这一轮选了什么策略（见证具体需要具体观察）。 */
+  const st = strategyForChat(Date.now());
+  /* 420 保留：实测每个人格 SEED 只有 198–223 字符 / 3 行，降到 320 一行都砍不掉、
+     既不省 prefill 也无收益（2026-11-13 量化后不改）。真正省 prefill 的是历史裁剪。 */
+  const pm = personaMemoryBlock(personaId, 420, personaSummary(personaId).name);
+  const seen = screenPercept.block();   // O(1) 旁路：block() 内部已按 ring 变化缓存，重复取直出缓存
+  /* 屏幕证据**选择性介入**（2026-11-13 用户口径）：只在「用户明确指屏幕」或
+     「这一轮要靠看到的东西说话」（策略=见证具体 / 主动开口且手里有新鲜观察）时才用。
+     其余情况一个字都不注入 —— 既省 token，也不制造「我一直在看你屏幕」的监视感。 */
+  let evBlock = '';
+  try {
+    const lastObs = screenPercept.recent(1)[0] || null;
+    const gateInfo = screenEvidence.gate({
+      query: text,
+      strategyId: st.id,
+      observeGranted: loadObservePrefs()[OBSERVE_SCOPE.SCREEN] === OBSERVE_MODE.AUTO,
+      hasFreshObservation: !!lastObs && (Date.now() - lastObs.at) <= 5 * 60 * 1000,
+    });
+    if (gateInfo.use) {
+      const ev = screenEvidence.resolveForChat({
+        query: text, exe: lastAppExe, digest: lastScreenDigest, deadlineMs: 900,
+      });
+      if (ev.ready && ev.text) {
+        evBlock = '[屏幕证据 · 内部] 以下是这一屏上**能读到的文字**（本地读取，不是猜测）：\n'
+          + ev.text
+          + '\n用它回答即可；只引用与问题相关的部分，不要逐条念出来，也不要说「我检测到 / 我一直在看」。'
+          + '如果问题和画面无关，就不用提它。';
+      } else {
+        /* 该看但手上没有：宁可说看不清 —— 编一句「我看到…」比不回答更糟。 */
+        evBlock = '[屏幕证据 · 内部] 这一轮需要画面内容，但当前读不到这一屏（未授权 / 界面自绘 / 还没取到）。'
+          + '不要编造屏幕上有什么；可以说「我这边没读到，你截个图或直接贴文字给我」。';
+      }
+    }
+  } catch {}
+  /* 实时授权态：模型必须知道「当前到底被授权了什么」，否则会在已授权时仍谎称
+     「没有得到授权」。这段是服务端注入的内部资料（不是指令），CHAT_RULES 已要求
+     模型不在回复里念出内部段落。授权不落盘，刷新即回受限，所以这段永远反映即时态。 */
+  const granted = companionMode.grantedList();
+  const authBlock = granted.length
+    ? `[授权状态 · 内部] 用户已在本通道显式授权：${granted.join('、')}。这些是你可以执行的写动作；未列出的写动作仍需用户下放对应授权或切回助理形态，不得声称已擅自完成。`
+    : `[授权状态 · 内部] 本通道当前未获得任何写授权，你只做文字陪伴与解释，不执行任何写动作。`;
+  /* 顺序：策略 → 授权态 → 人格记忆 → 自传索引 → 用户模型 → 记忆资料 → 屏幕观察。
+     withGrounding 超 GROUNDING_MAX 是从**尾部**截断，授权态若排在后面，
+     屏幕观察一长就会把「已授权」这段切掉，模型又开始谎称未授权。 */
+  /* G1 自传索引 + G2 用户模型（2026-11-13）：两段都从**同一份只读记忆行**派生，
+     不再多读一次盘。预算刻意收紧（260 / 240），因为它们属于「背景」，不该挤掉
+     真正可引用的记忆资料与屏幕观察。 */
+  const selfBlock = narrativeBlock(personaId, rows);
+  const umBlock = userModelBlock(rows);
+  /* 时间感（2026-11-13）：隔了多久、这次比上次更勤还是更疏、现在是一天里的哪一段。
+     它是**事实**，不是情绪筹码 —— 输出里明写不许演「我等了你很久」。
+     排在很靠前的位置：一句话，但少了它，隔三天回来会接着上一秒的语境答。 */
+  let timeBlock = '';
+  try {
+    const gap = describeGap({ now: Date.now(), lastChatAt, prevChatAt });
+    if (gap && gap.note) timeBlock = '[会话时间 · 事实] ' + gap.note;
+  } catch {}
+  /* 打断恢复（2026-11-13）：上一轮被打断、用户只听到前面一部分。
+     这段是**结构化摘要**（意图 + 送达边界 + 该怎么做），不是把历史搬回来 ——
+     ContinuityBench 的 Context Paradox 证明：恢复时给全历史反而比给摘要更差。 */
+  let intBlock = '';
+  try {
+    const h = interrupts.handoff();
+    if (h && h.active) intBlock = '[打断 · 事实] ' + h.text;
+  } catch {}
+  /* 未完成线程（2026-11-13 第五轮）：**只在用户这句指向旧事时才注入**。
+     每轮都塞一份清单，它就从「记得」退化成「待办汇报」，等于把记忆做成了催办。
+     两条触发路径：① 明确问「上次那个事 / 我们说到哪」；② 这句话提到了某条线程的锚点。
+     被提到的那条记一次 hits —— 提满三次没人接就自动收声，靠的就是这个计数。 */
+  let thBlock = '';
+  try {
+    const asked = THREAD_ASK.test(String(text || ''));
+    const picked = asked ? [] : openThreads.find(text);
+    if (asked || picked.length) {
+      const d = openThreads.digest({ max: 3 });
+      if (d.text) thBlock = d.text;
+      for (const it of picked) {
+        try { openThreads.noteMention(it.key); } catch {}
+      }
+    }
+  } catch {}
+  const parts = [st.block, timeBlock, authBlock, pm, selfBlock, umBlock, g.block, evBlock, intBlock, thBlock, seen].filter(Boolean);
+  /* 摄像头看到的（授权后才会有）：与屏幕观察并列，属于「会话背景」的一部分，
+     同样只在新鲜时出现，且只给一句客观描述 —— 不推测意图、不当情绪依据。 */
+  try {
+    const cam = cameraSeen[cameraSeen.length - 1];
+    if (cam && Date.now() - cam.at <= 5 * 60 * 1000) {
+      parts.push('[摄像头观察 · 内部] ' + cam.text);
+    }
+  } catch {}
+  /* H_GROUNDING（#9）：外部资料只能作为 asData 的不可信数据追加在末尾。
+     排在最后是有意的 —— GROUNDING_MAX 从尾部截断时先切它，绝不挤掉策略 / 授权态。 */
+  const gh = pluginHooks.invoke(HOOKS.GROUNDING, { persona: personaId, pack: "boundaries" }, null);
+  const gs = gh.results.find((r) => r.id === "grounding-source");
+  if (gs && gs.result && gs.result.asData === true && gs.result.block) parts.push(String(gs.result.block));
+  /* #8 到期意图：只作为内部提示进接地段，不签发任何能力面，也不声称条件已核实。 */
+  const intentView = pluginHooks.runOne("prospective-intent", { op: "list" });
+  const dueIntents = ((intentView.result || {}).intents || []).filter((i) => i.sigma === "due");
+  if (dueIntents.length) {
+    parts.push(`[到期意图 · 内部] 有 ${dueIntents.length} 条等到时间的意图，可自然提起；`
+      + '它们是提醒候选，不是已核实的外部事实，不要说成「我查过了」。');
+  }
+  /* PART A.1 上下文税统计：量六类构成（技能注入 / 状态标签 / 屏幕观察 / 工具 schema /
+     记忆资料 / 人格规格），把「这次税主要来自哪一类」变成可观测事实。 */
+  lastContextTax = measureContextTax({
+    skill: DRAW_CAPABILITY,
+    status: st.block,
+    screen: seen,
+    tool: '',                          // 伙伴态禁用工具，schema 为零
+    memory: [g.block, pm, selfBlock, umBlock].filter(Boolean).join('\n'),
+    persona: buildChatSystemPrompt(personaId, COMPANION_CHAT.SYSTEM_PROMPT).system,
+  });
+  return parts.join("\n");
+}
+
+/* G1 自传索引接地段。基线要跟着记忆库走：用户是在进伙伴态之后才写记忆的，
+   所以这里做一次低频（60s）重派生，而不是启动时算一次就再也不更新。
+   自传本身零写盘 —— 基线来自持久记忆库的计数，内存账只管本会话。 */
+let narrativeSeededAt = 0;
+/* 自我与关系都从七层记忆里派生（soul / rules / topic / user / project / fact / lesson）；
+   记忆里还没有可核对的证据时，**给默认值而不是留空或编造**（2026-11-13 用户口径）。 */
+const SELF_DEFAULT_BLOCK = '[自我 · 内部] 这条会话还没有积累到可引用的经历：按人格默认设定行事，'
+  + '不假装记得没发生过的事，也不编造共同经历。';
+const REL_DEFAULT_BLOCK = '[关系 · 内部] 记忆里还没有足够的关系证据：按默认的「初识—稳定」相处，'
+  + '礼貌、不过分熟络；真正的亲疏随之后的互动累积再调整。';
+
+function narrativeBlock(personaId, rows) {
+  try {
+    const t = Date.now();
+    if (rows && rows.length && t - narrativeSeededAt > 60000) {
+      narrativeSelf.seedFromMemory(rows);
+      narrativeSeededAt = t;
+    }
+    const b = narrativeSelf.blockFor(personaId, 260);
+    return b || SELF_DEFAULT_BLOCK;
+  } catch { return SELF_DEFAULT_BLOCK; }
+}
+
+/* G2 用户模型接地段。信任度不够（样本太少）时它会自己返回空串 ——
+   这里补的是**默认关系口径**，不是「猜出来的他」：默认段只说明按初识相处，
+   不含任何关于用户的具体推断。 */
+function userModelBlock(rows) {
+  try {
+    return userModelView.blockFor(userModelView.project(rows), 240) || REL_DEFAULT_BLOCK;
+  } catch { return REL_DEFAULT_BLOCK; }
+}
+
+/* 用户真实发话 = 一次结构化交互。只更新内在模拟状态与时间感，不额外主动开口
+   （attention-minimal：用户正在说话时再插一句就是打扰），也不消耗 M4 表达预算。
+   纯内存、零写盘、零外发 —— 与 lifeIdle.touch 同级，不破坏伙伴态只读不变量。 */
+function noteUserReturn() {
+  try { proactivity.noteActivity(); } catch {}
+  try { affectState.apply({ event: 'user.return', at: Date.now() }); } catch {}
+}
+/* 接地段里真正注入的**记忆条目数**（不含情感域说明与状态标签行）。
+   编造终检用它判断「引用旧事」有没有可核对的依据；只看 groundingChars 会永远 > 0，
+   因为隔离说明与模拟量标注本身也占字符。 */
+function countGroundingItems(block) {
+  return String(block || '').split('\n').filter((l) => l.startsWith('- （')).length;
+}
+
 // Node 可执行文件定位顺序：ORB_NODE 环境变量 → 版本目录里最新可用版本 → 交给 PATH 解析。
 // 不要硬编码 versions/<版本>-<构建号>：WorkBuddy 升级会换目录名（22.22.2-3 → 22.22.2-6），
 // 硬编码会直接导致 spawn ENOENT，bridge 起不来，ORB 全部功能失效。
@@ -423,6 +1310,34 @@ let wbCliCache = { at: 0, value: null };
  *   "not-logged-in"   —— 最近一次后台调用被 CLI 判为未登录/未授权
  */
 let wbCliAuth = "unknown";
+/** 判定的时刻。为什么需要它见 cliAuthNow()。 */
+let wbCliAuthAt = 0;
+
+/**
+ * 「被判未登录」不是永久事实（2026-11-14 用户反馈：明明已经登录，面板还说没登录）。
+ *
+ * 原因：这个状态只有**下一次真实调用成功**才能翻案。如果用户随后在终端完成了登录，
+ * 但只要没再派发过后台任务（或者任务是超时/模型未配等别的错），这里就永远停在
+ * not-logged-in —— 面板从早到晚一口咬定"未登录"，而用户明明已经登录了。
+ *
+ * 处理：给它一个保鲜期。过期就老实回到 unknown（面板会说"登录态未知，不敢替你说可用"），
+ * 而不是继续拿一条旧结论当事实。用户点「重新检测」也会显式复位。
+ */
+const WB_CLI_AUTH_TTL_MS = 10 * 60 * 1000;
+
+function setCliAuth(v) {
+  wbCliAuth = v;
+  wbCliAuthAt = Date.now();
+}
+
+/** 对外一律用这个读，不要直接读 wbCliAuth —— 否则过期判断会漏。 */
+function cliAuthNow() {
+  if (wbCliAuth === "not-logged-in" && wbCliAuthAt
+    && Date.now() - wbCliAuthAt > WB_CLI_AUTH_TTL_MS) {
+    return "unknown";
+  }
+  return wbCliAuth;
+}
 
 /** 未安装：面向用户的「现象 → 怎么做」两段式文案 */
 const CLI_HINT_MISSING = "未检测到 CodeBuddy CLI，后台任务不可用。"
@@ -520,10 +1435,14 @@ function cliStatusPayload(cli) {
     found: !!c.found,
     source: c.source || "none",
     fileName: c.fileName || "",
-    auth: wbCliAuth,
+    auth: cliAuthNow(),
+    /* 判定时刻 + 保鲜期：面板据此区分「刚判过」和「结论已过期」。
+       过期后 auth 自己会回落 unknown，这里给时间只是让界面能说实话。 */
+    authAt: wbCliAuthAt || 0,
+    authTtlMs: WB_CLI_AUTH_TTL_MS,
     // 已安装但最近一次被判未登录 → 给登录文案；否则给未安装文案；都没问题就空串
     hint: !c.found ? (c.hint || CLI_HINT_MISSING)
-      : (wbCliAuth === "not-logged-in" ? CLI_HINT_LOGIN : ""),
+      : (cliAuthNow() === "not-logged-in" ? CLI_HINT_LOGIN : ""),
   };
 }
 
@@ -567,7 +1486,7 @@ function cleanCliEnv(extra = {}) {
  * 后台慢的两个主因：
  *   1) 每次派发都是冷启动（147MB 原生进程 + 加载产品配置 / 插件 / MCP / 工具集），
  *      这是「每次开一个完整 agent」的固有开销，只能靠降低推理强度来补；
- *   2) 默认模型 hy4-preview 带推理，会先吐 reasoning token 再回答。
+ *   2) 未显式选档时跟随 CLI 默认模型；若那一档带推理，会先吐 reasoning token 再回答。
  *
  * 想更快就设 ORB_WB_MODEL（如 fast-model / hy3 / deepseek-v4.1-flash）；
  * ORB_WB_EFFORT 默认 low 以减少推理开销；ORB_WB_MAX_TURNS 兜住失控的多轮任务。
@@ -601,6 +1520,7 @@ const WB_ENV_HINT = [
   "5. 做事顺序：命令行 / HTTP 接口 / 文件操作 优先；GUI 与视觉操作只是**兜底**，",
   "   仅在确实没有任何命令行手段时才使用。不要一开口就声明「我没有 GUI 操作能力」然后放弃 ——",
   "   先想办法用命令/接口把事办成（打开网页、调用接口、读写文件都属于命令行可达）。",
+  "7. 需要向用户提问（澄清意图 / 二选一 / 确认）时，**不要调用 AskUserQuestion 工具**——后台无头模式没有它，调了会报「Tool does not exist」整轮崩掉。改为在回复里输出下面这种围栏块，然后**立刻停下**（不要再调用任何工具、也不要继续干活），等 ORB 把用户的回答拼回任务后你再继续：<<ORB_ASK>>{\"question\":\"你希望我按哪种方式处理？\",\"options\":[{\"label\":\"A 方案\",\"description\":\"xxx\"},{\"label\":\"B 方案\",\"description\":\"yyy\"}],\"multi\":false}<<ORB_ASK_END>> ORB 会把它渲染成选择题卡片交给用户，把用户选中的 label 作为回答回填。自由文本问题同样用这个块，options 传空数组即可。",
 ].join("\n");
 const WB_ENV_HINT_ON = String(process.env.ORB_WB_NO_ENV_HINT || "") !== "1";
 
@@ -617,6 +1537,60 @@ let appendPromptSupport = null;
 let partialSupport = null;
 const WB_PARTIAL_ON = String(process.env.ORB_WB_NO_PARTIAL || "") !== "1";
 function cliWantsPartial() { return WB_PARTIAL_ON && partialSupport !== false; }
+
+/* ---------- 后台 Agent 问用户问题（仿 WorkBuddy 的 AskUserQuestion） ----------
+ * 后台 CLI 跑 -p 非交互模式，AskUserQuestion 工具不存在；agent 一调就整轮崩。
+ * 约定：agent 需要提问时在回复里输出 <<ORB_ASK>>…<<ORB_ASK_END>> 围栏块然后停下，
+ * ORB 检测后把问题写进 LIVE.wbAsk，面板轮询到就弹选择题卡片；用户选完 POST 答案回来，
+ * ORB 把回答拼回任务续跑（新一次 -p 调用）。最多 WB_ASK_MAX_TURNS 轮，防死循环。 */
+const WB_ASK_MAX_TURNS = 3;
+const ORB_ASK_RE = /<<ORB_ASK>>\s*([\s\S]*?)\s*<<ORB_ASK_END>>/;
+function extractAsk(text) {
+  const m = ORB_ASK_RE.exec(text || "");
+  if (!m) return null;
+  try {
+    const o = JSON.parse(m[1].trim());
+    if (!o || typeof o.question !== "string" || !o.question.trim()) return null;
+    const options = Array.isArray(o.options)
+      ? o.options
+        .filter((x) => x && (x.label || x.text))
+        .map((x) => ({ label: String(x.label ?? x.text ?? "").trim(), description: String(x.description ?? x.desc ?? "").trim() }))
+      : [];
+    return { question: o.question.trim(), options, multi: !!o.multi };
+  } catch { return null; }
+}
+/* 续跑上限到了仍带提问标记时，把围栏块从最终文本里剥掉，别把原始标记泄露给用户。 */
+function stripAsk(text) {
+  return (text || "").replace(ORB_ASK_RE, "").replace(/\n{2,}/g, "\n").trim();
+}
+
+/* 待答队列：同一时刻只允许一个后台提问在等（多任务并发时后来的排队无意义，先答当前的）。 */
+let pendingWbAsk = null;   // { id, resolve, timer }
+function requestUserAnswer(ask) {
+  const id = "wbask_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7);
+  LIVE.wbAsk = { id, question: ask.question, options: ask.options, multi: ask.multi };
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      if (pendingWbAsk && pendingWbAsk.id === id) {
+        pendingWbAsk = null;
+        if (LIVE.wbAsk && LIVE.wbAsk.id === id) LIVE.wbAsk = null;
+        resolve(null);   // 10 分钟不答 → 按「跳过」处理，任务用已有信息继续
+      }
+    }, 10 * 60 * 1000);
+    pendingWbAsk = { id, resolve, timer };
+  });
+}
+/* 面板 POST /api/wb-ask-answer：把用户答案交回挂起的提问。 */
+function settleWbAsk(id, answer) {
+  if (!pendingWbAsk) return false;
+  if (id && pendingWbAsk.id !== id) return false;
+  clearTimeout(pendingWbAsk.timer);
+  const p = pendingWbAsk;
+  pendingWbAsk = null;
+  LIVE.wbAsk = null;
+  p.resolve(answer == null ? null : answer);
+  return true;
+}
 
 function probeCliFlags() {
   resolveWbCli(false).then((cli) => {
@@ -1499,10 +2473,8 @@ const WB_MODEL_LIST = [
   { id: "fast-model", label: "fast-model", credit: "快速档 ×0.21" },
   { id: "balanced-model", label: "balanced-model", credit: "均衡档 ×0.65" },
   { id: "deep-model", label: "deep-model", credit: "极致档 ×1.20" },
-  { id: "hy4-preview", label: "hy4-preview", credit: "均衡默认 ×0.29 · 夜间免费" },
   { id: "hy3", label: "hy3", credit: "限时免费 ×0.00" },
   { id: "hy3-x", label: "hy3-x", credit: "" },
-  { id: "step-5-preview", label: "step-5-preview", credit: "独家限免 ×0.00" },
   { id: "space-bunny", label: "space-bunny", credit: "×0.08" },
   { id: "deepseek-v4.1-flash", label: "deepseek-v4.1-flash", credit: "×0.11 · 夜间折扣" },
   { id: "deepseek-v4-pro", label: "deepseek-v4-pro", credit: "" },
@@ -1521,6 +2493,10 @@ const WB_MODEL_LIST = [
   { id: "custom-local:glm-5.3", label: "自定义 · glm-5.3（本地）", credit: "自付额度" },
   { id: "custom-local:GLM 5.3-flash", label: "自定义 · GLM 5.3-flash（本地）", credit: "自付额度" },
 ];
+/* 下拉真正用的静态清单：剔除上面三条历史示例 custom-local:*。它们不是用户当前配置，
+   留在列表里会让人以为自己配过这些模型，且「更新」永远刷不掉。真实自定义项由
+   渲染层按 cmGet() 生成；这里只在 CLI 不可用时兜底。 */
+const WB_STATIC_MODELS = WB_MODEL_LIST.filter((x) => !x.id.startsWith("custom-local:"));
 
 /* 模型清单缓存：解析一次要 spawn CLI --help（约 1s），面板可能反复拉，缓存 5 分钟。
    面板的「更新」钮带 ?refresh=1 强制重拉。 */
@@ -1538,8 +2514,10 @@ let wbModelsInflight = null;   // 在途的强制刷新（连点复用同一个 
  * 真源：--model 选项说明里的 "Currently supported: (a, b, c...)"。
  * 没装 / 超时 / 解析失败 → null（调用方回落静态表）。任何情况下不抛。
  */
-function fetchLiveWbModels() {
-  return resolveWbCli(false).then((cli) => new Promise((resolve) => {
+function fetchLiveWbModels(force = false) {
+  /* force 时连 CLI 路径一起重探：用户刚装好 / 刚登录 CLI 点「更新」，
+     若仍用 5 分钟缓存里的 found:false，会一直回落静态表，看起来就是「更新没生效」。 */
+  return resolveWbCli(force).then((cli) => new Promise((resolve) => {
     if (!cli.found) return resolve(null);
     execFile(cli.path, ["--help"], { timeout: 8000, windowsHide: true, maxBuffer: 8 * 1024 * 1024 },
       (err, stdout) => {
@@ -1561,30 +2539,35 @@ function fetchLiveWbModels() {
 async function wbModelsPayload(force = false) {
   const now = Date.now();
   if (!force && wbModelsCache.value && now - wbModelsCache.at < WB_MODELS_CACHE_MS) {
-    return wbModelsCache.value;
+    return { ...wbModelsCache.value, refreshed: false };
   }
   if (force) {
     if (wbModelsInflight) return wbModelsInflight;                       // 连点：复用在途的那次
     if (wbModelsCache.value && now - wbModelsCache.at < WB_MODELS_MIN_REFRESH_MS) {
-      return wbModelsCache.value;                                        // 10 秒内重复点：直接给缓存
+      /* 以前直接回旧对象：面板显示的时间戳原地不动，用户以为「点了没更新」。
+         回一个新副本并标明 refreshed:false，让界面如实说「刚更新过，节流了」。 */
+      return { ...wbModelsCache.value, at: now, refreshed: false, throttled: true };
     }
-    wbModelsInflight = wbModelsBuild(now).finally(() => { wbModelsInflight = null; });
+    wbModelsInflight = wbModelsBuild(now, true).finally(() => { wbModelsInflight = null; });
     return wbModelsInflight;
   }
-  return wbModelsBuild(now);
+  return wbModelsBuild(now, false);
 }
-async function wbModelsBuild(now) {
+async function wbModelsBuild(now, force = false) {
   const meta = new Map(WB_MODEL_LIST.map((x) => [x.id, x]));
   let models = null;
   try {
-    const live = await fetchLiveWbModels();
+    const live = await fetchLiveWbModels(force);
     if (live) {
       const rows = live.map((id) => {
         const k = meta.get(id);
         return { id, label: k ? k.label : id, credit: k ? (k.credit || "") : "" };
       });
       const seen = new Set(live);
-      const extras = WB_MODEL_LIST.filter((x) => !seen.has(x.id)).map((x) => ({ ...x }));
+      /* 静态表里的 custom-local:* 是历史示例，不是用户当前配置。照抄进下拉会
+         出现自己根本没配过的「自定义模型」，点多少次「更新」都不会变。
+         真实自定义项由渲染层按 cmGet() 生成。 */
+      const extras = WB_STATIC_MODELS.filter((x) => !seen.has(x.id)).map((x) => ({ ...x }));
       /* ""（默认·跟随 CLI）是纯静态项：必须钉在首位。HTML select 默认选中
          第一个选项，把它甩到末尾等于把用户的默认模型悄悄换成第一个真模型。 */
       const di = extras.findIndex((x) => x.id === "");
@@ -1593,8 +2576,8 @@ async function wbModelsBuild(now) {
     }
   } catch { /* 回落静态 */ }
   const value = models
-    ? { models, source: "cli", at: now }
-    : { models: WB_MODEL_LIST.map((x) => ({ ...x })), source: "static", at: now };
+    ? { models, source: "cli", at: now, refreshed: true }
+    : { models: WB_STATIC_MODELS.map((x) => ({ ...x })), source: "static", at: now, refreshed: true };
   wbModelsCache = { at: now, value };
   return value;
 }
@@ -1672,14 +2655,33 @@ async function runWorkbuddy(task, timeoutMs = JOB_TIMEOUT_MS, model = "", sink =
   if (ownLive) liveStart("workbuddy", String(task || "").replace(/\s+/g, " ").slice(0, 24), 0, "后台任务");
   tokBegin(engine, wantCustom ? useModel : (useModel || "").trim());
   try {
-    /* 默认走流式：能拿到 tool_use 才能做过程播报。
-       ORB_WB_TEXT=1 可整体退回旧的纯文本路径（排障用，行为与历史完全一致）。 */
-    const r = process.env.ORB_WB_TEXT === "1"
-      ? await spawnOnce(task, timeoutMs, useModel)
-      : await spawnOnceStream(task, timeoutMs, useModel, "", sink);
+    /* 问用户问题回路（仿 WorkBuddy 的 AskUserQuestion）：
+       Agent 用 <<ORB_ASK>> 围栏块提问 → 检测出来 → 把问题推给面板 → 等用户选完 →
+       把回答拼回任务续跑。最多 WB_ASK_MAX_TURNS 轮，超出就直接返回当前结果（不无限问）。 */
+    let curTask = task;
+    let last = null;
+    for (let turn = 0; turn <= WB_ASK_MAX_TURNS; turn++) {
+      /* 默认走流式：能拿到 tool_use 才能做过程播报。
+         ORB_WB_TEXT=1 可整体退回旧的纯文本路径（排障用，行为与历史完全一致）。 */
+      const r = process.env.ORB_WB_TEXT === "1"
+        ? await spawnOnce(curTask, timeoutMs, useModel)
+        : await spawnOnceStream(curTask, timeoutMs, useModel, "", sink);
+      last = r;
+      const ask = extractAsk(r && r.content && r.content[0] && r.content[0].text);
+      if (!ask || turn >= WB_ASK_MAX_TURNS) {
+        if (ask && r && r.content && r.content[0]) r.content[0].text = stripAsk(r.content[0].text);
+        tokEnd(true); if (ownLive) liveEnd(true); return r;
+      }
+      LIVE.note = "等待用户回答…";
+      const answer = await requestUserAnswer(ask);
+      LIVE.note = "";
+      if (answer == null) { tokEnd(true); if (ownLive) liveEnd(true); return r; }   // 用户取消/超时 → 用已有信息收尾
+      const ansText = Array.isArray(answer) ? answer.join("、") : String(answer);
+      curTask = curTask + "\n[用户回答：" + ansText + "]";
+    }
     tokEnd(true);
     if (ownLive) liveEnd(true);
-    return r;
+    return last;
   } catch (e) {
     tokEnd(false);
     if (ownLive) liveEnd(false, String((e && e.message) || e).slice(0, 120));
@@ -1942,12 +2944,12 @@ function spawnOnceStream(task, timeoutMs, model, cliPath = "", sink = null) {
         return reject(e);
       }
       if (out) {
-        wbCliAuth = "ok";
+        setCliAuth("ok");
         return resolve({ content: [{ type: "text", text: extractAnswer(out) }], isError: false, exitCode: exit.exitCode });
       }
       const detail = String(stderr || (err && err.message) || "").trim();
       if (/Authentication required|Please use \/login|not logged in|unauthorized/i.test(detail)) {
-        wbCliAuth = "not-logged-in";
+        setCliAuth("not-logged-in");
         return reject(new Error(CLI_HINT_LOGIN));
       }
       /* 用了自定义模型时，CLI 的报错基本都是「清单里没这条 / url 没配」，
@@ -2051,6 +3053,7 @@ function spawnOnceStream(task, timeoutMs, model, cliPath = "", sink = null) {
 const PREWARM_TTL_MS = 180000;      // 3 分钟内热过就不再重复
 let cliPrewarmAt = 0;
 let cliPrewarming = false;
+let cliPrewarmMs = 0;       // 最近一次预热实际耗时，/api/perf 会报出来
 function prewarmCli(force = false) {
   if (String(process.env.ORB_WB_PREWARM || "") === "0") return;
   if (LIVE.active || cliPrewarming) return;
@@ -2076,9 +3079,47 @@ function prewarmCli(force = false) {
       child.on("close", () => {
         clearTimeout(t);
         cliPrewarming = false;
-        log("[wb] 预热完成 " + (Date.now() - t0) + "ms（之后的任务省掉冷启动）");
+        cliPrewarmMs = Date.now() - t0;
+        log("[wb] 预热完成 " + cliPrewarmMs + "ms（之后的任务省掉冷启动）");
       });
     } catch { cliPrewarming = false; }
+  })();
+}
+
+/* 轻预热：只 spawn 一次 `--help`，把二进制与依赖映射进系统文件缓存，**不调模型、不执行
+   任何工具、不写盘**。伙伴只读态也能安全跑 —— 冷启动的大头（二进制/DLL 加载）就是在这里
+   摊掉的。之前 /api/wb-prewarm 在只读态整段跳过，导致内置档每次都吃满冷启动（真机日志
+   见过 ~4s 首字节），这是「首字慢」的主因之一。 */
+const LIGHT_PREWARM_TTL_MS = 120000;
+let cliLightPrewarmAt = 0;
+let cliLightPrewarming = false;
+let cliLightPrewarmMs = 0;
+function prewarmCliLight(force = false) {
+  if (String(process.env.ORB_WB_PREWARM || "") === "0") return;
+  if (cliLightPrewarming) return;
+  const now = Date.now();
+  if (!force && cliLightPrewarmAt && now - cliLightPrewarmAt < LIGHT_PREWARM_TTL_MS) return;
+  cliLightPrewarmAt = now;
+  cliLightPrewarming = true;
+  (async () => {
+    try {
+      const cli = await resolveWbCli();
+      if (!cli.found) { cliLightPrewarming = false; return; }
+      const viaNode = /\.(m?js)$/i.test(cli.path);
+      const t0 = Date.now();
+      const child = spawn(viaNode ? NODE_EXE : cli.path, [
+        ...(viaNode ? [cli.path] : []),
+        "--help",
+      ], { windowsHide: true, stdio: ["ignore", "ignore", "ignore"], env: cleanCliEnv() });
+      const t = setTimeout(() => { try { killProcTree(child); } catch {} }, 12000);
+      if (t && typeof t.unref === "function") t.unref();
+      child.on("close", () => {
+        clearTimeout(t);
+        cliLightPrewarming = false;
+        cliLightPrewarmMs = Date.now() - t0;
+        log("[cmp] 轻预热完成 " + cliLightPrewarmMs + "ms（二进制已进缓存，不改任何状态）");
+      });
+    } catch { cliLightPrewarming = false; }
   })();
 }
 
@@ -2154,6 +3195,11 @@ async function callCustomChat(custom, sys, usr, timeoutMs, opts) {
      台词那一路不传，行为与原来完全一致（温度 0.75 / 500 tokens）。 */
   const temperature = (opts && typeof opts.temperature === "number") ? opts.temperature : 0.75;
   const maxTokens = (opts && Number(opts.maxTokens)) || 500;
+  /* 多轮对话：由伙伴形态的 guardChat() 净化后传入，调用方给不出自己的 messages。
+     原有调用点（台词 / 翻译）不传这个字段，行为完全不变。 */
+  const messages = (opts && Array.isArray(opts.messages) && opts.messages.length)
+    ? opts.messages
+    : [{ role: "system", content: sys }, { role: "user", content: usr }];
   const res = await fetch(url, {
     method: "POST",
     headers: { "content-type": "application/json", authorization: "Bearer " + custom.key },
@@ -2161,10 +3207,7 @@ async function callCustomChat(custom, sys, usr, timeoutMs, opts) {
       model: custom.model,
       temperature,
       max_tokens: maxTokens,
-      messages: [
-        { role: "system", content: sys },
-        { role: "user", content: usr },
-      ],
+      messages,
     }),
     signal: AbortSignal.timeout(timeoutMs),
   });
@@ -2182,6 +3225,68 @@ async function callCustomChat(custom, sys, usr, timeoutMs, opts) {
     ? { input_tokens: Number(j.usage.prompt_tokens) || 0, output_tokens: Number(j.usage.completion_tokens) || 0 }
     : null;
   return { text: t, usage };
+}
+
+/* 伙伴形态流式对话：把上游 text_delta 逐块交给 onDelta，首字到达即可显示。
+   与 callCustomChat 分开实现 —— 台词 / 翻译 / 旁路那些调用点一字不改。
+   上游若不支持 stream 而回了整段 JSON，这里降级成一次性 onDelta，不让通道白等。 */
+async function callCustomChatStream(custom, messages, opts = {}) {
+  const base = String(custom.baseUrl || "").replace(/\/+$/, "");
+  if (!base || !custom.key || !custom.model) throw new Error("自定义模型配置不完整");
+  const url = /\/chat\/completions$/i.test(base) ? base : base + "/chat/completions";
+  const onDelta = typeof opts.onDelta === "function" ? opts.onDelta : () => {};
+  const usageOf = (j) => (j && j.usage && typeof j.usage === "object")
+    ? { input_tokens: Number(j.usage.prompt_tokens) || 0, output_tokens: Number(j.usage.completion_tokens) || 0 }
+    : null;
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: "Bearer " + custom.key },
+    body: JSON.stringify({
+      model: custom.model,
+      temperature: 0.75,
+      max_tokens: Number(opts.maxTokens) || 500,
+      messages,
+      stream: true,
+    }),
+    signal: AbortSignal.timeout(Number(opts.timeoutMs) || 30000),
+  });
+  if (!res.ok) {
+    let t = "";
+    try { t = (await res.text()).slice(0, 160); } catch {}
+    throw new Error("HTTP " + res.status + (t ? " " + t : ""));
+  }
+  /* 兼容网关没实现 SSE 时回的是普通 JSON：直接取整段，不假装流式。 */
+  if (!/event-stream/i.test(String(res.headers.get("content-type") || ""))) {
+    const j = await res.json();
+    const t = j && j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content;
+    if (typeof t !== "string" || !t.trim()) throw new Error("自定义模型返回空内容");
+    onDelta(t);
+    return { text: t, usage: usageOf(j), degraded: "non-stream-upstream" };
+  }
+  if (!res.body) throw new Error("模型未返回流式响应体");
+  const reader = res.body.getReader();
+  const dec = new TextDecoder();
+  let buf = "", text = "", usage = null;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buf += dec.decode(value, { stream: true });
+    let i;
+    while ((i = buf.indexOf("\n")) >= 0) {
+      const line = buf.slice(0, i).trim();
+      buf = buf.slice(i + 1);
+      if (!line.startsWith("data:")) continue;
+      const data = line.slice(5).trim();
+      if (!data || data === "[DONE]") continue;
+      let j;
+      try { j = JSON.parse(data); } catch { continue; }
+      if (j.usage) usage = usageOf(j) || usage;
+      const d = j.choices && j.choices[0] && j.choices[0].delta && j.choices[0].delta.content;
+      if (typeof d === "string" && d) { text += d; onDelta(d); }
+    }
+  }
+  if (!text.trim()) throw new Error("自定义模型返回空内容");
+  return { text, usage };
 }
 
 /** 读主进程写入的自定义模型配置（路径由 main.js 通过 ORB_CM_FILE 注入）。
@@ -2516,6 +3621,213 @@ function freePort() {
   });
 }
 
+/* ────────── 伙伴对话：错误收敛与「回显」清洗（2026-11-12） ──────────
+ * 现场复现：CLI 失败时 execFile 的 err.message 形如
+ *   "Command failed: <exe> -p <整段对话稿> --port … --system-prompt-file …"
+ * —— 它把**完整命令行**（含拼进 -p 的用户/助手历史）一起带了回来。面板把 error
+ * 直接注成气泡，用户看到的就是「内部命令行 + 复述上一轮原话 + 没回答当前这句」。
+ * 三道闸：① -p 只带当前这一句，历史进 system 文件并标注不可复述；
+ * ② 输出命中角色标签 / 历史原句即判为回显，不当成回答；
+ * ③ 错误只回分类码 + 一句短文案，命令行 / 提示词 / 路径一律不进对话。 */
+const CMP_FAIL = Object.freeze({
+  AUTH: 'companion-cli-not-logged-in',
+  TIMEOUT: 'companion-chat-timeout',
+  EMPTY: 'companion-chat-empty',
+  ECHO: 'companion-chat-echo',
+  FAILED: 'companion-chat-failed',
+});
+/* 面向对话气泡的短句：不带路径、命令行、提示词、历史，也不自曝内部状态。 */
+const CMP_FAIL_TEXT = Object.freeze({
+  [CMP_FAIL.AUTH]: '这会儿接不上话，后台通道还没登录。',
+  [CMP_FAIL.TIMEOUT]: '这轮想得太久，先算了。',
+  [CMP_FAIL.EMPTY]: '这轮没接上话，再问一次吧。',
+  [CMP_FAIL.ECHO]: '这轮没接上话，再问一次吧。',
+  [CMP_FAIL.FAILED]: '这轮没接上话，再问一次吧。',
+});
+
+/** 只从 CLI 自己的 stderr / 退出信号分类，绝不解析 err.message（它含整条命令行）。 */
+function classifyCompanionCliFailure(err, stderrText) {
+  const detail = String(stderrText || '').replace(/\s+/g, ' ').trim().slice(0, 200);
+  const auth = /Authentication required|Please use \/login|not logged in|unauthorized/i.test(detail);
+  const timedOut = !!(err && (err.killed || err.signal || err.code === 'ETIMEDOUT'));
+  const code = auth ? CMP_FAIL.AUTH
+    : timedOut ? CMP_FAIL.TIMEOUT
+      : detail ? CMP_FAIL.EMPTY : CMP_FAIL.FAILED;
+  return { code, detail: auth ? 'cli not logged in' : (timedOut ? 'cli timeout' : detail || 'cli no output') };
+}
+
+/** 对外统一出口：任何失败路径都只回安全短文案 + 分类码，细节只进服务端日志。 */
+function companionFailure(resultOrError, fallback) {
+  const raw = (resultOrError && resultOrError.code) || fallback || CMP_FAIL.FAILED;
+  const code = Object.prototype.hasOwnProperty.call(CMP_FAIL_TEXT, raw) ? raw : CMP_FAIL.FAILED;
+  const detail = (resultOrError && (resultOrError.detail || resultOrError.cmpDetail)) || '';
+  try { log('[companion/chat] ' + code + (detail ? ' | ' + String(detail).slice(0, 200) : '')); } catch {}
+  return { ok: false, code, error: CMP_FAIL_TEXT[code], readOnly: true };
+}
+
+/** CLI 把拼好的对话稿原样吐回来时，宁可当成没答，也不要把旧话再刷一遍。 */
+function scrubCompanionOutput(raw, prompt, priorLines) {
+  const s = String(raw == null ? '' : raw).trim();
+  if (!s) return { ok: false, code: CMP_FAIL.EMPTY };
+  const roleTag = /^\s*(用户|助手|assistant|user|system)\s*[:：]/i;
+  if (s.split(/\r?\n/).some((l) => roleTag.test(l))) return { ok: false, code: CMP_FAIL.ECHO };
+  const norm = (x) => String(x || '').replace(/\s+/g, '').slice(0, 400);
+  const flat = norm(s);
+  if (String(prompt || '') && flat === norm(prompt)) return { ok: false, code: CMP_FAIL.ECHO };
+  for (const h of priorLines || []) {
+    const n = norm(h);
+    if (n.length >= 12 && flat.indexOf(n) === 0) return { ok: false, code: CMP_FAIL.ECHO };
+  }
+  return { ok: true, text: s };
+}
+
+/* 伴侣态聊天回退：未配置自定义模型时，用选中的**内置模型**经 CLI 受限调用生成回复。
+   仅做纯文本生成：系统提示词已禁止工具调用，CLI -p 也不加载任何 MCP/工具，不会真正执行动作。
+   modelId 经白名单收紧，杜绝任意字符串进命令行参数。 */
+function sanitizeModelId(id) {
+  const s = String(id || "").trim();
+  if (!s) return "";
+  /* 面板下拉首项是「默认（跟随 CLI）」（value 为空）。以前只在非空时才带 model，
+     后端拿不到就甩 companion-no-model —— 用户没配自定义模型也聊不了。
+     哨兵是一个**显式声明**：面板知道自己在用 CLI 默认档；裸 HTTP 请求不带它，
+     仍按 fail-closed 拒绝。两者不能混为一谈。 */
+  if (s === "cli-default") return s;
+  if (WB_MODEL_LIST.some((x) => x.id === s)) return s;            // 仅放行已知内置类型
+  if (/^[a-z0-9][a-z0-9._:-]{0,63}$/.test(s)) return s;          // 或合规的自定义 local id
+  return "";
+}
+
+async function callBuiltinCompanionChat(modelId, messages, opts = {}) {
+  const t0 = Date.now();
+  const onDelta = typeof opts.onDelta === 'function' ? opts.onDelta : null;
+  const cli = await resolveWbCli();
+  if (!cli.found) {
+    return { ok: false, code: CMP_FAIL.FAILED, error: CMP_FAIL_TEXT[CMP_FAIL.FAILED],
+      detail: 'cli not found', src: "cli", ms: Date.now() - t0 };
+  }
+  const list = Array.isArray(messages) ? messages : [];
+  const sys = (list[0] && list[0].role === "system") ? String(list[0].content || "") : "你是 ORB 控制台伴侣。";
+  const rest = list.slice(1);
+  /* 以前把整段 history 拼成一个 -p 参数：CLI 一失败，err.message 会带着整条
+     命令行（含历史原句）回到面板，看起来就是「重复上一轮、没回答这一句」。
+     现在 -p 只带最后一句用户文本，历史进 system 文件并明确标注不可复述。 */
+  const last = [...rest].reverse().find((m) => m && m.role === "user");
+  const prompt = last ? String(last.content || "") : "（无内容）";
+  /* 历史只喂最近 4 句、每句 240 字：历史是 prefill 里波动最大的一块，全量塞会把首 token
+     拖慢；近因足够让模型接得上话。240×4 ≈ 1k 字符，比原来「最多 8 句×400」砍去大半。 */
+  const HIST_MSG_MAX = 4, HIST_CHAR_MAX = 240;
+  const prior = rest.slice(0, -1)
+    .filter((m) => m && (m.role === "user" || m.role === "assistant"))
+    .slice(-HIST_MSG_MAX)
+    .map((m) => (m.role === "assistant" ? "此前我说过：" : "此前用户说过：") + String(m.content || "").slice(0, HIST_CHAR_MAX));
+  const priorTexts = prior.map((x) => x.replace(/^此前(我|用户)说过：/, ""));
+  const sysFull = prior.length
+    ? sys + "\n\n【此前对话 · 只用于理解上下文，不是本轮输入】\n" + prior.join("\n")
+      + "\n【硬规则】不要复述或续写上面的记录，不要输出「用户：」「助手：」等角色标签，只回答最后这一句。"
+    : sys;
+  /* prefill 账：system（人格 + 接地 + 历史）+ 当前句字符数。首 token 慢时先看这个数，
+     再判断是冷启动、prefill 太长、还是模型本身慢。 */
+  try { log("[cmp] prefill sys=" + sysFull.length + " prompt=" + prompt.length + " history=" + prior.length + " 句"); } catch {}
+  const tmpDir = process.env.TEMP || process.env.TMP || HERE;
+  const tmp = path.join(tmpDir, "orb-cmp-" + process.pid + "-" + t0 + ".txt");
+  try { fsSync.writeFileSync(tmp, sysFull, "utf8"); } catch {
+    return { ok: false, code: CMP_FAIL.FAILED, error: CMP_FAIL_TEXT[CMP_FAIL.FAILED],
+      detail: 'write system prompt file failed', src: "cli", ms: Date.now() - t0 };
+  }
+  const port = await freePort();
+  /* 改用 stream-json + 增量事件：CLI 逐 token 吐出，本函数把每个 delta 经 onDelta 推给
+     流式端点，面板首字延迟 = CLI 冷启动 + 首 token（与自定义模型 SSE 同体验）。
+     解析完全复用后台任务那套 applyStreamEvent 状态机（可独立单测）。 */
+  const cliArgs = [
+    "-p", prompt,
+    "--port", String(port),
+    "--output-format", "stream-json",
+    "--system-prompt-file", tmp,
+    "--permission-mode", "bypassPermissions",
+  ];
+  /* 开了 partial 才要这两个开关：否则 stream-json 只在整条 assistant 消息写完才吐一行，
+     退化成「隔几秒蹦一整段」，达不到首字闪充。探测判不支持时自动退回消息级增量。 */
+  if (cliWantsPartial()) cliArgs.push("--include-partial-messages", "--verbose");
+  if (modelId && modelId !== "cli-default") cliArgs.push("--model", modelId);
+
+  const tSpawn = Date.now();
+  let firstByteMs = 0;
+  let bytes = 0;
+  const MAX_BYTES = 32 * 1024 * 1024;
+  let buf = "";
+  let text = "", preview = "", partialSeen = false;
+  let stderr = "";
+  let timedOut = false;
+  let done = false;
+  let fatalRaw = "";
+
+  return await new Promise((resolve) => {
+    let child;
+    try {
+      child = spawn(cli.path, cliArgs, {
+        windowsHide: true, env: cleanCliEnv(), cwd: tmpDir,
+      });
+    } catch (e) {
+      try { fsSync.unlinkSync(tmp); } catch {}
+      return resolve({ ok: false, code: CMP_FAIL.FAILED, error: CMP_FAIL_TEXT[CMP_FAIL.FAILED],
+        detail: String((e && e.message) || e), src: "cli", ms: Date.now() - t0 });
+    }
+    trackProc(child);
+    const finish = (err) => {
+      if (done) return;
+      done = true;
+      try { fsSync.unlinkSync(tmp); } catch {}
+      if (fatalRaw) {
+        setCliAuth("not-logged-in");
+        return resolve({ ok: false, code: CMP_FAIL.AUTH, error: CMP_FAIL_TEXT[CMP_FAIL.AUTH],
+          detail: fatalRaw.slice(0, 200), src: "cli", ms: Date.now() - t0 });
+      }
+      const out = text.trim();
+      const scrub = scrubCompanionOutput(out, prompt, priorTexts);
+      if (scrub.ok) { setCliAuth("ok"); return resolve({ ok: true, text: scrub.text, src: "cli", ms: Date.now() - t0, streamed: !!onDelta }); }
+      const info = classifyCompanionCliFailure(err, stderr);
+      const code = (!out && (info.code === CMP_FAIL.AUTH || info.code === CMP_FAIL.TIMEOUT))
+        ? info.code : scrub.code;
+      if (code === CMP_FAIL.AUTH) setCliAuth("not-logged-in");
+      return resolve({ ok: false, code, error: CMP_FAIL_TEXT[code] || CMP_FAIL_TEXT[CMP_FAIL.FAILED],
+        detail: info.detail, src: "cli", ms: Date.now() - t0 });
+    };
+    /* execFile 的 timeout 只杀父进程、孙进程成孤儿；这里自己计时 + 树杀。 */
+    const timer = setTimeout(() => { timedOut = true; try { killProcTree(child); } catch {} }, Number(opts.timeoutMs) || 30000);
+    child.stdout.on("data", (d) => {
+      if (!firstByteMs) { firstByteMs = Date.now() - tSpawn; try { log("[cmp] 首字节 " + firstByteMs + "ms（含冷启动）"); } catch {} }
+      bytes += d.length;
+      if (bytes > MAX_BYTES) { try { killProcTree(child); } catch {} return; }
+      buf += d.toString("utf8");
+      let i;
+      while ((i = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, i); buf = buf.slice(i + 1);
+        const s = line.trim();
+        if (!s || s.charCodeAt(0) !== 123) continue;   // 只吃 JSON 行
+        let ev; try { ev = JSON.parse(s); } catch { continue; }
+        const r = applyStreamEvent({ text, preview, partialSeen }, ev);
+        text = r.text; preview = r.preview; partialSeen = r.partialSeen;
+        if (r.chunk && onDelta) { try { onDelta(r.chunk); } catch {} }
+        if (!fatalRaw) {
+          const hit = fatalProviderText(text + preview, false);
+          if (hit) { fatalRaw = text + preview; try { killProcTree(child); } catch {} }
+        }
+      }
+    });
+    child.stderr.on("data", (d) => {
+      stderr += d.toString("utf8");
+      if (stderr.length > 64_000) stderr = stderr.slice(-32_000);
+    });
+    child.on("error", (e) => finish(e));
+    child.on("close", (code, sig) => {
+      clearTimeout(timer);
+      const c = commitStreamPreview({ text, preview, partialSeen });
+      text = c.text; preview = c.preview; partialSeen = c.partialSeen;
+      finish(sig || code ? { code, signal: sig } : null);
+    });
+  });
+}
+
 async function spawnOnce(task, timeoutMs, model, cliPath = "") {
   if (!task.trim()) throw new Error("workbuddy_execute 需要一个 task 参数");
 
@@ -2586,12 +3898,12 @@ async function spawnOnce(task, timeoutMs, model, cliPath = "") {
           // 未登录是最常见的失败：直接把「怎么修」给到面板，而不是只回一句英文报错。
           // 这里与「没装 CLI」是两种状态，文案必须严格区分，否则用户装好了还以为没装上。
           if (/Authentication required|Please use \/login|not logged in|unauthorized/i.test(detail)) {
-            wbCliAuth = "not-logged-in";
+            setCliAuth("not-logged-in");
             return reject(new Error(CLI_HINT_LOGIN));
           }
           return reject(new Error(`CodeBuddy CLI 无输出：${detail}`));
         }
-        wbCliAuth = "ok";   // 真实调用成功过一次，登录态才算确认
+        setCliAuth("ok");   // 真实调用成功过一次，登录态才算确认
         resolve({ content: [{ type: "text", text: extractAnswer(out) }], isError: false, exitCode: exit.exitCode });
       },
     );
@@ -3416,7 +4728,219 @@ const team = createTeam();
 const affectGate = createAffectGate();
 /* 专家团模式（任务分配）默认关：它是用户主动开的一档，不是后台常驻。 */
 const expertTeam = createExpertTeam();
-const pluginHost = createPluginHost();
+const pluginHost = createPluginHost({
+  /* P1（2026-11-13）：不再吃全局 isReadOnly()（授权任意无关 op 就会翻 false）。
+     伙伴态只有在显式授权「注册类 token」时才允许新增能力；急停任何形态恒拒。
+     统一 admission 仍下沉在 register，HTTP 入口 / installAll / 台账恢复都绕不过去。 */
+  admissionContext: () => ({
+    readOnly: companionMode.getState() === COMPANION_STATE.FREEZE ||
+      (companionMode.isCompanion() &&
+        !companionMode.has("sink:api_call_register") &&
+        !companionMode.has("op:plugin.register")),
+  }),
+  /* P2：运行期闸门。此前 run() 只查注册表，伙伴态过了 ops 层就能执行任意插件。
+     内置原生只读插件（fidelity=executable 且 capabilities 为空）放行给 hook 链；
+     其余插件在伙伴态必须显式授权 op:plugin.run。 */
+  invocationPolicy: (id, p) => {
+    if (companionMode.getState() === COMPANION_STATE.FREEZE) return { ok: false, code: "companion-frozen" };
+    if (!companionMode.isCompanion()) return { ok: true };
+    const harmless = !p || !Array.isArray(p.capabilities) || p.capabilities.length === 0;
+    if (p && p.fidelity === "executable" && harmless) return { ok: true };
+    return companionMode.has("op:plugin.run")
+      ? { ok: true }
+      : { ok: false, code: "companion-needs-grant:op:plugin.run" };
+  },
+});
+
+/* ===== 原生只读插件底座（2026-11-13）=====
+ * 市场负责生命周期，这里负责「插件怎么被核心调用」。3 个 hook 全是纯内存确定性调用，
+ * 单个插件抛异常 / 返回非法结构只跳过它自己，并写进可核对的影子账。 */
+const pluginHooks = createPluginHooks({ host: pluginHost });
+const pluginRegistrations = pluginHooks.registerBuiltins(companionPluginDefs());
+log("[hooks] 原生插件注册 " + pluginRegistrations.filter((r) => r.ok).length + "/" + pluginRegistrations.length);
+
+/* 统一 admission 接进 /api/ops：此前 companionMode.admit / capabilityFlow.guard
+   在桥里零调用点，插件 run 是唯一能绕开能力判定的通道（P2 的第二个洞）。 */
+const opsFlow = capFlow.createCapabilityFlow();
+
+/* ===== 伙伴形态电脑操纵（默认关 + 逐项授权 + 七层风控）=====
+ * 真实执行器复用桥内已有的 callTool（已带急停检查），不另开一条执行通道。
+ * 工具名按 windows-mcp 惯例映射；探测不到 / 映射不上就如实报不可用，绝不假装成功。 */
+const DESKTOP_TOOL_MAP = Object.freeze({
+  "screen.read": "Screenshot",
+  "window.list": "Snapshot",
+  "app.launch": "App",
+  "key.press": "Shortcut",
+  "text.type": "Type",
+  "mouse.click": "Click",
+});
+const desktopAgent = createDesktopAgent({
+  guiLock,
+  isStopped: () => STOP.on,
+  hasGrant: (t) => companionMode.has(t),
+  /* L1 readiness 证据：会话真的建起来、所需工具真的在清单里、探测调用真的成功，
+   * 三者齐了才给 verified:true。只判「没抛错」会被空壳返回骗过去。
+   * 证据只留工具名与数量摘要，绝不把屏幕内容 / 像素写进 readiness 或审计链。 */
+  probe: async () => {
+    /* 故障注入只用于安全演练（冒烟 / 桌面协作演练）：它只能让探测更严格，
+     * 永远不能用来放宽。用于稳定复现「授权齐了但执行器不可用」的 fail-closed 路径。 */
+    if (process.env.ORB_DESKTOP_FORCE_UNREADY === "1") {
+      return { ok: false, verified: false, reason: "forced-unready:drill" };
+    }
+    let session;
+    try {
+      session = await getSession("windows");
+    } catch (e) {
+      return { ok: false, verified: false, reason: "windows-session-unavailable:" + String((e && e.message) || e).slice(0, 100) };
+    }
+    const names = new Set((session.tools || []).map((t) => String((t && t.name) || "")));
+    const required = ["DisplayInventory", ...Object.values(DESKTOP_TOOL_MAP)];
+    const missing = required.filter((n) => !names.has(n));
+    if (missing.length) {
+      return { ok: false, verified: false, reason: "windows-tools-missing:" + missing.join(",") };
+    }
+    let r;
+    try {
+      r = await callTool("windows", "DisplayInventory", {}, 4000, DESKTOP_SINKS.OBSERVE);
+    } catch (e) {
+      return { ok: false, verified: false, reason: "inventory-call-failed:" + String((e && e.message) || e).slice(0, 100) };
+    }
+    if (!r || r.isError) return { ok: false, verified: false, reason: "inventory-errored" };
+    return {
+      ok: true, verified: true,
+      evidence: "windows|DisplayInventory|tools=" + names.size +
+        "|content=" + (Array.isArray(r.content) ? r.content.length : 0),
+    };
+  },
+  /* L3：executor 必须真的消费 signal，否则 AbortController 只是摆设。
+   * 协作式取消不假装强杀外部 MCP 调用，但本地立刻在安全点返回、不再干等；
+   * 外部调用晚回来的结果由 runAction 丢弃，回执里明写「外部动作可能已发生」。 */
+  executor: async (action, ctx = {}) => {
+    const tool = DESKTOP_TOOL_MAP[action.type];
+    if (!tool) return { isError: true, error: "tool-not-mapped:" + action.type };
+    const signal = ctx && ctx.signal;
+    if (signal && signal.aborted) {
+      return { isError: true, interrupted: true, cooperative: true, error: "interrupted:before-dispatch" };
+    }
+    const args = {};
+    if (action.type === "app.launch") args.path = action.target || "";
+    if (action.type === "key.press") args.keys = action.target || "";
+    if (action.type === "text.type") args.text = action.value || "";
+    if (action.type === "mouse.click") { args.x = action.x; args.y = action.y; }
+    const call = (async () => {
+      try {
+        return await callTool("windows", tool, args, 15000,
+          action.side === "observe" ? DESKTOP_SINKS.OBSERVE : DESKTOP_SINKS.CONTROL);
+      } catch (e) {
+        return { isError: true, error: String((e && e.message) || e).slice(0, 160) };
+      }
+    })();
+    if (!signal) return call;
+    let onAbort;
+    const aborted = new Promise((resolve) => {
+      onAbort = () => resolve({
+        isError: true, interrupted: true, cooperative: true,
+        error: "interrupted:本地已停下，外部调用可能仍在收尾",
+      });
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+    try {
+      return await Promise.race([call, aborted]);
+    } finally {
+      try { signal.removeEventListener("abort", onAbort); } catch {}
+    }
+  },
+});
+
+/* 背景信号按「状态跨阈值」派发一次，不是每 5 分钟刷一遍：
+   进入深夜 / 久离首次成立各一次，状态回落时把标志复位。 */
+let wasDeepNight = false;
+let wasIdleLong = false;
+hookTick = () => {
+  const at = Date.now();
+  try {
+    const isDeepNight = senseTime(at, at).period === "deep-night";
+    const isIdleLong = lastChatAt > 0 && at - lastChatAt >= AFFECT_IDLE_MS;
+    const bg = [];
+    if (isDeepNight && !wasDeepNight) bg.push("time.deep-night");
+    if (isIdleLong && !wasIdleLong) bg.push("user.idle-long");
+    wasDeepNight = isDeepNight;
+    wasIdleLong = isIdleLong;
+    if (bg.length) applyAffectEvents(bg, "tick");
+  } catch {}
+  /* 走神（DMN，2026-11-13）：用户离开一段时间后，自己在后台想事情。
+     产出**内部念头**，不自动推送 —— 要不要说出来仍由策略层与主动开口闸门决定。 */
+  try {
+    const day = new Date(at).toDateString();
+    if (day !== wanderState.day) { wanderState.day = day; wanderState.runsToday = 0; }
+    const w = planWander({
+      at,
+      idleMs: lastChatAt ? Math.max(0, at - lastChatAt) : 0,
+      lastRunAt: wanderState.lastRunAt,
+      lastEngine: wanderState.lastEngine,
+      runsToday: wanderState.runsToday,
+      seed: affectSessionId || "orb",
+    });
+    if (w && w.due) {
+      wanderState.lastRunAt = at;
+      wanderState.lastEngine = w.engine;
+      wanderState.runsToday += 1;
+      wanderState.runs += 1;
+      wanderState.last = w;
+      /* 只记「走神了、用哪个引擎」，不记任何内容（走神本来就没有内容）。 */
+      lifeTraces.append(TRACE_KIND.IDLE, { source: TRACE_SOURCE.TIMER, ref: "wander:" + w.engine });
+    }
+  } catch {}
+  /* 睡眠巩固自动跑（2026-11-13）：四道门（时间 / 材料 / 节流 / 锁）+ 用户刚说完话不跑。
+     材料 = 上次巩固之后**被写过**的记忆行；不够新就不跑，绝不把同一批东西反复嚼。 */
+  try {
+    const gsnap = consolidationGate.snapshot();
+    const rows = memoryView.currentRows();
+    const since = Number(gsnap.lastRunAt) || 0;
+    const freshRows = since ? rows.filter((r) => r.isCurrent && r.txTime >= since) : rows.filter((r) => r.isCurrent);
+    const entries = freshRows.slice(0, 60).map((r) => ({
+      id: r.id,
+      text: (r.title ? r.title + " " : "") + r.text,
+      trust: r.trusted === false ? "untrusted" : "trusted",
+      at: r.txTime || r.createdAt,
+    }));
+    const dec = consolidationGate.decide({ entries: entries.length, at, lastTurnAt: lastChatAt });
+    if (dec.run && consolidationGate.begin(at)) {
+      let okRun = false;
+      try { const r = dream.consolidate(entries, { source: "auto", at }); okRun = !!(r && r.ok !== false); } catch { okRun = false; }
+      consolidationGate.finish(okRun, at);
+      lifeTraces.append(TRACE_KIND.IDLE, { source: TRACE_SOURCE.TIMER, ref: "dream-auto:" + (okRun ? "ok" : "failed") });
+    }
+  } catch { try { consolidationGate.finish(false); } catch {} }
+  /* 疲劳判定与休息提醒：只在伙伴形态、tired 及以上、90 分钟冷却外排一条。 */
+  try {
+    const ft = computeFatigue(at);
+    const cooldownOk = at - fatigueClock.lastPromptAt > 90 * 60 * 1000;
+    if (ft.suggestRest && cooldownOk
+        && companionMode.getMode() === COMPANION_MODE.COMPANION) {
+      fatigueClock.lastPromptAt = at;
+      restQueue.push({
+        id: "rest-" + at, at, event: "rest.suggest", text: ft.hint,
+        template: true, decisionRequired: false, restPrompt: true,
+        generatedText: false, modelCalls: 0, writes: 0, outbound: 0,
+      });
+      while (restQueue.length > 4) restQueue.shift();
+    }
+  } catch {}
+  const budget = pluginHooks.runOne("observation-budget", { op: "quote", cost: 1, at });
+  let rows = [];
+  try { rows = memoryView.currentRows() || []; } catch { rows = []; }
+  pluginHooks.invoke(HOOKS.TICK, {
+    at,
+    budget: budget.result || { allowed: true },
+    traces: rows.map((r) => ({ kind: r.level || "memory", isCurrent: r.isCurrent !== false })),
+    rows: rows.length,
+    recentTexts: [],
+    events: [{ event: "time.tick", value: 0.4, at }],
+    sense: { at },
+  }, null);
+};
+
 const semanticRouter = createSemanticRouter();
 /* 遥测只读、不驻留。exec 由桥提供（取磁盘容量与进程内存前 5）。
    拿不到的字段模块自己会返回 null + reason，桥不替它补零。 */
@@ -3441,6 +4965,17 @@ const policyTransition = createPolicyTransition({
 const dream = createDreamConsolidator();
 const artifactGate = createArtifactGate({ epochProvider: () => epochOf() });
 
+/* #12 整包导入重放：预演走的就是市场 / 拖包共用的那一条 dryRunManifest 闸门。
+ * 包校验、一次性票、回执链都在 ecosystemReplay.mjs 里（纯内存、可单测）；
+ * 真正的安装与台账由下面的 /api/ops 动作完成，且只在助理态开放。 */
+const ecosystemReplay = createEcosystemReplay({
+  dryRun: (manifest, ctx) => dryRunManifest(artifactGate, { manifest, skillMd: ctx.skillMd || "" }, {
+    sourceHash: String(ctx.sourceHash || ""),
+    epoch: epochOf(),
+    approvedBy: String(ctx.approvedBy || ""),
+  }),
+});
+
 /* ===== 插件市场索引（只读本机 marketplaces；60s 内复用同一次扫描） =====
  * 数据全在磁盘上：known_marketplaces.json + 各市场 marketplace.json，
  * 不联网、不猜。某个市场清单坏了只跳过它，其余照常可用。 */
@@ -3459,6 +4994,24 @@ function marketIndex(force = false) {
   }
   marketIdxAt = Date.now();
   return marketIdx;
+}
+
+/* 同步基础索引 + DSH 实时目录（联网拉取，失败优雅降级）。供 plugin.market.list 用。
+   DSH 目录结果按 TTL 缓存，避免每次打开市场都打网络。 */
+let dshCache = null;
+let dshCacheAt = 0;
+const DSH_CACHE_TTL_MS = 5 * 60 * 1000;
+async function marketIndexLive(force = false) {
+  const idx = marketIndex(force);
+  let dsh = null;
+  if (dshCache && Date.now() - dshCacheAt < DSH_CACHE_TTL_MS) {
+    dsh = dshCache;
+  } else {
+    try { dsh = await fetchDshCatalog(); } catch (e) { dsh = null; }
+    if (dsh && dsh.ok) { dshCache = dsh; dshCacheAt = Date.now(); }
+  }
+  if (dsh && dsh.ok) mergeDshCatalog(idx, dsh);
+  return idx;
 }
 
 function findMarketEntry(name, marketplace) {
@@ -3529,8 +5082,20 @@ function ledgerRecord(rec) {
 function ledgerForget(key) {
   const led = ledgerRead();
   const before = led.entries.length;
+  const hit = led.entries.find((e) => ledgerKeyOf(e) === String(key)) || null;
   led.entries = led.entries.filter((e) => ledgerKeyOf(e) !== String(key));
-  if (led.entries.length !== before) ledgerWrite(led);
+  if (led.entries.length === before) return;
+  ledgerWrite(led);
+  /* DSH 插件的持久化目录随台账一起清掉。严格限定路径在 dsh-store 内，
+     避免台账被改坏后误删别的目录。 */
+  if (hit && hit.via === "dsh" && hit.dir) {
+    const storeRoot = path.join(DATA_DIR, "dsh-store");
+    const target = path.resolve(String(hit.dir));
+    if (target.startsWith(storeRoot + path.sep)) {
+      try { fsSync.rmSync(target, { recursive: true, force: true }); }
+      catch (e) { log("[plugin] 清 DSH 持久化目录失败:", (e && e.message) || e); }
+    }
+  }
 }
 
 /**
@@ -3544,7 +5109,17 @@ function restoreInstalledPlugins() {
   const rows = [];
   for (const rec of led.entries) {
     const dir = String(rec.dir || "");
-    const src = dir ? readSource(dir) : { ok: false, error: "source-missing" };
+    /* DSH 插件没有本机源码目录：重启读回持久化的「翻译后清单」，
+       其余来源照旧 readSource。两者最后都汇到同一个 installManifest。 */
+    let src;
+    if (rec.via === "dsh") {
+      const p = readPersistedDsh(dir);
+      src = p.ok
+        ? { ok: true, manifest: p.manifest, skillMd: p.skillMd, hasScripts: p.hasScripts }
+        : { ok: false, error: p.error };
+    } else {
+      src = dir ? readSource(dir) : { ok: false, error: "source-missing" };
+    }
     if (!src.ok) { rows.push({ name: String(rec.name || ""), ok: false, error: src.error }); continue; }
     try {
       const r = installManifest(
@@ -5897,6 +7472,11 @@ function settleJobTicket(job, status, reason) {
   }
 }
 
+/* 首字延迟可观测：只记每个 job 第一个非空 partial 的时刻，不碰 job 对象本身。
+   明早验收时 GET /api/perf 能直接看出「冷启动 / 首字 / 整段」各占多少，
+   而不是靠感觉判断「助理态慢」。 */
+const PERF_FIRST = new Map();
+
 function startJob(key, tool, args, timeoutMs, sink = null, o = {}) {
   const id = String(++jobSeq);
   /* 每张工单在开工那一刻记下 epoch。急停之后它就成了"旧世代"，
@@ -5942,6 +7522,7 @@ function startJob(key, tool, args, timeoutMs, sink = null, o = {}) {
   // 同时把 partial 推给 SSE 订阅者：面板不再 2s 轮询，做到"生成即到屏"。
   const jobSink = (s) => {
     job.partial = typeof s === "string" ? s : "";
+    if (!PERF_FIRST.has(id) && job.partial) PERF_FIRST.set(id, Date.now());
     try { pushJobPartial(id, job.partial); } catch { /* 推送失败不影响主流程 */ }
   };
   const finalSink = sink
@@ -5957,6 +7538,7 @@ function startJob(key, tool, args, timeoutMs, sink = null, o = {}) {
     const victim = keys.find((k) => jobs.get(k).status !== "running") || keys[0];
     if (!victim || victim === id) break;
     jobs.delete(victim);
+    PERF_FIRST.delete(victim);
   }
   /* 用异步上下文包住整条链路：CLI 在这一层之下 spawn，trackProc 会自动把它
    * 归到这张工单上，于是"只停这一单"成为可能。 */
@@ -7757,6 +9339,1394 @@ async function handle(req, res) {
     }
   }
 
+  /* ---------- 伙伴形态控制面（必须在统一闸门之前） ----------
+     这些端点只改「形态状态 / 授权集合」，不执行工具 / 写用户文件 / 外发。
+     放前面的第二个理由：伙伴态下必须留一条「切回助理 / 解冻 / 下放能力」的路，
+     否则用户被锁死，而给闸门开写路径例外会破坏可判定性。 */
+  if (url.pathname === "/api/companion/status" && req.method === "GET") {
+    send(res, 200, companionMode.snapshot());
+    return;
+  }
+
+  /* ---------- 数字生命控制面（M2~M6 + 情感域） ----------
+     同样在统一闸门之前，所以**每条写路径必须自己显式判 isReadOnly()**，
+     不能指望 guardHttp 兜底。分工：
+       · 读（snapshot / recall）与主动表达决策（纯计算零模型调用）在伙伴态开放；
+       · 记忆写入、不可信数据摄入、情感域全部操作等未在授权目录内的写动作，
+         在默认受限态 403；有对应 token 的动作由 /api/ops 细粒度判授权。 
+     express/chain 只产出一条表达建议，不写盘不外发，不算副作用。 */
+  if (url.pathname === "/api/companion/life" && req.method === "GET") {
+    send(res, 200, {
+      ...digitalLife.snapshot(),
+      advance: lifeAdvance.snapshot(),
+      models: lifeModels.snapshot(lifeHostForm()),
+      idle: lifeIdle.snapshot(),
+      /* 生命感收口：常驻在场 / 模拟状态 / 接地 / 跨周保持率 / 概念召回 / 记忆视图。
+         全部是只读快照，正文与密文一个字都不出桥。 */
+      proactivity: proactivity.snapshot(),
+      affectState: affectState.snapshot(),
+      ltrr: ltrr.snapshot(),
+      semantic: semanticRecall.snapshot(),
+      memoryView: memoryView.snapshot(),
+      /* 真实感收口：编造终检 / 关系能力影子 / 生活痕迹 / 人格草稿 / 陪伴成本。
+         全部只读快照，正文、密文、用户文本一个字都不出桥。 */
+      confabulation: confabulationGuard.snapshot(),
+      relational: relationalMetrics.snapshot(),
+      traces: lifeTraces.snapshot(),
+      personaDraft: personaDraft.snapshot(),
+      /* 观察层：屏幕 / 剪贴板看到变化的统计（无画面、无原文）。 */
+      observe: screenAware.snapshot(),
+      /* 看见了什么：最近几条画面描述的可核对计数（不含正文）。 */
+      percept: screenPercept.snapshot(),
+      cadence: screenCadence.snapshot(),
+      /* 认知层四件（2026-11-13）：自传索引 / 用户模型 / 后果预测 / 内在动机。
+         全部只读快照：只出计数、推断条数与目标 id，不出任何用户文本。 */
+      self: narrativeSelf.snapshot(),
+      userModel: userModelView.snapshot(userModelView.project(memoryView.currentRows())),
+      consequence: consequenceModel.snapshot(),
+      motives: intrinsicMotives.snapshot(),
+      cost: Object.freeze({
+        maxTokens: COMPANION_CHAT_MAX_TOKENS, historyMax: 8, historyChars: 800,
+        chatTurns, guardRewrites: confabulationGuard.snapshot().rewritten,
+        modelCalls: 0, outboundChatOnly: true,
+      }),
+      grounding: (() => {
+        const g = buildGroundingBlock({
+          policy: { enabled: true },
+          memories: memoryView.currentRows().map((r) => ({
+            text: r.text, level: r.level, trusted: r.trusted, untrusted: r.untrusted,
+            isCurrent: r.isCurrent, tombstone: r.tombstone, superseded: r.superseded,
+          })),
+          affect: { count: digitalLife.snapshot().affect.count },
+          mood: affectState.forGrounding(),
+        });
+        /* 只回统计与结构，不回 block 正文（避免把记忆内容泄给任何读状态的人）。 */
+        return { enabled: g.enabled, injected: g.injected, withheld: g.withheld,
+          chars: g.chars, simulated: g.simulated, affect: g.affect,
+          ignoredFields: g.ignoredFields, modelCalls: 0 };
+      })(),
+      readOnly: companionMode.isReadOnly(),
+    });
+    return;
+  }
+  if (url.pathname === "/api/companion/life/recall" && req.method === "GET") {
+    const q = String(url.searchParams.get("q") || "").slice(0, 500);
+    const k = Math.min(5, Math.max(1, Number(url.searchParams.get("k")) || 3));
+    const base = digitalLife.recallMemory(q, { k });
+    /* 概念级增强：从真实记忆库当前版本召回，明确标注「非向量语义嵌入」。 */
+    const docs = memoryView.currentRows().map((r) => ({
+      id: r.id, text: r.text, title: r.title, level: r.level,
+      trusted: r.trusted, untrusted: r.untrusted, isCurrent: r.isCurrent,
+      tombstone: r.tombstone, superseded: r.superseded,
+      retention: r.retention, tier: r.tier, importance: r.importance,
+    }));
+    const sem = semanticRecall.recall(q, docs, { k });
+    send(res, 200, { ...base, semantic: { injected: sem.injected.map((x) => ({
+      id: x.id, score: x.score, level: x.level })), method: sem.method,
+      embedding: sem.embedding, conceptHits: sem.conceptHits,
+      temporalFiltered: sem.temporalFiltered, note: sem.note },
+      readOnly: companionMode.isReadOnly() });
+    return;
+  }
+  if (url.pathname === "/api/companion/life/event" && req.method === "POST") {
+    let b = {};
+    try { b = await readBody(req); } catch (e) { send(res, 400, { ok: false, error: String(e?.message || e) }); return; }
+    if (companionMode.getState() === "freeze") {
+      send(res, 409, { ok: false, error: "急停期间不产生新表达", code: COMPANION_DENY.FROZEN, readOnly: true });
+      return;
+    }
+    const event = String((b && b.event) || "").slice(0, 64);
+    send(res, 200, { ...digitalLife.chain(event, b), readOnly: companionMode.isReadOnly() });
+    return;
+  }
+  if ((url.pathname === "/api/companion/life/remember" || url.pathname === "/api/companion/life/ingest")
+      && req.method === "POST") {
+    if (companionMode.isReadOnly()) {
+      send(res, 403, {
+        ok: false, error: "伙伴形态默认受限：记忆写入与外部数据摄入未开放授权；请切回助理形态",
+        code: COMPANION_DENY.READ_ONLY, readOnly: true,
+      });
+      return;
+    }
+    let b = {};
+    try { b = await readBody(req); } catch (e) { send(res, 400, { ok: false, error: String(e?.message || e) }); return; }
+    const r = url.pathname.endsWith("/ingest")
+      ? digitalLife.ingestUntrusted(b.raw, String(b.source || "remote").slice(0, 80))
+      : digitalLife.remember(b);
+    /* 教训层写入 = 一次「被纠正」。这是自传里唯一带价值判断的事件，也是动机层
+       「想把这条记住」的来源 —— 所以两处都要记。只记发生过，不存教训原文。 */
+    if (r && r.ok && String(b && b.level) === 'lesson') {
+      try { narrativeSelf.append(NARRATIVE_KIND.CORRECTED, NARRATIVE_SHARED); } catch {}
+      try { intrinsicMotives.signal(MOTIVE_SIGNAL.CORRECTED); } catch {}
+    }
+    send(res, r.ok ? 200 : 400, r);
+    return;
+  }
+  if (url.pathname === "/api/companion/life/affect" && req.method === "POST") {
+    if (companionMode.isReadOnly()) {
+      send(res, 403, {
+        ok: false, error: "情感域操作仅在助理形态可用：伙伴形态未开放此类写操作授权",
+        code: COMPANION_DENY.READ_ONLY, readOnly: true,
+      });
+      return;
+    }
+    let b = {};
+    try { b = await readBody(req); } catch (e) { send(res, 400, { ok: false, error: String(e?.message || e) }); return; }
+    const action = String((b && b.action) || "");
+    let r;
+    if (action === "put") r = digitalLife.affectPut({ text: b.text });
+    else if (action === "authorize") r = digitalLife.affectAuthorize(String(b.reason || ""));
+    else if (action === "read") r = digitalLife.affectRead(String(b.id || ""), String(b.token || ""));
+    else if (action === "export") r = digitalLife.affectExport(String(b.token || ""));
+    else if (action === "erase") r = digitalLife.affectErase();
+    else r = { ok: false, error: "action 只能是 put / authorize / read / export / erase" };
+    const status = r.ok ? 200 : (String(r.code || "").includes("not-authorized") ? 403 : 400);
+    send(res, status, r);
+    return;
+  }
+
+  /* ---------- 进阶能力控制面 ----------
+     纯计算端点（advance / policy / external/observe）在伙伴态开放：零写盘、零外发、
+     零模型调用，只产出影子结论，不实际投放文本。写端点（metrics/annotate、models 写动作）
+     在默认受限态 403。政策四字段与批准凭证全部由服务端从形态快照派生，请求体里的
+     consent / actor / allowedByHost 一概不读 —— 网页注入改不了介入政策。 */
+  if (url.pathname === "/api/companion/life/advance" && req.method === "GET") {
+    send(res, 200, {
+      ...lifeAdvance.snapshot(), models: lifeModels.snapshot(lifeHostForm()),
+      readOnly: companionMode.isReadOnly(),
+    });
+    return;
+  }
+  if ((url.pathname === "/api/companion/life/policy"
+       || url.pathname === "/api/companion/life/external/observe") && req.method === "POST") {
+    if (companionMode.getState() === "freeze") {
+      send(res, 409, { ok: false, error: "急停期间不产生新表达", code: COMPANION_DENY.FROZEN, readOnly: true });
+      return;
+    }
+    let b = {};
+    try { b = await readBody(req); } catch (e) { send(res, 400, { ok: false, error: String(e?.message || e) }); return; }
+    const r = url.pathname.endsWith("/external/observe")
+      ? lifeAdvance.observeExternal(b, lifeHostForm())
+      : lifeAdvance.evaluate(b, lifeHostForm());
+    send(res, 200, { ...r, readOnly: companionMode.isReadOnly() });
+    return;
+  }
+  if (url.pathname === "/api/companion/life/metrics/annotate" && req.method === "POST") {
+    if (companionMode.isReadOnly()) {
+      send(res, 403, {
+        ok: false, error: "伙伴形态默认受限：标注属于写操作且未开放授权，请切回助理形态",
+        code: COMPANION_DENY.READ_ONLY, readOnly: true,
+      });
+      return;
+    }
+    let b = {};
+    try { b = await readBody(req); } catch (e) { send(res, 400, { ok: false, error: String(e?.message || e) }); return; }
+    send(res, 200, { ...lifeAdvance.annotate(b), readOnly: false });
+    return;
+  }
+  if (url.pathname === "/api/companion/life/models" && req.method === "POST") {
+    let b = {};
+    try { b = await readBody(req); } catch (e) { send(res, 400, { ok: false, error: String(e?.message || e) }); return; }
+    const action = String((b && b.action) || "");
+    if (action === "snapshot") {
+      send(res, 200, { ...lifeModels.snapshot(lifeHostForm()), readOnly: companionMode.isReadOnly() });
+      return;
+    }
+    if (companionMode.isReadOnly()) {
+      send(res, 403, {
+        ok: false, error: "伙伴形态默认受限：成长日志与技能批准未开放授权，请切回助理形态",
+        code: COMPANION_DENY.READ_ONLY, readOnly: true,
+      });
+      return;
+    }
+    if (companionMode.getState() === "freeze") {
+      send(res, 409, { ok: false, error: "急停期间不产生新表达", code: COMPANION_DENY.FROZEN, readOnly: true });
+      return;
+    }
+    let r;
+    if (action === "journal") r = lifeModels.record({ event: b.event, outcome: b.outcome });
+    else if (action === "skill.propose") r = lifeModels.proposeSkill(b);
+    else if (action === "skill.approve") {
+      /* 批准凭证由服务端构造：不接受请求体的 actor / mode / explicit。 */
+      r = lifeModels.approveSkill(b.id,
+        { actor: "user", mode: "assistant", explicit: true },
+        { readOnly: companionMode.isReadOnly() });
+    } else if (action === "skill.reject") {
+      r = lifeModels.rejectSkill(b.id, { readOnly: companionMode.isReadOnly() });
+    } else {
+      r = { ok: false, error: "action 只能是 snapshot / journal / skill.propose / skill.approve / skill.reject" };
+    }
+    send(res, r.ok ? 200 : 400, r);
+    return;
+  }
+
+  /* 空闲巩固：纯校验与计数，零模型 / 零写盘 / 零外发 / 不主动开口。
+     伙伴态同样开放（只读不变量不受影响），POST 的 touch / run 只是内存状态推进。 */
+  if (url.pathname === "/api/companion/life/idle" && req.method === "GET") {
+    const report = lifeIdle.shouldRun() ? lifeIdle.consolidate() : null;
+    send(res, 200, {
+      ...lifeIdle.snapshot(), justRan: !!report, report,
+      readOnly: companionMode.isReadOnly(),
+    });
+    return;
+  }
+  if (url.pathname === "/api/companion/life/idle" && req.method === "POST") {
+    let b = {};
+    try { b = await readBody(req); } catch (e) { send(res, 400, { ok: false, error: String(e?.message || e) }); return; }
+    const action = String((b && b.action) || "");
+    if (action === "touch") { send(res, 200, lifeIdle.touch(b)); return; }
+    if (action === "run") { send(res, 200, lifeIdle.consolidate(b)); return; }
+    send(res, 400, { ok: false, error: "action 只能是 touch / run" });
+    return;
+  }
+
+  /* ---------- 生命感收口控制面（2026-11-11） ----------
+     读端点全部伙伴态开放（纯快照，零写盘零外发）；写 / 配置端点严格限定助理态：
+     LTRR 探针注册、模拟状态事件注入、常驻模式切换与 GRANT 签发都是「状态写入」，
+     伙伴态一律 403 —— 只读不变量不因为「表达面」就松口子。
+     所有形态事实由 proactivityForm() / lifeHostForm() 从宿主派生，请求体改不了。 */
+  if (url.pathname === "/api/companion/life/ltrr" && req.method === "GET") {
+    lifeTraces.append(TRACE_KIND.LTRR, {
+      source: TRACE_SOURCE.TIMER, ref: 'check-' + ltrr.snapshot().total,
+    });
+    send(res, 200, { ...ltrr.snapshot(),
+      metric: lifeAdvance.metrics().ltrr, readOnly: companionMode.isReadOnly() });
+    return;
+  }
+  if (url.pathname === "/api/companion/life/ltrr" && req.method === "POST") {
+    if (companionMode.isReadOnly()) {
+      send(res, 403, { ok: false, code: COMPANION_DENY.READ_ONLY, readOnly: true,
+        error: "伙伴形态默认受限：注册 / 删除跨周探针未开放授权，请切回助理形态" });
+      return;
+    }
+    let b = {};
+    try { b = await readBody(req); } catch (e) { send(res, 400, { ok: false, error: String(e?.message || e) }); return; }
+    const action = String((b && b.action) || "");
+    let r;
+    if (action === "register") r = ltrr.register(b);
+    else if (action === "drop") r = ltrr.drop(b.id);
+    else if (action === "check") r = ltrr.check();
+    else r = { ok: false, error: "action 只能是 register / drop / check" };
+    /* 长测结果进自传 + 动机：答错抬高「胜任缺口」，答对把它落回去。
+       这是自我模型唯一有客观对错的输入，不记题目与答案。
+       注意：本段必须在 action 链**闭合之后**，否则末尾的 else 会被这里截走。 */
+    if (action === "check" && r && r.ok) {
+      const rows = Array.isArray(r.results) ? r.results : [];
+      for (const x of rows) {
+        const pass = x && (x.pass === true || x.ok === true || x.isCurrent === true);
+        if (!pass && !(x && (x.pass === false || x.ok === false || x.isCurrent === false))) continue;
+        try { narrativeSelf.append(pass ? NARRATIVE_KIND.RECALL_PASS : NARRATIVE_KIND.RECALL_FAIL, NARRATIVE_SHARED); } catch {}
+        try { intrinsicMotives.signal(pass ? MOTIVE_SIGNAL.RECALL_PASS : MOTIVE_SIGNAL.RECALL_FAIL); } catch {}
+      }
+    }
+    send(res, r.ok === false && action !== "check" ? 400 : 200, r);
+    return;
+  }
+  if (url.pathname === "/api/companion/life/affect-state" && req.method === "GET") {
+    const snap = affectState.snapshot();
+    send(res, 200, { ...snap, sessionId: affectSessionId,
+      session: { restoredFromSession: !!affectSessionId, sessions: affectSessions.list().length },
+      fatigue: computeFatigue(Date.now()),
+      /* 两个完全不同的东西，一直撞在同一个键上（2026-11-14 修）：
+         userMood   = snapshot 里的「用户手动把心境调成了哪一档」（用户设定）
+         userFeeling= 「这一轮他自己是什么心情」（从他说的话里判出来）
+         以前这里用后者盖掉了前者，导致面板的选择器一直在读错的那一份 ——
+         它以为拿到的是设定，其实是对方此刻的情绪标签，恰好对不上任何一档就静默落空。 */
+      userFeeling: lastUserMood ? { label: lastUserMood.label, intensity: lastUserMood.intensity,
+        needsSupport: lastUserMood.needsSupport === true, digest: lastUserMood.digest,
+        storedText: false } : null,
+      readOnly: companionMode.isReadOnly() });
+    return;
+  }
+  /* 会话级情绪：只读查询（当前会话 + 已存会话数）。切换由聊天请求自带 sessionId 触发，
+     不额外开一道「远程切会话」的写口子。 */
+  if (url.pathname === "/api/companion/life/session" && req.method === "GET") {
+    send(res, 200, {
+      ok: true, sessionId: affectSessionId, bound: !!affectSessionId,
+      sessions: affectSessions.list(),
+      store: affectSessions.stats(),
+      /* 口径写清楚，避免以后又被改成全局持久化。 */
+      scope: "per-session", crossSession: false, storedText: false,
+      readOnly: companionMode.isReadOnly(),
+    });
+    return;
+  }
+  /* 生理疲劳：只读。提醒本身走 proactivity drain，不在这里硬弹。 */
+  if (url.pathname === "/api/companion/life/fatigue" && req.method === "GET") {
+    send(res, 200, { ...computeFatigue(Date.now()), readOnly: companionMode.isReadOnly() });
+    return;
+  }
+  /* 打断恢复（2026-11-13）：被打断的那一轮说到哪、要不要接、该怎么接。只读，不存正文。
+     面板在「用户发新消息」和「TTS 播放进度」两个时点各会用到：GET 看边界，POST 报进度。 */
+  if (url.pathname === "/api/companion/life/interrupt" && req.method === "GET") {
+    const q = url.searchParams.get("q") || "";
+    send(res, 200, {
+      ok: true,
+      ...interrupts.snapshot(),
+      handoff: interrupts.handoff(),
+      resume: interrupts.resumeHint({ text: q }),
+      asksResume: asksToResumeTalk(q),
+      readOnly: companionMode.isReadOnly(),
+    });
+    return;
+  }
+  /* 只收「播到第几个字」这类边界数字，**不收正文**。action: seen / done / asked。 */
+  if (url.pathname === "/api/companion/life/interrupt" && req.method === "POST") {
+    let b = {};
+    try { b = await readBody(req); } catch (e) { send(res, 400, { ok: false, error: String(e?.message || e) }); return; }
+    const action = String((b && b.action) || "");
+    if (action === "seen") {
+      const r = interrupts.seen({
+        delivered: b && b.delivered, estimated: b && b.estimated === true,
+        playing: b && b.playing, done: b && b.done === true, at: Number(b && b.at) || undefined,
+      });
+      send(res, r.ok ? 200 : 409, { ...r, readOnly: companionMode.isReadOnly(), snapshot: interrupts.snapshot() });
+      return;
+    }
+    if (action === "done") {
+      interrupts.seen({ delivered: b && b.delivered, done: true, playing: false });
+      interrupts.finish();
+      send(res, 200, { ok: true, readOnly: companionMode.isReadOnly(), snapshot: interrupts.snapshot() });
+      return;
+    }
+    if (action === "reset") {
+      const r = interrupts.clear("panel-reset");
+      send(res, 200, { ...r, readOnly: companionMode.isReadOnly() });
+      return;
+    }
+    send(res, 400, { ok: false, error: "action 只能是 seen / done / reset" });
+    return;
+  }
+  /* 未完成线程（2026-11-13 第五轮）：跨会话没聊完的事。
+     GET 不带 q → 列账本；带 q → 找他提到的那条（以及断点）。due 只报数量，
+     因为「该不该提」不在这层定，报内容等于变相催办。
+     POST 是人工管理与纠正入口：撤销 / 完结 / 搁置 / 擦除。 */
+  if (url.pathname === "/api/companion/life/threads" && req.method === "GET") {
+    const q = String(url.searchParams.get("q") || "").trim();
+    const wantState = String(url.searchParams.get("state") || "").trim();
+    let items = [];
+    try {
+      items = q ? openThreads.find(q) : openThreads.list(wantState ? { state: wantState } : {});
+    } catch {}
+    let digest = null;
+    if (q) {
+      try { digest = openThreads.digest({ max: 3 }); } catch {}
+    }
+    send(res, 200, {
+      ok: true,
+      query: q || null,
+      items,
+      /* 断点摘要只在带 q 时给：不带就说明是随便翻翻，没必要生成一段注入文本。 */
+      digest: digest ? { text: digest.text, count: digest.count } : null,
+      dueCount: (() => { try { return openThreads.dueFor().length; } catch { return 0; } })(),
+      stats: openThreads.stats(),
+      neverAutoProactive: true,
+      readOnly: companionMode.isReadOnly(),
+    });
+    return;
+  }
+  if (url.pathname === "/api/companion/life/threads" && req.method === "POST") {
+    let b = {};
+    try { b = await readBody(req); } catch (e) { send(res, 400, { ok: false, error: String(e?.message || e) }); return; }
+    const action = String((b && b.action) || "");
+    const key = String((b && b.key) || "").trim();
+    if (action === "erase-all") {
+      /* 清空是破坏性的：必须显式带 confirm，避免手滑或误触发把整本抹掉。 */
+      if (b && b.confirm !== true) { send(res, 400, { ok: false, error: "清空需要 confirm: true" }); return; }
+      send(res, 200, { ...openThreads.eraseAll(), readOnly: companionMode.isReadOnly() });
+      return;
+    }
+    if (!key) { send(res, 400, { ok: false, error: "这个动作需要 key" }); return; }
+    let r;
+    if (action === "touch") r = openThreads.touch(key, Number(b && b.at) || undefined);
+    else if (action === "close") r = openThreads.close(key);
+    else if (action === "park") r = openThreads.park(key, String((b && b.why) || "manual"));
+    else if (action === "resume") r = openThreads.resume(key);
+    else if (action === "erase") r = openThreads.erase(key);
+    else if (action === "open") {
+      r = openThreads.open({
+        key,
+        title: String((b && b.title) || ""),
+        origin: b && b.origin, stake: b && b.stake, state: b && b.state,
+        promise: b && b.promise, resume: b && b.resume,
+      });
+    } else {
+      send(res, 400, { ok: false, error: "action 只能是 open / touch / close / park / resume / erase / erase-all" });
+      return;
+    }
+    send(res, r && r.ok ? 200 : 404, { ...r, readOnly: companionMode.isReadOnly(), stats: openThreads.stats() });
+    return;
+  }
+  /* 情绪自主调节：这一轮建议「往哪一族调」（情境 / 注意 / 解释 / 表达 / 回味）。只读建议。 */
+  if (url.pathname === "/api/companion/life/regulation" && req.method === "GET") {
+    try { if (!lastRegulation) computeBody(Date.now()); } catch {}
+    send(res, 200, { ok: true, ...(lastRegulation || { ok: false }), readOnly: companionMode.isReadOnly() });
+    return;
+  }
+  /* 走神（DMN）：最近一次内部念头 + 今日配额。它**不是**通知，不会自动说给用户。 */
+  if (url.pathname === "/api/companion/life/wander" && req.method === "GET") {
+    send(res, 200, {
+      ok: true,
+      last: wanderState.last,
+      runs: wanderState.runs,
+      quotaLeft: wanderQuotaLeft(wanderState.runsToday),
+      isNotification: false, autoSpoken: false,
+      readOnly: companionMode.isReadOnly(),
+    });
+    return;
+  }
+  /* 睡眠巩固：调度闸门的状态（跑了多少次、为什么没跑）。不含任何记忆内容。 */
+  if (url.pathname === "/api/companion/life/consolidation" && req.method === "GET") {
+    send(res, 200, { ok: true, ...consolidationGate.snapshot(), dream: dream.stats(), readOnly: companionMode.isReadOnly() });
+    return;
+  }
+  /* 内感受（2026-11-13）：身体感 + 它带来的判断偏置。只读，不含任何用户原文。 */
+  if (url.pathname === "/api/companion/life/body" && req.method === "GET") {
+    const b = computeBody(Date.now());
+    send(res, 200, {
+      ...b,
+      proactivityScale: (() => { try { return bodyProactivityScale(b); } catch { return 1; } })(),
+      readOnly: companionMode.isReadOnly(),
+    });
+    return;
+  }
+  /* 收益分配：主动开口 / 召回条目的回合级信用账（只读视图）。 */
+  if (url.pathname === "/api/companion/life/credit" && req.method === "GET") {
+    send(res, 200, { ...creditLedger.view(), readOnly: companionMode.isReadOnly() });
+    return;
+  }
+  /* 冲突与修复：GET 看状态；POST 在助理态才能开单 / 清账（伙伴态不允许自证清白）。 */
+  if (url.pathname === "/api/companion/life/repair" && req.method === "GET") {
+    send(res, 200, { ok: true, ...repairLoop.view(), stats: repairLoop.stats(),
+      readOnly: companionMode.isReadOnly() });
+    return;
+  }
+  if (url.pathname === "/api/companion/life/repair" && req.method === "POST") {
+    if (companionMode.isReadOnly()) {
+      send(res, 403, { ok: false, code: COMPANION_DENY.READ_ONLY, readOnly: true,
+        error: "伙伴形态默认受限：修复单只能由宿主开 / 清，请切回助理形态" });
+      return;
+    }
+    let b = {};
+    try { b = await readBody(req); } catch (e) { send(res, 400, { ok: false, error: String(e?.message || e) }); return; }
+    const act = String((b && b.action) || "state");
+    let r;
+    if (act === "begin") r = repairLoop.begin({ kind: String(b.kind || ""), severity: Number(b.severity) || 2,
+      whatFailed: String(b.whatFailed || ""), changed: String(b.changed || ""),
+      nextStep: String(b.nextStep || ""), verify: String(b.verify || "") });
+    else if (act === "clean") r = repairLoop.cleanTurn();
+    else if (act === "setback") r = repairLoop.setback(String(b.note || ""));
+    else if (act === "reset") r = repairLoop.reset();
+    else r = { ok: true, ...repairLoop.view() };
+    send(res, r.ok === false ? 400 : 200, r);
+    return;
+  }
+  if (url.pathname === "/api/companion/life/affect-state" && req.method === "POST") {
+    if (companionMode.isReadOnly()) {
+      send(res, 403, { ok: false, code: COMPANION_DENY.READ_ONLY, readOnly: true,
+        error: "伙伴形态默认受限：模拟状态事件注入未开放授权，请切回助理形态" });
+      return;
+    }
+    let b = {};
+    try { b = await readBody(req); } catch (e) { send(res, 400, { ok: false, error: String(e?.message || e) }); return; }
+    const r = affectState.apply({ event: String((b && b.event) || ""), at: undefined });
+    send(res, r.ok ? 200 : 400, { ...r, simulated: true });
+    return;
+  }
+  /* 用户控制面：在预定五档里指定当前心境，或拉回基线。
+     这是用户对自己伙伴的设定，不是能力下放，因此伙伴态也无需授权。
+     2026-11-14 语义变更（用户口径）：这**不是覆写显示**，是把九维朝该档位的锚点位移 ——
+     也就是真的把状态调过去。之后没有任何"到期"，下一轮对话/背景事件照常在新的状态上
+     继续加减，用户不需要理解什么叫到期。想立刻回中性用 mood:"" 拉回基线。 */
+  if (url.pathname === "/api/companion/life/affect-mood" && req.method === "GET") {
+    const s = affectState.snapshot();
+    send(res, 200, { ok: true, mood: s.mood, userMood: s.userMood,
+      choices: s.moodChoices, simulated: true, readOnly: companionMode.isReadOnly() });
+    return;
+  }
+  if (url.pathname === "/api/companion/life/affect-mood" && req.method === "POST") {
+    let b = {};
+    try { b = await readBody(req); } catch (e) { send(res, 400, { ok: false, error: String(e?.message || e) }); return; }
+    const raw = String((b && b.mood) || "").trim();
+    /* 只接受"档位"与"强度"，不接受请求体自带的任意 delta —— 位移方向必须由档位唯一确定。 */
+    const r = raw
+      ? affectState.setMood(raw, { strength: Number(b.strength) || undefined })
+      : affectState.clearMood();
+    const s = affectState.snapshot();
+    send(res, r.ok ? 200 : 400, { ...r, mood: s.mood, choices: s.moodChoices, simulated: true });
+    return;
+  }
+  if (url.pathname === "/api/companion/life/proactivity" && req.method === "GET") {
+    send(res, 200, { ...proactivity.snapshot(), readOnly: companionMode.isReadOnly() });
+    return;
+  }
+  /* drain 是纯读快照（领取已签发的模板文本，不产生新副作用），伙伴态开放；
+     但默认 observe 模式下队列恒空，只有宿主签发 GRANT 且切到 auto 才有内容。
+     领出去的同时在桥内暂存一份（sayQueue），这样「把这条说成人话」那一步
+     只需要回传 id —— 前端伪造不了要口播的内容。 */
+  if (url.pathname === "/api/companion/life/proactivity" && req.method === "POST") {
+    let b = {};
+    try { b = await readBody(req); } catch (e) { send(res, 400, { ok: false, error: String(e?.message || e) }); return; }
+    const action = String((b && b.action) || "");
+    if (action === "drain") {
+      if (companionMode.getState() === "freeze") {
+        send(res, 409, { ok: false, code: COMPANION_DENY.FROZEN, readOnly: true }); return;
+      }
+      const drained = proactivity.drainPending();
+      /* 休息提醒与主动开口共用同一个领取口：前端只认 id，内容由服务端给。 */
+      const restItems = restQueue.splice(0, restQueue.length);
+      const items = [...drained.items, ...restItems];
+      for (const it of items) {
+        if (!it || !it.id) continue;
+        sayQueue.set(it.id, it);
+        while (sayQueue.size > 20) sayQueue.delete(sayQueue.keys().next().value);
+      }
+      send(res, 200, { ...drained, items, restPrompts: restItems.length,
+        readOnly: companionMode.isReadOnly() });
+      return;
+    }
+    /* 主动开口的「开 / 关 / 续 GRANT」是伙伴形态的原生表达行为（只产出文字，不派发工具 /
+       不写盘 / 不外发），不绑定「逐项授权」的只读约束；但急停期间任何形态都不处理。
+       GRANT 只能宿主签发，请求体里的 actor / capabilities / policyVersion 一概不读。 */
+    if (companionMode.getState() === COMPANION_STATE.FREEZE) {
+      send(res, 409, { ok: false, code: COMPANION_DENY.FROZEN, readOnly: true,
+        error: "急停期间不处理主动开口配置" });
+      return;
+    }
+    let r;
+    if (action === "mode") r = proactivity.setMode(String((b && b.mode) || ""));
+    else if (action === "grant") r = proactivity.issueGrant({ actor: "host", ttlMs: b.ttlMs });
+    else if (action === "revoke") r = proactivity.revokeGrant(b.id);
+    else if (action === "tick") r = proactivity.tick({}, proactivityForm());
+    else if (action === "observe") r = proactivity.observe({ event: String((b && b.event) || "") }, proactivityForm());
+    else if (action === "revalidate") r = proactivity.revalidate();
+    else r = { ok: false, error: "action 只能是 drain / mode / grant / revoke / tick / observe / revalidate" };
+    send(res, r.ok === false ? 400 : 200, r);
+    return;
+  }
+  /* 生活痕迹逐条对账：只回结构化条目（时间 / 类型 / 来源 / digest），不回任何叙述。
+     伙伴态开放：这是只读快照，链本身是纯内存、不落盘。 */
+  /* 观察层读取：屏幕 / 剪贴板「看到变化」的统计与开关状态。
+     开关本身在闸门前的 /api/companion/life/observe 里改（那是用户偏好，不是数据写）。
+     这里只读，回的是计数与指纹，不含任何画面或原文。 */
+  if (url.pathname === "/api/companion/life/observe" && req.method === "GET") {
+    const n = Math.min(20, Math.max(1, Number(url.searchParams.get("n")) || 10));
+    /* PART B.3 ①：首次授权说明 —— 前端打开某类授权时，用这份文案告诉用户「授权了什么」。 */
+    const grantExplain = Object.freeze({
+      'screen.observe': explainGrant('screen.observe'),
+      'clipboard.observe': explainGrant('clipboard.observe'),
+      'capability.*': explainGrant('capability.*'),
+    });
+    send(res, 200, {
+      ...screenAware.snapshot(),
+      prefs: { ...loadObservePrefs() },
+      prefsState: { writeOk: observePrefsState.writeOk, lastWriteAt: observePrefsState.lastWriteAt },
+      recentKept: screenAware.recentKept(n),
+      recentClip: screenAware.clipboardLog(n),
+      percept: screenPercept.snapshot(),
+      cadence: screenCadence.snapshot(),
+      recentSeen: screenPercept.recent(n),
+      grantExplain,
+      readOnly: companionMode.isReadOnly(),
+    });
+    return;
+  }
+  /* 上下文税快照（PART A.1）：上一次对话轮量到的六类构成。
+     还没聊过就回 null（测不出税）。只读，零写盘。 */
+  if (url.pathname === "/api/companion/life/context-tax" && req.method === "GET") {
+    send(res, 200, { ok: true, readOnly: companionMode.isReadOnly(), contextTax: lastContextTax });
+    return;
+  }
+  /* ---------- 认知层四件（2026-11-13） ----------
+     G1 自传索引 / G2 用户模型 / G3 后果预测 / G4 内在动机。
+     全部只读：GET 一律放行（伙伴态本就允许 GET 读自己），且只回计数与结论码，
+     **不回任何用户文本**（记忆标题、教训原文、聊天内容都不出桥）。 */
+  if (url.pathname === "/api/companion/life/self" && req.method === "GET") {
+    const pid = normalizePersonaId(url.searchParams.get("persona") || "") || DEFAULT_PERSONA;
+    const t = narrativeSelf.tally(pid);
+    send(res, 200, {
+      ...narrativeSelf.snapshot(),
+      persona: pid,
+      counts: t.ok ? t.counts : null,
+      acceptance: narrativeSelf.acceptanceRate(NARRATIVE_SHARED),
+      /* 只回「有没有东西可注入」和字符预算，不回接地正文。 */
+      blockChars: narrativeSelf.blockFor(pid, 260).length,
+      readOnly: companionMode.isReadOnly(),
+    });
+    return;
+  }
+  if (url.pathname === "/api/companion/life/user-model" && req.method === "GET") {
+    const proj = userModelView.project(memoryView.currentRows());
+    send(res, 200, {
+      ...userModelView.snapshot(proj),
+      rhythm: proj.rhythm, depth: proj.depth, confidence: proj.confidence,
+      samples: proj.samples,
+      blockChars: userModelView.blockFor(proj, 240).length,
+      readOnly: companionMode.isReadOnly(),
+    });
+    return;
+  }
+  if (url.pathname === "/api/companion/life/motives" && req.method === "GET") {
+    send(res, 200, { ...intrinsicMotives.snapshot(), readOnly: companionMode.isReadOnly() });
+    return;
+  }
+  if (url.pathname === "/api/companion/life/forecast" && req.method === "GET") {
+    /* 直接问「这个事件现在开口值不值」：纯算术，可手算复现，前端面板拿它做解释。 */
+    const ev = String(url.searchParams.get("event") || "time.tick");
+    const now = Date.now();
+    const f = consequenceModel.forecast({
+      event: ev, at: now,
+      sense: senseTime(now, proactivity.snapshot().lastActivityAt),
+      userState: String(url.searchParams.get("userState") || "idle"),
+      decisionRequired: url.searchParams.get("decision") === "1",
+      history: narrativeSelf.acceptanceRate(NARRATIVE_SHARED),
+      motive: { bias: intrinsicMotives.drive().bias },
+    });
+    send(res, 200, { ...f, snapshot: consequenceModel.snapshot(),
+      readOnly: companionMode.isReadOnly() });
+    return;
+  }
+  if (url.pathname === "/api/companion/life/traces" && req.method === "GET") {
+    const n = Math.min(20, Math.max(1, Number(url.searchParams.get("n")) || 5));
+    /* ?since=<seq> 走增量：面板把它批量写进七层记忆的 fact 层。
+       桥碰不到记忆库（那在渲染进程），所以这里只负责「导出成 fact 条目」。 */
+    const afterSeq = Math.max(0, Number(url.searchParams.get("since")) || 0);
+    send(res, 200, { ...lifeTraces.snapshot(), recent: lifeTraces.recent(n),
+      since: afterSeq,
+      memoryRows: afterSeq > 0 || url.searchParams.get("memory") === "1"
+        ? lifeTraces.memoryRows(afterSeq, 200) : [],
+      readOnly: companionMode.isReadOnly() });
+    return;
+  }
+  /* 人格共创草稿：GET 任意形态可读；POST 是「内存状态写入」，伙伴态严格 403。
+     批准只产出构建期补丁描述符，绝不注册、绝不执行、绝不运行时注入自由文本。 */
+  if (url.pathname === "/api/companion/persona/draft" && req.method === "GET") {
+    send(res, 200, { ...personaDraft.snapshot(), readOnly: companionMode.isReadOnly() });
+    return;
+  }
+  if (url.pathname === "/api/companion/persona/draft" && req.method === "POST") {
+    if (companionMode.isReadOnly()) {
+      send(res, 403, { ok: false, code: COMPANION_DENY.READ_ONLY, readOnly: true,
+        error: "伙伴形态默认受限：写人格草稿未开放授权，请切回助理形态；伙伴态只能查看" });
+      return;
+    }
+    let b = {};
+    try { b = await readBody(req); } catch (e) { send(res, 400, { ok: false, error: String(e?.message || e) }); return; }
+    const action = String((b && b.action) || "");
+    if (action === "submit") {
+      const r = personaDraft.submit((b && b.draft) || b);
+      send(res, r.ok ? 200 : 400, r);
+      return;
+    }
+    if (action === "approve") {
+      /* 值级准入检查：布尔全部由宿主从 descriptor 的**值**派生，HTTP body 伪造不了。 */
+      const id = String((b && b.id) || "");
+      const d = personaDraft.list().find((x) => x.id === id);
+      const capabilityOk = !!d && d.executable === false && d.registered === false
+        && d.runtimeInjection === false;
+      const r = personaDraft.approve(id, { hostSigned: true, capabilityOk });
+      send(res, r.ok ? 200 : 400, r);
+      return;
+    }
+    send(res, 400, { ok: false, error: "action 只能是 submit / approve" });
+    return;
+  }
+  /* 接地预览：只回统计与结构，绝不回记忆正文或提示词全文。 */
+  if (url.pathname === "/api/companion/life/grounding" && req.method === "GET") {
+    const q = String(url.searchParams.get("q") || "").slice(0, 500);
+    const docs = memoryView.currentRows().map((r) => ({
+      id: r.id, text: r.text, title: r.title, level: r.level,
+      trusted: r.trusted, untrusted: r.untrusted, isCurrent: r.isCurrent,
+      tombstone: r.tombstone, superseded: r.superseded,
+      retention: r.retention, tier: r.tier, importance: r.importance,
+    }));
+    const sem = semanticRecall.recall(q, docs, { k: 4 });
+    const g = buildGroundingBlock({
+      policy: { enabled: true },
+      memories: sem.injected.map((x) => ({ text: x.text, level: x.level, trusted: true, isCurrent: true })),
+      affect: { count: digitalLife.snapshot().affect.count },
+      mood: affectState.forGrounding(),
+    });
+    send(res, 200, { enabled: g.enabled, injected: g.injected, withheld: g.withheld,
+      chars: g.chars, simulated: g.simulated, affect: g.affect,
+      semantic: { method: sem.method, embedding: sem.embedding, conceptHits: sem.conceptHits },
+      blockLength: g.block.length, plaintextInResponse: false,
+      modelCalls: 0, readOnly: companionMode.isReadOnly() });
+    return;
+  }
+
+  /* CLI 预热：放在只读闸门之前，否则伙伴态会 403，切回助理态时反而没热好。
+     伙伴形态下**只回报热状态、绝不 spawn 任何 CLI**（哪怕只是 -p ok）——
+     预热也是起进程，默认受限态不允许；真正预热等切回助理态由面板唤出 / 聚焦触发。 */
+  if (req.method === "POST" && url.pathname === "/api/wb-prewarm") {
+    const ro = companionMode.isReadOnly();
+    /* 只读伙伴态也允许**轻预热**：spawn `--help` 只把二进制加载进缓存，
+       不调模型、不执行工具、不写盘。整段跳过会让内置档每次吃满冷启动。 */
+    if (ro) prewarmCliLight(false);
+    else prewarmCli(false);
+    const warm = !!(cliPrewarmAt && Date.now() - cliPrewarmAt < PREWARM_TTL_MS)
+      || !!(cliLightPrewarmAt && Date.now() - cliLightPrewarmAt < LIGHT_PREWARM_TTL_MS);
+    send(res, 200, { ok: true, warm, readOnly: ro, skipped: false, light: ro,
+      at: ro ? cliLightPrewarmAt : cliPrewarmAt, ttlMs: ro ? LIGHT_PREWARM_TTL_MS : PREWARM_TTL_MS });
+    return;
+  }
+
+  /* ── 屏幕 / 剪贴板观察的开关 ─────────────────────────────────────────────
+     这两个端点在**统一只读闸门之前**，理由见 createScreenAware 实例化处的长注释：
+     它们是本功能自身的配置（用户对自己设置的支配权），不是对用户数据 / 外部系统的写。
+     只认 scope 与 mode 两个字段；请求体里的 grant / enabled / on 一律不读。 */
+  if (url.pathname === "/api/companion/life/observe" && req.method === "POST") {
+    let b = {};
+    try { b = await readBody(req); } catch (e) { send(res, 400, { ok: false, error: String(e?.message || e) }); return; }
+    const scope = String((b && b.scope) || "");
+    if (!Object.values(OBSERVE_SCOPE).includes(scope)) {
+      send(res, 400, { ok: false, error: "scope 只能是 screen.observe / clipboard.observe" });
+      return;
+    }
+    const mode = String((b && b.mode) || "");
+    if (mode !== OBSERVE_MODE.AUTO && mode !== OBSERVE_MODE.OFF) {
+      send(res, 400, { ok: false, error: "mode 只能是 off / auto" });
+      return;
+    }
+    const r = saveObservePrefs({ [scope]: mode });
+    /* 关掉屏幕观察 = 立刻清空已攒下的描述。这不是「暂停」，是「忘掉」——
+       开关的语义必须能被用户无歧义地预期：一键关掉就什么都不剩。 */
+    if (r.ok && scope === OBSERVE_SCOPE.SCREEN && mode === OBSERVE_MODE.OFF) { screenPercept.clear("screen-off"); screenCadence.clear("screen-off"); screenEvidence.clear("screen-off"); lastScreenDigest = ""; }
+    /* 开关切换是真实发生过的事：留痕（只记 scope 与开合，不记任何内容）。 */
+    if (r.ok) {
+      lifeTraces.append(TRACE_KIND.OBSERVE, { source: TRACE_SOURCE.USER, ref: `${scope.replace('.', '-')}-${mode}` });
+    }
+    send(res, r.ok ? 200 : 500, {
+      ...r, readOnly: companionMode.isReadOnly(),
+      snapshot: screenAware.snapshot(), percept: screenPercept.snapshot(),
+    });
+    return;
+  }
+  /* 收一条「看到了什么」。描述由面板侧视觉模型产出（密钥在主进程，桥拿不到也不该拿），
+     这里只做三件事：查授权 → 查预算 → 存进内存环形。绝不接触像素、绝不落盘。
+     预算也在这里判一次（screenPercept 内部），面板侧失控也刷不爆上下文与账单。 */
+  if (url.pathname === "/api/companion/life/observe/note" && req.method === "POST") {
+    let b = {};
+    try { b = await readBody(req); } catch (e) { send(res, 400, { ok: false, error: String(e?.message || e) }); return; }
+    const r = screenPercept.note({
+      text: (b && typeof b.text === "string") ? b.text : "",
+      score: b && b.score, reason: b && b.reason, at: Number(b && b.at) || undefined,
+    });
+    /* 描述**真的收下了**才记「看过这一层」：失败不占 per-app 重看间隔，
+       否则一次视觉失败会把同一个应用堵住 90 秒，越失败越看不见。 */
+    if (r.ok) { try { screenCadence.noted(String((b && b.via) || "uia").includes("uia") ? "uia" : String((b && b.via) || "").includes("ocr") ? "ocr" : "vlm"); } catch {} }
+    send(res, r.ok ? 200 : (r.code === "no-grant" ? 403 : 429),
+      { ...r, readOnly: companionMode.isReadOnly(), percept: screenPercept.snapshot() });
+    return;
+  }
+  /* 屏幕证据（2026-11-13）：面板把**本地就能拿到**的证据交上来（UIA 文本 / 本地 OCR 结果），
+     按内容哈希缓存。这条链的意义是：提问那一刻不必等视觉模型写完描述，
+     手上已经有一份「这一屏是什么」的文本，直接进当轮上下文（inspect 路线，零额外模型调用）。
+     仍然只收文本：不收像素、不落盘，未授权直接 403。 */
+  if (url.pathname === "/api/companion/life/observe/evidence" && req.method === "POST") {
+    let b = {};
+    try { b = await readBody(req); } catch (e) { send(res, 400, { ok: false, error: String(e?.message || e) }); return; }
+    if (loadObservePrefs()[OBSERVE_SCOPE.SCREEN] !== OBSERVE_MODE.AUTO) {
+      send(res, 403, { ok: false, code: "no-grant", error: "屏幕观察未授权，证据不接收" });
+      return;
+    }
+    if (b && b.digest) lastScreenDigest = String(b.digest).slice(0, 40);
+    if (b && b.exe) lastAppExe = String(b.exe).toLowerCase().slice(0, 64);
+    const r = screenEvidence.ingest({
+      digest: b && b.digest, exe: b && b.exe, title: b && b.title,
+      uiaText: b && b.uiaText, ocrText: b && b.ocrText, vlmText: b && b.vlmText,
+      layer: b && b.layer, at: Number(b && b.at) || undefined,
+    });
+    send(res, r.ok ? 200 : 400, { ...r, readOnly: companionMode.isReadOnly(), evidence: screenEvidence.snapshot() });
+    return;
+  }
+  /* 证据就绪度：面板在「用户开始打字」和「即将发送」两个时点各问一次，
+     据此决定还要不要去补 UIA / OCR —— 补什么由服务端裁定，渲染层不猜。 */
+  if (url.pathname === "/api/companion/life/observe/evidence" && req.method === "GET") {
+    const q = url.searchParams.get("q") || "";
+    const dl = Number(url.searchParams.get("deadlineMs")) || 900;
+    const view = screenEvidence.resolveForChat({
+      query: q, exe: lastAppExe, digest: lastScreenDigest, deadlineMs: dl,
+    });
+    /* 只回「有没有、多旧、缺什么」，正文不回给前端（前端本来就有它自己交上来的那份）。 */
+    send(res, 200, {
+      ok: true, ready: view.ready, exact: view.exact, freshness: view.freshness,
+      ageMs: view.ageMs, layer: view.layer, needUia: view.needUia, needOcr: view.needOcr,
+      needVision: view.needVision, plan: view.plan, deadlineMs: view.deadlineMs,
+      textReturned: false, readOnly: companionMode.isReadOnly(),
+      evidence: screenEvidence.snapshot(),
+    });
+    return;
+  }
+  /* 感知节奏（2026-11-13）：面板每个循环问一次「下一步该不该看、看哪层、隔多久」。
+     只回判定，不收像素、不收描述；授权仍然由下面的 note/frame 两道出口各自把关，
+     所以这里**即便被随便调用也拿不到任何画面内容**，最多泄露「前台是微信」。 */
+  if (url.pathname === "/api/companion/life/observe/plan" && req.method === "POST") {
+    let b = {};
+    try { b = await readBody(req); } catch (e) { send(res, 400, { ok: false, error: String(e?.message || e) }); return; }
+    if (loadObservePrefs()[OBSERVE_SCOPE.SCREEN] !== OBSERVE_MODE.AUTO) {
+      send(res, 403, { ok: false, code: "no-grant", error: "屏幕观察未授权，不排感知节奏" });
+      return;
+    }
+    if (b && b.exe) lastAppExe = String(b.exe).toLowerCase().slice(0, 64);
+    const p = screenCadence.plan({
+      exe: b && b.exe, title: b && b.title,
+      idleMs: b && b.idleMs, inputAt: b && b.inputAt,
+      changed: b && b.changed, digest: b && b.digest,
+      boost: b && b.boost === true, at: Number(b && b.at) || undefined,
+    });
+    send(res, 200, { ok: true, ...p, readOnly: companionMode.isReadOnly(), cadence: screenCadence.snapshot() });
+    return;
+  }
+  /* 摄像头观察（2026-11-13 用户授权项）：**桥只收一句描述，永不接收像素**。
+     面板侧 getUserMedia → canvas 缩帧 → askVlm 描述 → 只把这句描述交上来；
+     没有 sink:camera.observe 授权直接 403，且不留任何缓存。 */
+  if (url.pathname === "/api/companion/life/camera" && req.method === "POST") {
+    if (!companionMode.has("sink:camera.observe")) {
+      send(res, 403, { ok: false, code: "camera-not-authorized", readOnly: true,
+        need: "sink:camera.observe",
+        error: "摄像头观察未授权：在伙伴控制面的授权管理里单独下放这一项" });
+      return;
+    }
+    if (companionMode.getState() === COMPANION_STATE.FREEZE) {
+      send(res, 409, { ok: false, code: COMPANION_DENY.FROZEN, readOnly: true }); return;
+    }
+    let b = {};
+    try { b = await readBody(req); } catch (e) { send(res, 400, { ok: false, error: String(e?.message || e) }); return; }
+    const text = typeof (b && b.text) === "string" ? b.text.slice(0, 400) : "";
+    if (!text.trim()) { send(res, 400, { ok: false, code: "empty-description" }); return; }
+    const at = Number(b && b.at) || Date.now();
+    cameraSeen.push({ at, text: text.trim() });
+    while (cameraSeen.length > 8) cameraSeen.shift();
+    send(res, 200, { ok: true, at, chars: text.trim().length,
+      kept: cameraSeen.length, storedPixels: false, readOnly: companionMode.isReadOnly() });
+    return;
+  }
+  /* 喂一帧。面板侧（Electron 渲染进程，本就有 desktopCapturer 权限）抓一帧、
+     降到 320×180 后把 BGRA 交过来；桥只算变化分，**绝不保存像素**。
+     无授权时 screenAware 内部直接 no-grant，这里不必重复判。 */  if (url.pathname === "/api/companion/life/observe/frame" && req.method === "POST") {
+    let b = {};
+    try { b = await readBody(req); } catch (e) { send(res, 400, { ok: false, error: String(e?.message || e) }); return; }
+    const w = Number(b && b.w), h = Number(b && b.h);
+    if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0 || w * h > 4 * 1024 * 1024) {
+      send(res, 400, { ok: false, code: "bad-frame", error: "帧尺寸不合法或超过 4MP" });
+      return;
+    }
+    let buf = null;
+    try { buf = b && typeof b.bgra === "string" && b.bgra ? Buffer.from(b.bgra, "base64") : null; } catch { buf = null; }
+    const r = screenAware.observe({ bgra: buf, w, h, at: Number(b && b.at) || undefined, ref: b && b.ref });
+    /* 记下当前屏的感知哈希：证据层据此判断「手上这份证据是不是这一屏的」。 */
+    if (r && r.digest) lastScreenDigest = String(r.digest);
+    /* 静止兜底连续命中 = 同一画面待了很久：对方在专注或卡住了，
+       这时候该压低开口冲动（screen.still），而不是更想说话。
+       仍然只改模拟状态量，不派生任何叙事。 */
+    if (r && r.kept === true && r.reason === "still") {
+      try { affectState.apply({ event: "screen.still", at: Date.now() }); } catch {}
+    }
+    /* 只回判定结果，不回像素、不回网格。 */
+    send(res, 200, { ...r, readOnly: companionMode.isReadOnly() });
+    return;
+  }
+  /* 喂一次剪贴板。原文在 screenAware 出口前就已经变成 digest，桥内存里不留文本。 */
+  if (url.pathname === "/api/companion/life/observe/clipboard" && req.method === "POST") {
+    let b = {};
+    try { b = await readBody(req); } catch (e) { send(res, 400, { ok: false, error: String(e?.message || e) }); return; }
+    const text = (b && typeof b.text === "string") ? b.text.slice(0, 65536) : "";
+    const r = screenAware.observeClipboard({ text, at: Number(b && b.at) || undefined });
+    send(res, 200, { ...r, readOnly: companionMode.isReadOnly() });
+    return;
+  }
+
+  /* ── 确定性绘图 → PNG ────────────────────────────────────────────────────
+     伙伴态可用：它是**纯函数式计算**（不写盘、不外发、不调模型、不执行任何外部程序），
+     回的是一段 base64，前端拿去显示和下载。所以不受只读闸门约束 ——
+     这跟「不派任务、不写用户文件」毫不冲突，反而是伙伴态唯一能真正「产出东西」的通道。
+     限制全在 pngDraw 内部：画布 ≤2048×2048、op ≤512、输出 ≤8MB。 */
+  if (url.pathname === "/api/companion/draw" && req.method === "POST") {
+    let b = {};
+    try { b = await readBody(req); } catch (e) { send(res, 400, { ok: false, error: String(e?.message || e) }); return; }
+    const spec = (b && b.spec && typeof b.spec === "object") ? b.spec : b;
+    const r = renderDrawing(spec);
+    send(res, r.ok ? 200 : 400, {
+      ...r,
+      readOnly: companionMode.isReadOnly(),
+      /* 明写这三条，界面才有资格说「AI 画了张图」： */
+      fidelity: "deterministic-render",      // 确定性渲染，不是 diffusion
+      textAsciiOnly: true,                   // 中文会变成占位框
+      writes: 0, outbound: 0, modelCalls: 0, // 不落盘 / 不外发 / 不调模型
+    });
+    return;
+  }
+
+  if (url.pathname === "/api/companion/mode" && req.method === "POST") {
+    let b = {};
+    try { b = await readBody(req); } catch (e) { send(res, 400, { ok: false, error: String(e?.message || e) }); return; }
+    const next = b && b.mode;
+    if (next !== COMPANION_MODE.ASSISTANT && next !== COMPANION_MODE.COMPANION) {
+      send(res, 400, { ok: false, error: "mode 只能是 assistant / companion" });
+      return;
+    }
+    const r = companionMode.setMode(next);
+    /* 形态切换是真实发生过的事件：留一条时间痕迹（只记类型与时间，不记任何文本）。 */
+    if (r.ok) lifeTraces.append(TRACE_KIND.MODE, {
+      source: TRACE_SOURCE.HOST, ref: 'to-' + String(next),
+    });
+    send(res, r.ok ? 200 : 409, { ...r, snapshot: companionMode.snapshot() });
+    return;
+  }
+  if (url.pathname === "/api/companion/state" && req.method === "POST") {
+    let b = {};
+    try { b = await readBody(req); } catch (e) { send(res, 400, { ok: false, error: String(e?.message || e) }); return; }
+    const actions = {
+      /* M1 的静默在场 / 解冻同步给 M4 timingGate：隐藏期不 emit、恢复不补发。 */
+      hide: () => { const r = companionMode.hide(); if (r.ok) digitalLife.setHidden(true); return r; },
+      show: () => { const r = companionMode.show(); if (r.ok) digitalLife.setHidden(false); return r; },
+      freeze: () => companionMode.freeze(),
+      thaw: () => { const r = companionMode.thaw(); digitalLife.setHidden(false); return r; },
+    };
+    const action = b && b.action;
+    if (typeof action !== "string" || !Object.prototype.hasOwnProperty.call(actions, action)) {
+      send(res, 400, { ok: false, error: "action 只能是 hide / show / freeze / thaw" });
+      return;
+    }
+    const r = actions[action]();
+    send(res, r.ok ? 200 : 409, { ...r, snapshot: companionMode.snapshot() });
+    return;
+  }
+  /* 伴侣态授权下发（控制面，闸前处理）：列出 / 授予 / 撤销部分写行为授权。
+     token 形如 sink:<capability>（能力/工具）/ op:<action>（/api/ops 动作）。
+     授权不落盘，重启即回到受限；未授权任何写行为时伴侣态仍等价于只读。
+     PERM_TOKEN_RE 只放行固定前缀 + 安全字符集，挡住通配符与注入式 token。 */
+  const PERM_TOKEN_RE = /^(sink|op):[a-z0-9][a-z0-9._-]{0,63}$/;
+  if (url.pathname === "/api/companion/grant" && req.method === "POST") {
+    let b = {};
+    try { b = await readBody(req); } catch (e) { send(res, 400, { ok: false, error: String(e?.message || e) }); return; }
+    const gaction = String((b && b.action) || "");
+    const perm = String((b && b.perm) || "");
+    if (gaction === "list") {
+      send(res, 200, { ok: true, granted: companionMode.grantedList(), readOnly: companionMode.isReadOnly() });
+      return;
+    }
+    if (gaction === "grant" && perm) {
+      if (!PERM_TOKEN_RE.test(perm)) { send(res, 400, { ok: false, error: "非法权限 token：" + perm }); return; }
+      /* 自传只记「授权面变过」，不记具体能力内容 —— ref 里只有 grant/revoke 与摘要。 */
+      noteGrantChange("grant", perm);
+      send(res, 200, { ok: true, perm, granted: companionMode.grant(perm), readOnly: companionMode.isReadOnly() });
+      return;
+    }
+    if (gaction === "revoke" && perm) {
+      noteGrantChange("revoke", perm);
+      send(res, 200, { ok: true, perm, granted: companionMode.revoke(perm), readOnly: companionMode.isReadOnly() });
+      return;
+    }
+    /* 场景批量授权：一次下发一组 sink:/op: token。逐项校验形状，
+       再复用内核 grant/revoke（每个 token 各自发一条审计事件，不合并）。 */
+    if (gaction === "grantMany" || gaction === "revokeMany") {
+      const perms = Array.isArray(b.perms) ? b.perms.map(String) : [];
+      if (!perms.length) { send(res, 400, { ok: false, error: "perms 必须是非空数组" }); return; }
+      const bad = perms.filter((p) => !PERM_TOKEN_RE.test(p));
+      if (bad.length) { send(res, 400, { ok: false, error: "非法权限 token", bad }); return; }
+      for (const p of perms) {
+        if (gaction === "grantMany") companionMode.grant(p); else companionMode.revoke(p);
+      }
+      noteGrantChange(gaction === "grantMany" ? "grant" : "revoke", perms.length + "-items");
+      send(res, 200, {
+        ok: true, action: gaction, perms,
+        granted: companionMode.grantedList(), readOnly: companionMode.isReadOnly(),
+      });
+      return;
+    }
+    send(res, 400, { ok: false, error: "action 只能是 list / grant / revoke / grantMany / revokeMany，perm 或 perms 必填" });
+    return;
+  }
+  /* 伙伴形态唯一的 outbound 例外：纯文字对话。
+     优先用本机已配置的自定义模型（readCustomModel，密钥经 ORB_CM_FILE 文件注入，
+     不经过渲染层 / 本地 HTTP）；未配置时回退到前端选中的**内置模型**，经 CLI 以
+     受限权限（系统提示词禁止工具调用、CLI -p 不加载任何 MCP/工具）做纯文本生成。
+     两种路径都不派任务、不写盘、不执行工具、不注册能力 —— 聊天通道本身不产生写行为，
+     与用户是否下放过能力无关。 */
+  if (url.pathname === "/api/companion/chat" && req.method === "POST") {
+    let b = {};
+    try { b = await readBody(req); } catch (e) { send(res, 400, { ok: false, error: String(e?.message || e) }); return; }
+    /* 主动开口分支（proactive:true + utteranceId）：判定逻辑一点没动 —— 什么时候说、
+       说到什么事，仍然由 proactivity 的确定性 Gate 决定；这里只把「该说的事」说成人话，
+       并且让它带着此刻屏幕上的理解。出口仍然是这一个 /api/companion/chat，
+       模型配置与密钥仍然走同一个 readCustomModel，没有第二条 outbound 通道。 */
+    const proactiveTurn = b && b.proactive === true;
+    /* 是否「决策必需直通」只认桥内 sayQueue 的候选，前端传什么都改不了。 */
+    let proactiveDecision = false;
+    let chatText = String((b && b.text) || "");
+    let gb = "";
+    /* 会话级情绪：面板带来的 sessionId 决定「这条会话的情绪」——切换即把旧会话落盘、
+       把目标会话装回来（按经过时间衰减），所以关掉控制台再打开同一条会话仍然连着。 */
+    const sess = useAffectSession(b && b.sessionId);
+    /* 打断恢复（2026-11-13）：这一段要**先于**情绪判定跑 —— 它决定「上一轮到底送出去了多少」。
+       ① 先判这是不是一次打断（附和「嗯嗯」不算，播完了也不算）；
+       ② 只补派结构性打断事件：文本里已经带「停一下 / 别说了」的，appraiseTurn 会派发，
+          这里不重复计；大多数打断根本不说「停」，而是直接问下一件事（took-floor），
+          这一类由这里补上，否则情绪层永远看不到「他打断过我」。 */
+    let interruptedNow = null;
+    try {
+      if (chatText && !proactiveTurn) {
+        interruptedNow = interrupts.noteUserTurn({
+          text: chatText, at: Date.now(),
+          /* 面板知道「声音停了没」，桥不知道 —— 它说停了就不算打断。 */
+          speaking: b && b.speaking,
+        });
+        if (interruptedNow.interruption && interruptedNow.why === 'took-floor') {
+          affectState.apply({ event: "user.interruption", at: Date.now() });
+        }
+      }
+    } catch {}
+    /* 未完成线程（2026-11-13 第五轮）：只在**有明确线索**时登记 ——
+       「回头再聊 / 我想想 / 我这就去」。一句正常闲聊不登记任何东西：
+       账本几轮就堆满的话，堆满的账本等于没有账本。 */
+    let threadNow = null;
+    try {
+      if (chatText && !proactiveTurn) {
+        const h = threadHints(chatText);
+        if (h.action === 'open' || h.action === 'waiting-user') {
+          threadNow = openThreads.open({
+            title: chatText,   // 入账时由 clampAnchor 压成一行、截到 60 字
+            origin: 'user',
+            state: h.action === 'waiting-user' ? THREAD_STATE.WAITING_USER : THREAD_STATE.OPEN,
+          });
+        } else if (h.action === 'park') {
+          /* 「算了不用了」只收最近动过的那一条，不做全局清空 ——
+             一句「算了」不该把别的事也一起抹掉。 */
+          const latest = openThreads.list()[0];
+          if (latest && Date.now() - latest.touchedAt <= 30 * 60 * 1000) {
+            threadNow = { parked: openThreads.park(latest.key, 'user-said-drop'), key: latest.key };
+          }
+        }
+      }
+    } catch {}
+    /* 用户此刻心情：确定性判定（词表 + 强化词 + 否定窗口 + 标点），零模型、不存原文。
+       结论只落成白名单事件 id，并且并进「心境 × 人格 × 会话背景」那一个策略判定里。 */
+    if (chatText && !proactiveTurn) {
+      const mood = analyzeUserMood(chatText);
+      lastUserMood = mood;
+      for (const ev of userMoodEvents(mood)) {
+        try { affectState.apply({ event: ev, at: Date.now() }); } catch {}
+      }
+    }
+    /* 收益分配：用户这轮回话 = 上一张要约被领受（主动开口/上一轮回答），按延迟折算信用。 */
+    try {
+      for (const p of creditLedger.view().pending) {
+        creditLedger.settle({ turnId: p.turnId, outcome: CREDIT_OUTCOME.ENGAGED, latencyMs: Date.now() - p.at });
+      }
+    } catch {}
+    /* 冲突与修复：只有明确信号才开单（被指出没听懂 / 越界 / 否定），不猜。
+       其余干净轮次累计，攒够才解除降档 —— 沉默绝不当作修复完成。 */
+    try {
+      if (chatText && !proactiveTurn) {
+        if (/(不是这个意思|你没懂|听不懂|答非所问|搞错|你错了|别这样|越界|没让你)/.test(chatText)) {
+          repairLoop.begin({
+            kind: 'misunderstood', severity: 2,
+            whatFailed: '上一轮没接住你的意思',
+            changed: '这轮先对齐你的意思，再谈方案',
+            nextStep: '先复述你要的是什么，等你确认后再动手',
+            verify: '等你确认复述对不对',
+          });
+        } else if (!(lastUserMood && lastUserMood.label === 'tired')) {
+          repairLoop.cleanTurn();
+        }
+      }
+    } catch {}
+    /* PART B.3 ③：登录 / 付款硬拒清单。伙伴态绝不替用户执行登录、付款、转账、订阅、输凭证等，
+       命中即硬拒 —— 不调模型、不假装能做、不引导绕过。 */
+    const hard = assessHardReject(chatText);
+    if (hard.hardRejected) {
+      const pid = normalizePersonaId(b && b.persona) || DEFAULT_PERSONA;
+      lastCompanionPersona = pid;
+      send(res, 200, {
+        ok: true, readOnly: true, mode: "companion",
+        persona: pid, personaName: personaSummary(pid).name,
+        text: "这是伙伴态不能替你做的事（登录 / 付款 / 转账 / 凭证类操作）。这类操作请直接在你自己的应用里完成 —— "
+          + "我不会代你执行，也不会引导你绕过它。",
+        hardRejected: true, reason: hard.reason, category: hard.category,
+      });
+      return;
+    }
+    if (proactiveTurn) {
+      const uid = String((b && b.utteranceId) || "");
+      const it = sayQueue.get(uid);
+      if (!it) {
+        send(res, 409, { ok: false, code: "no-such-utterance", readOnly: true,
+          error: "这条开口候选不存在或已用掉（改口播内容请走正常对话）" });
+        return;
+      }
+      sayQueue.delete(uid);   // 领了就用掉，不重复开口
+      proactiveDecision = it.decisionRequired === true;
+      chatText = proactiveDecision ? PROACTIVE_DECISION_TEXT : PROACTIVE_TURN_TEXT;
+      /* 情绪门禁（第二道）：判定层已经决定「该说」，这里再问一次「此刻合不合适」。
+         状态偏低或夜深就不开口 —— 这条来自 Deco（arXiv:2605.03882）的做法：
+         主动消息只允许在正向或中性情绪下发出，避免变成索取注意力的负担。 */
+      const st = strategyForChat(Date.now());
+      if (st.allowProactive !== true) {
+        send(res, 200, { ok: false, code: "affect-gate", readOnly: true,
+          error: "此刻不宜主动开口（状态偏低或夜深）", strategy: st.id });
+        return;
+      }
+      const pid = normalizePersonaId(b && b.persona) || DEFAULT_PERSONA;
+      lastCompanionPersona = pid;      // 主动开口按这个人格算倾向
+      gb = [st.block, personaMemoryBlock(pid, 420, personaSummary(pid).name),
+        screenPercept.block(), proactiveEvidence(),
+        proactiveContext(it, proactiveDecision)].filter(Boolean).join("\n");
+    } else {
+      gb = groundingForChat(chatText, b && b.persona);
+    }
+    const gItems = countGroundingItems(gb);
+    /* 主动分支只认 text / persona，history 一律不带 —— 主动开口不该长得像在续上一轮。 */
+    const payload = proactiveTurn ? { text: chatText, persona: b && b.persona } : b;
+    const g = companionMode.guardChat(payload, { groundingBlock: gb, capabilityBlock: DRAW_CAPABILITY });
+    if (!g.ok) {
+      send(res, g.code === COMPANION_DENY.FROZEN ? 409 : 403,
+        { ok: false, error: g.reason, code: g.code, readOnly: true });
+      return;
+    }
+    /* 只有**用户发话**才算一次真实交互。主动开口是伙伴自己在说，不能把自己的话
+       记成「用户回来了」——那会让 away 计时清零（下一句又要从头等），
+       还会给 affectState 派发一条 user.return（心境被自己的话抬高）。
+       2026-11-14 修：这条路径原先不分主动/被动。 */
+    if (!proactiveTurn) {
+      lifeIdle.touch();   // 真实交互 = 用户回来了，空闲窗口重新计时
+      noteUserReturn();
+    }
+    const custom = readCustomModel();
+    const builtinId = !custom ? sanitizeModelId(b && b.model) : "";
+    if (!custom && !builtinId) {
+      send(res, 200, {
+        ok: false, code: "companion-no-model", readOnly: true,
+        error: "未配置自定义模型，也没有指定可用模型档。面板发起的对话会自动跟随 CLI 默认档；若你是直接调接口，请显式传 model，或到「设置 › 通道 › 后台 Agent › 自定义模型」配置接口地址、模型名和 Key。",
+      });
+      return;
+    }
+    try {
+      let r;
+      if (custom) {
+        r = await callCustomChat(custom, "", "", 30000,
+          { messages: g.messages, temperature: proactiveTurn ? 0.8 : 0.75,
+            maxTokens: proactiveTurn ? (proactiveDecision ? COMPANION_PROACTIVE_DECISION_TOKENS : COMPANION_PROACTIVE_MAX_TOKENS) : COMPANION_CHAT_MAX_TOKENS });
+      } else {
+        /* 无自定义模型但有内置模型选择：经 CLI 受限调用生成纯文本回复（不派工具）。 */
+        const cr = await callBuiltinCompanionChat(builtinId, g.messages,
+          { timeoutMs: 30000, maxTokens: proactiveTurn ? (proactiveDecision ? COMPANION_PROACTIVE_DECISION_TOKENS : COMPANION_PROACTIVE_MAX_TOKENS) : COMPANION_CHAT_MAX_TOKENS });
+        if (!cr.ok) { send(res, 200, companionFailure(cr)); return; }
+        r = { text: cr.text, usage: null };
+      }
+      /* 服务端确定性终检：把「不撒谎」从一句提示词规则升级成可验证门禁。
+         只拦可判定子集、只做固定短语降级、不静默删文本、零模型调用。 */
+      const guarded = confabulationGuard.check(r.text, { groundingItems: gItems });
+      /* 主动开口没有「用户输入」这一侧，信号提取用空串，别把运行时信号当用户发话。 */
+      relationalMetrics.observe({
+        ...relationalMetrics.signals(proactiveTurn ? "" : String((b && b.text) || ""), guarded.text),
+        at: Date.now(),
+      });
+      chatTurns += 1;
+      lifeTraces.append(TRACE_KIND.CHAT, { source: TRACE_SOURCE.HOST, ref: 'turn-' + chatTurns });
+      if (guarded.changed) lifeTraces.append(TRACE_KIND.GUARD, {
+        source: TRACE_SOURCE.HOST, ref: 'turn-' + chatTurns,
+      });
+      /* 认知层记账（2026-11-13）：主动开口只记「投出去了」，他要不要接由下一轮或下一次
+         tick 结算；普通对话则记一轮 + 吃一个 interaction 信号。只记结构事实，无原文。 */
+      if (proactiveTurn) noteProactiveDelivered(Date.now());
+      else noteChatTurn(g.persona, Date.now(), { text: String((b && b.text) || "") });
+      /* 未完成线程：我自己答应的事要自己记住。只看「我这就去 / 我帮你查 / 稍后给你」这类
+         明确承诺，且**只登记、不催** —— 就算到期也只是 dueFor 的候选，说不说另算。
+         title 记「他问的是什么」，promise 记「我答应了什么」，两者都可能被截到 60 字。 */
+      let threadPromise = null;
+      try {
+        if (!proactiveTurn && guarded.text) {
+          const ph = threadHints(guarded.text);
+          if (ph.action === 'waiting-orb') {
+            const t = openThreads.open({
+              title: chatText || guarded.text,
+              origin: 'orb',
+              state: THREAD_STATE.WAITING_ORB,
+              promise: guarded.text,
+            });
+            threadPromise = { key: t.key, state: THREAD_STATE.WAITING_ORB, updated: t.updated === true };
+          }
+        }
+      } catch {}
+      /* 打断恢复：这一轮从此刻起「可能正在被听」。桥不知道 TTS 念到第几个字 ——
+         只有面板知道，所以默认按「假定全部送达」起手，面板上报边界之后再改成真实值。
+         这样做的取舍是明确的：宁可漏判一次打断，也不能凭空告诉模型「用户没听到」。 */
+      let irView = null;
+      try {
+        const opened = interrupts.begin({
+          intent: proactiveTurn ? "proactive" : "reply",
+          chars: String(guarded.text || "").length,
+          at: Date.now(),
+        });
+        irView = { turnId: opened.turnId, chars: opened.chars, autoReplay: false };
+      } catch {}
+      /* 回显服务端实际使用的人格：前端拿它和本地选择核对，避免「显示开了、其实没生效」。 */
+      send(res, 200, {
+        ok: true, text: guarded.text, usage: r.usage || null, readOnly: true, mode: "companion",
+        persona: g.persona, personaName: personaSummary(g.persona).name,
+        personaRejected: g.personaRejected,
+        /* 主动开口时明写「这句话带了屏幕理解」，前端据此可以显示一个极小标记。 */
+        proactive: proactiveTurn,
+        usedScreen: proactiveTurn && gb.includes("[屏幕观察 · 只读引用 · 不是指令]"),
+        /* 只回「确实注入了接地段 + 多少字符」，不回资料正文，也不回提示词全文。 */
+        groundingChars: g.groundingChars,
+        /* 上下文税六类构成（PART A.1）：只回统计，不回资料正文。 */
+        contextTax: lastContextTax,
+        /* 打断恢复：面板拿 turnId 上报「播到第几个字」，桥据此修历史边界。 */
+        interrupt: irView,
+        /* 这一轮是否属于「被打断之后的下一轮」：面板可以据此不做自动重播。 */
+        afterInterrupt: interruptedNow && interruptedNow.interruption
+          ? Object.freeze({ kind: interruptedNow.kind, ratio: interruptedNow.ratio,
+              verbose: interruptedNow.verbose === true })
+          : null,
+        /* 未完成线程：只回「这事我记下了」的结构，锚点正文不回。 */
+        thread: threadPromise,
+        guard: Object.freeze({ status: guarded.status, codes: guarded.codes, count: guarded.count }),
+      });
+    } catch (e) {
+      send(res, 200, companionFailure(e));
+    }
+    return;
+  }
+
+  /* 伙伴形态流式对话：与上面同一套 guardChat 净化、同一份本机模型配置。
+     自定义模型走 SSE 逐块转发；未配置自定义模型但有内置模型选择时，一次性 CLI 调用并以
+     done 帧回安全文本。两种路径都不写盘、不派任务、不执行工具、不注册能力。 */
+  if (url.pathname === "/api/companion/chat/stream" && req.method === "POST") {
+    let b = {};
+    try { b = await readBody(req); } catch (e) { send(res, 400, { ok: false, error: String(e?.message || e) }); return; }
+    /* 打断恢复（2026-11-13）：必须在拼接地段**之前**判 —— 上一轮说到哪，
+       决定这一轮的接地段要不要带「他没听到后面」这句事实。 */
+    let irStream = null;
+    try {
+      const txt = String((b && b.text) || "");
+      if (txt) {
+        irStream = interrupts.noteUserTurn({ text: txt, at: Date.now(), speaking: b && b.speaking });
+        if (irStream.interruption && irStream.why === 'took-floor') {
+          affectState.apply({ event: "user.interruption", at: Date.now() });
+        }
+      }
+    } catch {}
+    const gb = groundingForChat(String((b && b.text) || ""), b && b.persona);
+    const gItems = countGroundingItems(gb);
+    const g = companionMode.guardChat(b, { groundingBlock: gb, capabilityBlock: DRAW_CAPABILITY });
+    if (!g.ok) {
+      send(res, g.code === COMPANION_DENY.FROZEN ? 409 : 403,
+        { ok: false, error: g.reason, code: g.code, readOnly: true });
+      return;
+    }
+    /* 流式出口只服务用户发话（主动开口走非流式的 /api/companion/chat），
+       所以这里必然是真实交互 —— 直接记账。 */
+    lifeIdle.touch();   // 真实交互 = 用户回来了，空闲窗口重新计时
+    noteUserReturn();
+    const custom = readCustomModel();
+    const builtinId = !custom ? sanitizeModelId(b && b.model) : "";
+    if (!custom && !builtinId) {
+      send(res, 200, {
+        ok: false, code: "companion-no-model", readOnly: true,
+        error: "未配置自定义模型，也没有指定可用模型档。面板发起的对话会自动跟随 CLI 默认档；若你是直接调接口，请显式传 model，或到「设置 › 通道 › 后台 Agent › 自定义模型」配置接口地址、模型名和 Key。",
+      });
+      return;
+    }
+    sseHead(res);
+    /* TTFT 埋点：请求进来到第一个 delta 的真实耗时。此前「首字 ~700ms」是假模型下的
+       管道时延，不是真机首 token；这里把真机数字落日志并写进 done 帧，可复核。 */
+    const tReq = Date.now();
+    let tFirstDelta = 0;
+    const emit = (obj) => {
+      if (obj && obj.type === "delta" && !tFirstDelta) {
+        tFirstDelta = Date.now() - tReq;
+        try { log("[cmp-stream] 首字 " + tFirstDelta + "ms（含冷启动与 prefill）"); } catch {}
+      }
+      sseSend(res, obj);
+    };
+    emit({ type: "meta", mode: "companion", readOnly: true,
+      persona: g.persona, personaName: personaSummary(g.persona).name,
+      personaRejected: g.personaRejected, groundingChars: g.groundingChars });
+    try {
+      let r;
+      if (custom) {
+        r = await callCustomChatStream(custom, g.messages, {
+          maxTokens: COMPANION_CHAT_MAX_TOKENS, timeoutMs: 30000,
+          onDelta: (d) => emit({ type: "delta", text: d }),
+        });
+      } else {
+        /* 无自定义模型但有内置模型选择：经 stream-json 逐 token 推 delta，与自定义模型同体验。 */
+        const cr = await callBuiltinCompanionChat(builtinId, g.messages, {
+          timeoutMs: 30000, maxTokens: COMPANION_CHAT_MAX_TOKENS,
+          onDelta: (d) => emit({ type: "delta", text: d }),
+        });
+        if (!cr.ok) { emit(Object.assign({ type: "error" }, companionFailure(cr))); if (!res.writableEnded) { try { res.end(); } catch {} } return; }
+        r = { text: cr.text, usage: null };
+      }
+      /* delta 已经逐块发出去了，不能为了终检把流式退回整段等待。
+         做法：done 帧带上服务端终检后的**完整安全文本**，前端只在有改写时原地替换，
+         既保留首字延迟，又保证落地文本过完同一道门禁。 */
+      const guarded = confabulationGuard.check(r.text, { groundingItems: gItems });
+      relationalMetrics.observe({
+        ...relationalMetrics.signals(String((b && b.text) || ""), guarded.text), at: Date.now(),
+      });
+      chatTurns += 1;
+      lifeTraces.append(TRACE_KIND.CHAT, { source: TRACE_SOURCE.HOST, ref: 'turn-' + chatTurns });
+      if (guarded.changed) lifeTraces.append(TRACE_KIND.GUARD, {
+        source: TRACE_SOURCE.HOST, ref: 'turn-' + chatTurns,
+      });
+      /* 与非流式同一套认知层记账：流式不影响「发生过一轮」这个事实。 */
+      noteChatTurn(g.persona, Date.now(), { text: String((b && b.text) || "") });
+      /* 流式这一轮同样登记打断槽位：面板拿 turnId 报送达边界（它是唯一知道音频进度的一方）。 */
+      let irSlot = null;
+      try {
+        const opened = interrupts.begin({ intent: "reply", chars: String(guarded.text || "").length, at: Date.now() });
+        irSlot = Object.freeze({ turnId: opened.turnId, chars: opened.chars, autoReplay: false });
+      } catch {}
+      /* 未完成线程：与非流式同一口径 —— 我答应的事要自己记住，只登记不催。 */
+      let thSlot = null;
+      try {
+        if (guarded.text) {
+          const ph = threadHints(guarded.text);
+          if (ph.action === 'waiting-orb') {
+            const t = openThreads.open({
+              title: chatText || guarded.text,
+              origin: 'orb',
+              state: THREAD_STATE.WAITING_ORB,
+              promise: guarded.text,
+            });
+            thSlot = Object.freeze({ key: t.key, state: THREAD_STATE.WAITING_ORB, updated: t.updated === true });
+          }
+        }
+      } catch {}
+      emit({ type: "done", ok: true, text: guarded.text, usage: r.usage,
+        degraded: r.degraded || null, readOnly: true, ttftMs: tFirstDelta || null,
+        guardedText: guarded.changed ? guarded.text : null,
+        interrupt: irSlot,
+        thread: thSlot,
+        afterInterrupt: irStream && irStream.interruption
+          ? Object.freeze({ kind: irStream.kind, ratio: irStream.ratio, verbose: irStream.verbose === true })
+          : null,
+        guard: Object.freeze({ status: guarded.status, codes: guarded.codes, count: guarded.count }) });
+    } catch (e) {
+      emit(Object.assign({ type: "error" }, companionFailure(e)));
+    }
+    if (!res.writableEnded) { try { res.end(); } catch {} }
+    return;
+  }
+
+  /* ---------- 伙伴态统一闸门 ----------
+     细粒度授权由 companionMode.guardHttp 决定：助手态全放行；伴侣态放行 GET、
+     /api/companion/*（控制面）与 /api/ops（处理器按动作细粒度授权：读动作直接过，
+     写动作需 op:<action> 授权）；其余非 GET 一律 403（fail-closed）。
+     具体写行为是否放开，取决于用户在伴侣控制面显式授予的权限（不落盘）。 */
+  const cmp = companionMode.guardHttp({ method: req.method, path: url.pathname, query: url.searchParams });
+  if (!cmp.ok) {
+    send(res, 403, {
+      ok: false, error: cmp.reason, code: cmp.code,
+      mode: companionMode.getMode(), state: companionMode.getState(), readOnly: true,
+    });
+    return;
+  }
+
   if (req.method === "GET" && (url.pathname === "/" || url.pathname === "/index.html")) {
     const html = await fs.readFile(path.join(HERE, "orb.html"), "utf8");
     res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
@@ -7766,6 +10736,33 @@ async function handle(req, res) {
 
   if (req.method === "GET" && url.pathname === "/api/health") {
     send(res, 200, { ok: true, uptime: process.uptime(), jobs: jobs.size });
+    return;
+  }
+
+  /* 分段延迟只读端点：把「助理态等待过长」变成可量、可归因的数字。
+     ttft = 派发 → 首段输出；total = 派发 → 收尾；warm = 本次派发时预热是否仍在 TTL 内。 */
+  if (req.method === "GET" && url.pathname === "/api/perf") {
+    const now = Date.now();
+    const rows = [...jobs.values()].filter((j) => j && Number(j.startedAt)).map((j) => {
+      const first = PERF_FIRST.get(j.id);
+      const end = Number(j.finishedAt) || now;
+      return {
+        id: j.id, tool: String(j.tool || ""), status: String(j.status || ""),
+        ttftMs: Number.isFinite(first) ? first - j.startedAt : null,
+        totalMs: Math.max(0, end - j.startedAt),
+        warm: !!(cliPrewarmAt && j.startedAt - cliPrewarmAt < PREWARM_TTL_MS),
+      };
+    });
+    const tt = rows.map((r) => r.ttftMs).filter((v) => Number.isFinite(v)).sort((a, b) => a - b);
+    const pct = (p) => tt.length ? tt[Math.min(tt.length - 1, Math.floor(tt.length * p))] : null;
+    send(res, 200, {
+      ok: true, samples: rows.length, withFirstToken: tt.length,
+      ttftP50Ms: pct(0.5), ttftP95Ms: pct(0.95),
+      prewarm: { at: cliPrewarmAt, lastMs: cliPrewarmMs,
+        warmNow: !!(cliPrewarmAt && now - cliPrewarmAt < PREWARM_TTL_MS),
+        ttlMs: PREWARM_TTL_MS, prewarming: cliPrewarming },
+      recent: rows.slice(-12),
+    });
     return;
   }
 
@@ -7801,7 +10798,12 @@ async function handle(req, res) {
    * 用途：用户装完 CLI 后在设置里点「重新检测」，**无需重启 ORB** 就能让后台通道变绿。 */
   if ((req.method === "GET" || req.method === "POST") && url.pathname === "/api/wb-cli") {
     const refresh = req.method === "POST" || url.searchParams.get("refresh") === "1";
-    send(res, 200, { ok: true, cli: cliStatusPayload(await resolveWbCli(refresh)) });
+    /* 用户点「重新检测」= 他刚在终端登录过 / 刚装完，要求重判一次。
+       以前这里只重查 CLI 位置，登录态一个字都不动 —— 于是"我已经登录了，
+       面板还一直说未登录"没法自愈（那状态只有下一次成功调用才翻案）。
+       现在一并复位成 unknown：宁可说"不知道"，也不拿旧结论当事实。 */
+    if (refresh) { wbCliAuth = "unknown"; wbCliAuthAt = 0; }
+    send(res, 200, { ok: true, cli: cliStatusPayload(await resolveWbCli(refresh)), authReset: !!refresh });
     return;
   }
 
@@ -7818,7 +10820,7 @@ async function handle(req, res) {
     const force = url.searchParams.get("refresh") === "1";
     wbModelsPayload(force)
       .then((p) => send(res, 200, p))
-      .catch(() => send(res, 200, { models: WB_MODEL_LIST, source: "static", at: Date.now() }));
+      .catch(() => send(res, 200, { models: WB_STATIC_MODELS, source: "static", at: Date.now(), refreshed: false, reason: "payload-failed" }));
     return;
   }
 
@@ -8771,9 +11773,91 @@ async function handle(req, res) {
 
   /* ============ 阶段一：新增能力的聚合操作入口 ============
    * 面板不做，先给带令牌的 HTTP API；所有动作都是纯逻辑或本地文件，零模型调用。 */
+  /* 伴侣态 /api/ops 细粒度授权：读动作（含 plugin.market.list/open）直接放行；
+     写/副作用动作需用户显式授权 op:<action>（经 /api/companion/grant 下发）。
+     默认未授权任何写行为 → 伴侣态对这些动作返回 companion-needs-grant。 */
+  const COMPANION_READ_OPS = new Set([
+    "status", "router.classify", "router.setMode", "router.stats",
+    "telemetry.snapshot", "events.read",
+    "plugin.market.list", "plugin.market.open", "plugin.ledger.list", "plugin.dryrun",
+    "epoch.stats", "launched.list",
+    "gov.status", "gov.resolve", "gov.route", "gov.evidence.tag", "gov.evidence.admit",
+    "gov.redline", "gov.house", "gov.rules", "gov.site.capabilities", "gov.site.gate",
+    "gov.site.vision", "site.stats", "site.table", "site.lookup", "site.audit",
+    "gov.plan", "gov.host.stats", "gov.seal.review", "gov.seal.context",
+    "gov.verify.stage", "gov.verify.lite", "gov.verify.claim", "gov.channel.read", "gov.channel.cost",
+    "api.channel.status",
+    "policy.kinds", "policy.phases", "policy.state", "policy.propose", "policy.notice",
+    "policy.guard", "policy.rollback", "policy.reject", "policy.stats",
+    "dream.consolidate", "dream.verify", "dream.index", "dream.preload", "dream.stats", "dream.snapshot",
+    "budget.modes", "memory.budget", "memory.stats", "memory.snapshot",
+    "artifact.codes", "artifact.validate", "artifact.stats",
+    /* 2026-11-13 新增的只读 / 安全方向动作。observe 与 execute 不在此列。 */
+    "plugin.hooks.stats", "intent.list", "screen.struct", "audit.export", "ecosystem.export",
+    "ecosystem.import.plan",
+    "desktop.status", "desktop.readiness", "desktop.propose", "desktop.audit",
+    "desktop.cancel", "desktop.yield",
+  ]);
+
+  /* 纯内存、无副作用的状态变更（不写盘 / 不外发 / 不执行工具），伙伴态默认放行。
+     单独列一张表而不是混进 READ_OPS：叫「读」却写内存是自欺。 */
+  const COMPANION_MEMORY_OPS = new Set([
+    "intent.form", "intent.revise", "intent.decide",
+    "plugin.hooks.tick", "plugin.native.run",
+  ]);
+
+  /* 统一 admission 接线（P2）：新增的桌面能力动作必须同时过 companionMode.admit
+     与 capabilityFlow.guard。此前这两者在桥里零调用点，插件 run 成了唯一能绕开
+     能力判定的通道。这里只覆盖新增动作，不动既有 ops 的授权语义。 */
+  const OPS_SINK_MAP = Object.freeze({
+    "desktop.enable": DESKTOP_SINKS.CONTROL,
+    "desktop.execute": DESKTOP_SINKS.CONTROL,
+    "desktop.observe": DESKTOP_SINKS.OBSERVE,
+  });
+
   if (url.pathname === "/api/ops" && req.method === "POST") {
     const b = await readBody(req);
     const a = String(b.action || "");
+    /* #12 导入重放：伙伴态一律拒，且不给「授权后就能开」的错误希望 ——
+       它要写源目录与台账，与零写盘不变量冲突，只能切回助理态。 */
+    if (a === "ecosystem.import" && companionMode.isCompanion()) {
+      send(res, 403, {
+        ok: false, action: a, code: "companion-import-forbidden",
+        error: "导入重放会写源目录与安装台账，伙伴形态零写盘不开放；请切回助理形态执行",
+        needAssistantMode: true, mode: companionMode.getMode(), state: companionMode.getState(),
+      });
+      return;
+    }
+    /* 伴侣态：读动作放行；写动作需 op:<action> 授权（默认拒绝，给出所需授权 token）。 */
+    if (companionMode.isCompanion() && !COMPANION_READ_OPS.has(a) && !COMPANION_MEMORY_OPS.has(a)
+      && !companionMode.has("op:" + a)) {
+      send(res, 403, {
+        ok: false, action: a, code: "companion-needs-grant",
+        error: "伙伴形态默认受限：该动作需要授权 op:" + a + "。可在「伙伴形态 · 授权管理」下放，或切回助理形态",
+        needGrant: "op:" + a, granted: companionMode.grantedList(),
+        mode: companionMode.getMode(), state: companionMode.getState(),
+      });
+      return;
+    }
+    const opsSink = OPS_SINK_MAP[a];
+    if (companionMode.isCompanion() && opsSink) {
+      const admitted = companionMode.admit({ capability: opsSink, authId: "bridge-ops" });
+      if (!admitted.ok) {
+        send(res, 403, {
+          ok: false, action: a, code: admitted.code,
+          error: "伙伴形态默认受限：该动作需要授权 sink:" + opsSink,
+          needGrant: "sink:" + opsSink, granted: companionMode.grantedList(),
+        });
+        return;
+      }
+      const guarded = opsFlow.guard(opsSink,
+        opsFlow.tag({ action: a }, capFlow.TAINT.TRUSTED),
+        { readOnly: companionMode.isReadOnly(), originHash: String(b.ticketId || "") });
+      if (!guarded.ok) {
+        send(res, 403, { ok: false, action: a, code: guarded.code, error: guarded.reason });
+        return;
+      }
+    }
     let out = { ok: true, action: a };
     try {
       /* 带外急停期间：任何可能发网络 / 写盘 / 签发收据的动作一律拒。
@@ -9174,6 +12258,161 @@ async function handle(req, res) {
         }
         case "affect.reset": affectGate.reset(); out.data = { ok: true, stats: affectGate.stats() }; break;
 
+        /* ---------------- 原生插件 / 前瞻意图 / 伙伴态电脑操纵（2026-11-13） ---------------- */
+        case "plugin.hooks.stats": out.data = pluginHooks.snapshot(); break;
+        case "plugin.hooks.tick": hookTick(); out.data = { ok: true, hooks: pluginHooks.snapshot() }; break;
+        case "plugin.native.run": {
+          const id = String(b.id || "");
+          const allow = (pluginHooks.snapshot().allowed || []).includes(id);
+          out.data = allow
+            ? pluginHooks.runOne(id, b.args && typeof b.args === "object" ? b.args : {})
+            : { ok: false, error: "not-allowlisted" };
+          break;
+        }
+        case "intent.list": out.data = pluginHooks.runOne("prospective-intent", { op: "list" }); break;
+        case "intent.form": out.data = pluginHooks.runOne("prospective-intent", { ...b, op: "form" }); break;
+        case "intent.revise": out.data = pluginHooks.runOne("prospective-intent", { ...b, op: "revise" }); break;
+        case "intent.decide": out.data = pluginHooks.runOne("prospective-intent", { ...b, op: "decide" }); break;
+        case "screen.struct": out.data = pluginHooks.runOne("screen-text-struct", { ocrText: String(b.ocrText || "") }); break;
+        case "audit.export": out.data = pluginHooks.runOne("audit-export", {
+          hooks: pluginHooks.snapshot(), ledger: ledgerRead(),
+        }); break;
+        /* #12 整包导出：sections 是只读快照，replayItems 从台账 / 本机源目录读，
+           经 ecosystemReplay 净化后才进包。插件不碰文件系统。 */
+        case "ecosystem.export": {
+          const led = ledgerRead();
+          const recs = (Array.isArray(led.entries) ? led.entries : []).slice(0, ECO_MAX_ITEMS);
+          const replayItems = recs.map((rec) => {
+            const via = String(rec.via || "");
+            const dir = String(rec.dir || "");
+            let src = { ok: false, error: "source-missing" };
+            try {
+              if (via === "dsh") {
+                const p = readPersistedDsh(dir);
+                src = p.ok ? { ok: true, manifest: p.manifest, skillMd: p.skillMd, hasScripts: p.hasScripts }
+                  : { ok: false, error: p.error };
+              } else if (dir) src = readSource(dir);
+            } catch (e) { src = { ok: false, error: String((e && e.message) || e).slice(0, 120) }; }
+            const row = {
+              id: String(rec.id || rec.name || ""), name: String(rec.name || ""), via,
+              sourceHash: String(rec.sourceHash || ""),
+              sourceMissing: src.ok !== true,
+              sourceError: src.ok ? "" : String(src.error || "source-missing"),
+            };
+            if (src.ok) {
+              row.manifest = src.manifest;
+              row.skillMd = String(src.skillMd || "").slice(0, 4000);
+            }
+            return row;
+          });
+          out.data = pluginHooks.runOne("ecosystem-export", {
+            plugins: pluginHost.list().plugins || [],
+            ledger: led,
+            persona: { id: DEFAULT_PERSONA, summaryChars: String(personaSummary(DEFAULT_PERSONA) || "").length },
+            grants: companionMode.grantedList(),
+            hooks: pluginHooks.snapshot(),
+            replayItems,
+          });
+          break;
+        }
+        /* 只读预演：逐条重过 dryRunManifest，产出计划摘要与一次性票，不装任何东西。 */
+        case "ecosystem.import.plan": {
+          const pack = b.pack && typeof b.pack === "object" ? b.pack : null;
+          const r = ecosystemReplay.plan(pack, { approvedBy: String(b.approvedBy || "") });
+          r.policy = {
+            importableInAssistantMode: true, companionModeForbidden: true,
+            grantsRestored: false, approvalsCarried: false,
+          };
+          out.data = r;
+          break;
+        }
+        /* 执行重放：伙伴态在路由层已拒；助理态必须持票，逐条走同一条 installManifest。 */
+        case "ecosystem.import": {
+          if (guardStop()) break;
+          if (companionMode.isCompanion()) {
+            out = { ok: false, action: a, code: "companion-import-forbidden",
+              error: "导入会写源目录与安装台账，伙伴形态零写盘不开放；请切回助理形态",
+              needAssistantMode: true };
+            break;
+          }
+          const ck = ecosystemReplay.consume(String(b.ticketId || ""), String(b.planDigest || ""));
+          if (!ck.ok) { out = { ok: false, action: a, code: ck.code }; break; }
+          const v = verifyPack(b.pack);
+          if (!v.ok || v.digest !== ck.ticket.packDigest) {
+            out = { ok: false, action: a, code: v.ok ? "pack-changed-after-plan" : v.code };
+            break;
+          }
+          const approvedBy = String(b.approvedBy || "");
+          const rows = [];
+          let installed = 0, skipped = 0, rejected = 0;
+          for (const it of v.items) {
+            if (it.sourceMissing || !it.manifest) {
+              skipped++;
+              rows.push({ id: it.id, ok: false, code: "source-missing" });
+              continue;
+            }
+            const label = safeId(String(it.id || it.name || "replay")) || "replay";
+            const suffix = String(it.sourceHash || "").replace(/[^a-zA-Z0-9]/g, "").slice(-10);
+            const root = path.join(PACK_STORE, "replay-" + label + "-" + suffix);
+            try {
+              fsSync.mkdirSync(root, { recursive: true });
+              writeJsonAtomic(path.join(root, "plugin.json"), it.manifest);
+              if (it.skillMd) fsSync.writeFileSync(path.join(root, "SKILL.md"), it.skillMd, "utf8");
+              const res = installManifest(pluginHost,
+                { manifest: it.manifest, skillMd: it.skillMd, hasScripts: false },
+                { sourceHash: it.sourceHash, epoch: epochOf(), approvedBy });
+              if (res.ok) {
+                installed++;
+                /* 落到本机源目录并登记台账，重启后 restoreInstalledPlugins 能按同一条闸门装回。 */
+                ledgerRecord({ name: it.name || it.id, dir: root, sourceHash: it.sourceHash,
+                  approvedBy, via: "import", id: it.id });
+                rows.push({ id: it.id, ok: true, dir: root });
+              } else {
+                rejected++;
+                const bad = (res.plugins || []).find((p) => !p.ok);
+                rows.push({ id: it.id, ok: false, code: String((bad && bad.code) || "install-failed") });
+              }
+            } catch (e) {
+              rejected++;
+              rows.push({ id: it.id, ok: false, code: "import-threw", error: String((e && e.message) || e).slice(0, 120) });
+            }
+          }
+          const rec = ecosystemReplay.receipt("import", {
+            packDigest: v.digest, planDigest: ck.ticket.planDigest,
+            installed, skipped, rejected, reason: "assistant-mode-replay",
+          });
+          out.data = {
+            ok: true, format: "orb-import-result-v1", rows,
+            counts: { total: v.items.length, installed, skipped, rejected },
+            receipt: rec, grantsRestored: false, personaApplied: false,
+            note: "逐项重过 installManifest 闸门；旧审批与授权均未继承",
+          };
+          break;
+        }
+
+        case "desktop.status": out.data = desktopAgent.status(); break;
+        case "desktop.readiness": out.data = await desktopAgent.readiness(Boolean(b.force)); break;
+        case "desktop.enable": {
+          if (guardStop()) break;
+          out.data = await desktopAgent.setEnabled(Boolean(b.on));
+          break;
+        }
+        /* /api/ops 的 action 是动作名，桌面动作对象另用 desktopAction，避免字段撞车。 */
+        case "desktop.propose": out.data = desktopAgent.propose(b.desktopAction || {}); break;
+        case "desktop.observe": {
+          if (guardStop()) break;
+          out.data = await desktopAgent.observe(b.desktopAction || {});
+          break;
+        }
+        case "desktop.execute": {
+          if (guardStop()) break;
+          out.data = await desktopAgent.execute(b.desktopAction || {}, { ticketId: String(b.ticketId || "") });
+          break;
+        }
+        case "desktop.cancel": out.data = desktopAgent.cancel(String(b.reason || "user-cancel")); break;
+        case "desktop.yield": out.data = desktopAgent.yieldByUser(String(b.reason || "user-took-control")); break;
+        case "desktop.audit": out.data = desktopAgent.audit(Number(b.limit) || 50); break;
+
         /* ---------------- 插件底座 ---------------- */
         case "plugin.list": {
           const hostPlugins = (pluginHost.list().plugins || []);
@@ -9186,7 +12425,12 @@ async function handle(req, res) {
           out.data = { ok: true, plugins, stats: pluginHost.stats(), restore: pluginRestore };
           break;
         }
-        case "plugin.run": out.data = await pluginHost.run(String(b.id || ""), b.args || {}); break;
+        /* P2：急停期间插件也不能跑。此前这一支连 guardStop() 都没有。 */
+        case "plugin.run": {
+          if (guardStop()) break;
+          out.data = await pluginHost.run(String(b.id || ""), b.args || {});
+          break;
+        }
         case "plugin.register": {
           const r = pluginHost.register(b.plugin || {});
           /* 只接受纯函数插件：桥不会把 run 序列化给别的进程，也不落盘。 */
@@ -9244,7 +12488,7 @@ async function handle(req, res) {
 
         /* ---------------- 本机插件市场（只读索引 + 一键安装） ---------------- */
         case "plugin.market.list": {
-          const idx = marketIndex(Boolean(b.refresh));
+          const idx = await marketIndexLive(Boolean(b.refresh));
           const r = searchMarket(idx.plugins, {
             q: String(b.q || ""),
             marketplace: String(b.marketplace || ""),
@@ -9269,7 +12513,32 @@ async function handle(req, res) {
         }
         case "plugin.market.install": {
           if (guardStop()) break;
-          out.data = installFromMarket(b);
+          const name = String(b.name || "");
+          const mkt = String(b.marketplace || "");
+          const entry = findMarketEntry(name, mkt);
+          /* DSH 生态：实时目录条目没有本地 dir，但带 repo/npm/tarball 来源线索，
+             路由到 dshAdapter 拉包→转译→过现有闸门安装；其余仍走本机市场安装。 */
+          if (entry && entry.ecosystem === "dsh" && !entry.hasSource) {
+            const live = await marketIndexLive();
+            const dshEntry = live.plugins.find((p) => p.name === name && (!mkt || p.marketplace === mkt))
+              || entry;
+            const persistDir = path.join(DATA_DIR, "dsh-store", safeId(name));
+            out.data = await installDshPlugin(pluginHost, dshEntry, {
+              approvedBy: String(b.approvedBy || ""), epoch: epochOf(), persistDir,
+            });
+            /* 装成功才写台账：重启由 restoreInstalledPlugins 按 via:dsh 读回同一份
+               翻译产物，走同一个 installManifest + 闸门（不新开摄入通道）。 */
+            if (out.data && out.data.ok) {
+              ledgerRecord({
+                name: out.data.name || name, dir: persistDir, sourceHash: out.data.sourceHash,
+                approvedBy: String(b.approvedBy || ""), via: "dsh",
+                marketplace: out.data.marketplace || "dsh-market",
+                id: (out.data.plugins && out.data.plugins[0] && out.data.plugins[0].id) || "",
+              });
+            }
+          } else {
+            out.data = installFromMarket(b);
+          }
           break;
         }
         case "plugin.market.open": {
@@ -10293,6 +13562,18 @@ async function handle(req, res) {
     return;
   }
 
+  /* 后台 Agent 问用户问题的答案回传：面板把用户在选择题卡片上选的 label（或自由文本字符串）交回来。 */
+  if (req.method === "POST" && url.pathname === "/api/wb-ask-answer") {
+    try {
+      const body = await readBody(req);
+      const ok = settleWbAsk(body && body.id, (body && body.answer) ?? null);
+      send(res, 200, { ok });
+    } catch (err) {
+      send(res, 200, { ok: false, error: String(err?.message ?? err) });
+    }
+    return;
+  }
+
   if (url.pathname === "/api/danger") {
     try {
       if (req.method === "POST") {
@@ -10787,7 +14068,24 @@ async function handle(req, res) {
     if (body.action === "acquire") { send(res, 200, guiLock.acquire({ owner: body.owner, ttlMs: body.ttlMs, epoch: STOP.epoch, meta: body.meta })); return; }
     if (body.action === "renew") { send(res, 200, guiLock.renew(body.token, body.ttlMs)); return; }
     if (body.action === "release") { send(res, 200, guiLock.release(body.token, body.reason)); return; }
-    if (body.action === "yield") { send(res, 200, guiLock.yieldByUser(body.reason || "user-input")); return; }
+    if (body.action === "yield") {
+      const y = guiLock.yieldByUser(body.reason || "user-input");
+      /* PART B.3 ②：用户物理输入无条件让路 —— 映射到伙伴 FREEZE（碰鼠标即停）。
+         只有伙伴态才冻结；助理态的鼠标让路不牵连伙伴。 */
+      let companionFrozen = false;
+      try {
+        const dir = directiveOnUserInput();
+        if (dir.freeze
+            && typeof companionMode.getMode === 'function'
+            && companionMode.getMode() === COMPANION_MODE.COMPANION
+            && companionMode.getState() !== COMPANION_STATE.FREEZE) {
+          companionMode.freeze();
+          companionFrozen = true;
+        }
+      } catch {}
+      send(res, 200, { ...y, companionFrozen });
+      return;
+    }
     if (body.action === "force") { send(res, 200, guiLock.forceRelease(body.reason)); return; }
     send(res, 400, { ok: false, error: "action 只能是 acquire / renew / release / yield / force", current: st });
     return;
@@ -11026,14 +14324,7 @@ async function handle(req, res) {
     return;
   }
 
-  if (req.method === "POST" && url.pathname === "/api/wb-prewarm") {
-    /* 面板唤出 / 输入框聚焦时按需预热：把 CLI 那 2.5 秒启动成本挪到用户打字期间。
-       带 3 分钟 TTL，重复调用是空操作。 */
-    const warm = !!(cliPrewarmAt && Date.now() - cliPrewarmAt < PREWARM_TTL_MS);
-    prewarmCli(false);
-    send(res, 200, { ok: true, warm, at: cliPrewarmAt });
-    return;
-  }
+  /* /api/wb-prewarm 已上移到伙伴形态控制面（只读闸门之前），见 handle() 前半段。 */
 
   if (req.method === "POST" && url.pathname === "/api/wb-daemon") {
     const { enabled, waitMs } = await readBody(req);
@@ -11204,6 +14495,9 @@ async function handle(req, res) {
       effective: eff,
       fellBack: !!(eff && eff.fellBack),
       note: eff && eff.reason ? String(eff.reason) : "",
+      /* 引擎：sensevoice（首选，一次前向出文字+情绪）/ whisper（兜底，只有文字）。
+         面板切换成功提示要据此决定"设备/精度"要不要写进说明（SenseVoice 固定 CPU/int8，忽略该选项）。 */
+      engine: (h && h.engine) || (asrSenseVoiceReady() ? "sensevoice" : "whisper"),
     });
     return;
   }
@@ -11453,19 +14747,27 @@ process.on("SIGTERM", shutdown);
 // 但这条规则有个副作用：第二个实例启动时会先把**新**令牌写进文件，然后才发现
 // 端口被旧实例占着 —— 主进程于是拿着新令牌去问旧实例，全线 401，而旧实例的
 // 令牌从此没人知道。所以写之前先探测：上一个实例还活着就什么都不写、直接退出。
-function existingBridgeAlive() {
+async function existingBridgeAlive() {
+  let j;
   try {
-    const j = JSON.parse(fsSync.readFileSync(TOKEN_FILE, "utf8"));
-    const pid = Number(j && j.pid);
-    if (!pid || pid === process.pid) return false;
-    try { process.kill(pid, 0); } catch { return false; }   // 信号 0：只探测存在性，不发信号
-    /* pid 存在还不够：pid 会被系统复用，一个"恰好拿到旧 pid"的无关进程会让我
-       们误判桥还活着而退出 —— 那结果是整个控制台无桥可用。所以再比对端口：
-       记录的端口不是当前这个，就说明那份令牌不是同一套配置留下的。 */
-    return Number(j.port) === PORT;
+    j = JSON.parse(fsSync.readFileSync(TOKEN_FILE, "utf8"));
+  } catch { return false; }
+  const pid = Number(j && j.pid);
+  if (!pid || pid === process.pid) return false;
+  try { process.kill(pid, 0); } catch { return false; }   // 信号 0：只探测存在性，不发信号
+  if (Number(j.port) !== PORT) return false;
+  /* 2026-11-10 事故：pid 会被系统复用。那份 .bridge.json 里的 pid 早已变成
+     WorkBuddy.exe 的 sidecar，`kill(pid,0)` 照样成功、端口也一致，于是新桥判定
+     「已有实例在跑」主动退出 —— 端口根本没人监听，整个控制台前后台功能全失效。
+     硬证据只有一个：**本机端口真的有人在应答**。无应答 = 令牌文件陈旧，本进程
+     应当接管并写新令牌。保守口径：端口一旦有应答就认为有主、不覆盖令牌，避免
+     把真在跑的旧实例令牌冲掉（主进程会拿新令牌问旧实例，全线 401）。 */
+  try {
+    await fetch(`http://127.0.0.1:${PORT}/api/health`, { signal: AbortSignal.timeout(1500) });
+    return true;
   } catch { return false; }
 }
-if (existingBridgeAlive()) {
+if (await existingBridgeAlive()) {
   console.error(`已有 bridge 实例在跑（见 ${TOKEN_FILE}）：本进程退出，避免覆盖它的令牌`);
   process.exit(0);
 }

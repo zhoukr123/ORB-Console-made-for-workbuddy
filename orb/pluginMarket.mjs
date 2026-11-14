@@ -23,6 +23,47 @@ const MARKET_CANDS = [
   "marketplace.json",
   ".claude-plugin/marketplace.json",
 ];
+
+/* DeepSeek Harness 插件市场：与 WorkBuddy 市场不同源、不同安装机制。
+ * 它本身也是 DSH 的一个插件（dsh-market 等），运行时要靠 dsh CLI 拉取，本地没有 marketplace.json；
+ * 这里只把它们作为“市场源”列出来（ecosystem:dsh，remote:true，count 0），
+ * 让插件市场页同时覆盖 WorkBuddy 与 DSH 两个生态，不伪造收录条目。
+ * 联网拉取逻辑由前端/DSH CLI 负责，本模块只读、不实装。 */
+export const DSH_MARKETPLACES = [
+  {
+    name: "dsh-market",
+    description: "DeepSeek Harness 官方精选市场（awesome-dsh-plugin，1550+ 插件）。安装：dsh plugin --profile web add dshmarket",
+    type: "dsh",
+    ecosystem: "dsh",
+    remote: true,
+    homepage: "https://github.com/dsh-market/dsh-market",
+  },
+  {
+    name: "dsh-plugin-hub",
+    description: "DSH 社区插件中心（dsh-plugin.org，20000+ 插件）",
+    type: "dsh",
+    ecosystem: "dsh",
+    remote: true,
+    homepage: "https://dsh-plugin.org",
+  },
+  {
+    name: "deepseek-harness-market",
+    description: "DeepSeek Harness Market（dshpluginhub.ai，4400+ 插件）",
+    type: "dsh",
+    ecosystem: "dsh",
+    remote: true,
+    homepage: "https://dshpluginhub.ai",
+  },
+];
+
+/** 读取可选的 DSH 市场覆盖文件（与 known_marketplaces.json 同目录），覆盖/补充内置种子。
+ *  用户可把自己搭好的 DSH 本地市场索引目录填进 installLocation，扫描时会并上真实收录。 */
+function readDshKnown(root) {
+  const p = path.join(root, "known_dsh_marketplaces.json");
+  const j = readJson(p);
+  if (j && typeof j === "object") return j;
+  return null;
+}
 export const MANIFEST_CANDS = [
   "plugin.json",
   ".codebuddy-plugin/plugin.json",
@@ -118,6 +159,7 @@ export function scanMarket(opts = {}) {
       description: String(m.description || ""),
       dir,
       type: String(m.type || ""),
+      ecosystem: "wb",
       isBuiltIn: Boolean(m.isBuiltIn),
       lastUpdated: String(m.lastUpdated || ""),
       count: 0,
@@ -144,7 +186,150 @@ export function scanMarket(opts = {}) {
     }
   }
 
+  /* 覆盖 DSH 生态市场源（与 WorkBuddy 市场并列）。remote 市场本地无 marketplace.json，
+     仍作为市场条目列出（count 0），不伪造收录；若用户填了本地 installLocation 则并上真实收录。 */
+  const dshKnown = readDshKnown(root) || {};
+  const dshSeed = Object.assign({}, ...DSH_MARKETPLACES.map((x) => ({ [x.name]: x })));
+  const dshAll = Object.assign({}, dshSeed, dshKnown);   // 覆盖文件优先于内置种子
+  for (const [name, m] of Object.entries(dshAll)) {
+    if (!m || typeof m !== "object") continue;
+    const dir = m.installLocation || "";
+    const meta = {
+      name,
+      description: String(m.description || (DSH_MARKETPLACES.find((x) => x.name === name) || {}).description || ""),
+      dir,
+      type: "dsh",
+      ecosystem: "dsh",
+      isBuiltIn: false,
+      remote: Boolean(m.remote) || !dir,
+      lastUpdated: String(m.lastUpdated || ""),
+      count: 0,
+      ok: false,
+    };
+    marketplaces.push(meta);
+    if (!dir) { warnings.push(`DSH 市场 ${name} 为远程源（无本地索引），仅列出、不计入收录`); continue; }
+    const mktFile = MARKET_CANDS.map((c) => path.join(dir, c)).find(exists);
+    if (!mktFile) { warnings.push(`DSH 市场 ${name} 无 marketplace.json（已跳过收录）`); continue; }
+    const j = readJson(mktFile);
+    if (!j || !Array.isArray(j.plugins)) { warnings.push(`DSH 市场 ${name} 清单不可解析（已跳过）`); continue; }
+    meta.ok = true;
+    meta.description = String(j.description || meta.description || "");
+    for (const p of j.plugins) { const e = normalizeEntry(p, meta); if (!e) continue; plugins.push(e); meta.count++; }
+  }
+
   return { ok: true, root, marketplaces, plugins, warnings, scannedAt: Date.now() };
+}
+
+/* ------------------------------------------------------------------ *
+ * DeepSeek Harness 实时目录（联网拉取 awesome-dsh-plugin 公开索引）
+ * 拉来的只是目录元数据（名字/数量/来源），让 DSH 市场列表变真实；
+ * 真实安装由 dshAdapter.mjs 负责（拉包→转译→过现有闸门）。
+ * 离线 / 超时 / 解析失败 → 优雅降级：返回 ok:false，调用方保持 count:0。
+ * ------------------------------------------------------------------ */
+
+const DSH_CATALOG_URLS = [
+  "https://cdn.jsdelivr.net/npm/dsh-plugin-catalog/index.json",
+  "https://awesome-dsh-plugin.com/index.json",
+  "https://dshmarket.com/index.json",
+];
+
+function normalizeDshCatalogEntry(j) {
+  if (!j || typeof j !== "object") return null;
+  const name = String(j.name || j.id || j.title || "").trim();
+  if (!name) return null;
+  return {
+    name,
+    id: safeId(name),
+    version: String(j.version || ""),
+    description: String(j.description || j.description_zh || j.description_en || ""),
+    category: String(j.category || ""),
+    author: authorName(j.author),
+    homepage: String(j.homepage || j.repository || j.url || ""),
+    license: String(j.license || ""),
+    marketplace: "dsh-market",
+    marketplaceDesc: "DeepSeek Harness 官方精选市场（awesome-dsh-plugin，实时拉取）",
+    dir: "",
+    hasSource: false,
+    ecosystem: "dsh",
+    remote: true,
+    liveCatalog: true,
+    // 安装适配层用：来源解析线索（只收精选注册表来源，其余拒绝）
+    repo: String(j.repository || j.repo || j.github || ""),
+    npm: String(j.npm || j.package || ""),
+    tarball: String(j.tarball || j.download || j.dist_url || ""),
+    ref: String(j.ref || j.tag || ""),
+  };
+}
+
+function normalizeDshCatalog(j) {
+  let arr = null;
+  if (Array.isArray(j)) arr = j;
+  else if (j && Array.isArray(j.plugins)) arr = j.plugins;
+  else if (j && Array.isArray(j.index)) arr = j.index;
+  else if (j && Array.isArray(j.items)) arr = j.items;
+  if (!arr) return [];
+  const out = [];
+  for (const p of arr) {
+    const e = normalizeDshCatalogEntry(p);
+    if (e) out.push(e);
+  }
+  return out;
+}
+
+/** 联网拉 DSH 目录；可注入 fetchImpl（测试用）。
+ *  多个镜像**并行**尝试（Promise.any），最坏只等一次超时，不会叠加成 N×超时；全失败优雅降级。 */
+export async function fetchDshCatalog({ fetchImpl, timeoutMs = 5000 } = {}) {
+  const doFetch = fetchImpl || (typeof fetch !== "undefined" ? fetch : null);
+  if (!doFetch) return { ok: false, error: "no-fetch", entries: [] };
+  const attempts = DSH_CATALOG_URLS.map(async (url) => {
+    const ctrl = new AbortController();
+    const t = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+      const res = await doFetch(url, { signal: ctrl.signal });
+      if (!res || !res.ok) throw new Error("HTTP " + (res && res.status));
+      const j = await res.json();
+      const entries = normalizeDshCatalog(j);
+      if (!entries.length) throw new Error("empty-or-unknown-shape");
+      return { ok: true, url, entries, byMarket: { "dsh-market": entries.length } };
+    } finally { clearTimeout(t); }
+  });
+  try {
+    return await Promise.any(attempts);
+  } catch (e) {
+    const errs = Array.isArray(e && e.errors) ? e.errors.map((x) => String((x && x.message) || x)) : [];
+    return { ok: false, error: errs.join("; ") || "all-failed", entries: [] };
+  }
+}
+
+/** 把实时拉来的 DSH 目录合并进扫描结果：补真实数量，追加可搜索条目（hasSource:false，
+ *  仍装不了，由 dshAdapter 负责安装）。返回同一 idx 对象（就地更新）。 */
+export function mergeDshCatalog(idx, dsh) {
+  if (!idx || !dsh || !dsh.ok || !Array.isArray(dsh.entries) || !dsh.entries.length) return idx;
+  const seen = new Set((idx.plugins || []).map((p) => p.key));
+  let added = 0;
+  for (const e of dsh.entries) {
+    if (seen.has(e.key)) continue;
+    idx.plugins.push(e);
+    seen.add(e.key);
+    added++;
+  }
+  const target = (idx.marketplaces || []).find((m) => m.name === "dsh-market");
+  if (target) {
+    target.count = (target.count || 0) + added;
+    target.ok = true;
+    target.liveCatalog = true;
+    target.remote = true;
+    target.description = "DeepSeek Harness 官方精选市场（awesome-dsh-plugin，实时拉取 " + added + " 条）";
+  } else {
+    idx.marketplaces.push({
+      name: "dsh-market", description: "DeepSeek Harness 实时目录", dir: "", type: "dsh",
+      ecosystem: "dsh", isBuiltIn: false, remote: true, count: added, ok: true, liveCatalog: true,
+    });
+  }
+  if (Array.isArray(idx.warnings)) {
+    idx.warnings = idx.warnings.filter((w) => !/^DSH 市场 dsh-market 为远程源/.test(w));
+  }
+  return idx;
 }
 
 /* ------------------------------------------------------------------ *

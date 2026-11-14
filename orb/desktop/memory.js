@@ -20,11 +20,19 @@
  *
  * 注入点：panel 的 runBack() 派发后台任务前，调 window.orb.memoryRecall(text)
  * 把召回的「长期记忆块」拼进 task 文本，让底层 AI 这次派发带上历史上下文。
+ *
+ * 方案 B（2026-11-11）：七层分层不变，只升级内部两件事——
+ *   ① 时态边：每行带 valid_from / valid_to / tx_time / fact_key / superseded_by，
+ *      同 fact_key 的新版本会给旧行封口并标 superseded，历史版本保留可 asOf() 回溯；
+ *      删除写墓碑，备份恢复不复活。绝不把过时设定当成「现在还成立」。
+ *   ② 混合召回：BM25 + 字符 tf 余弦 + RRF + 新鲜度，换个说法也能找到；
+ *      时态有效性在候选池就过滤，不先捞全量历史再在应用层丢。
+ *  纯 JS 零依赖；v1 老库自动迁移；opts.legacy 可回退原检索。
  */
 
 const fs = require("node:fs");
 const path = require("node:path");
-const { randomUUID } = require("node:crypto");
+const { randomUUID, createHash } = require("node:crypto");
 
 /* ============== 数据模型 ============== */
 
@@ -48,6 +56,43 @@ const PROJECT_SUBCATEGORIES = ["overview", "structure", "decisions", "quotes", "
 function newId(now = Date.now()) {
   const t = now.toString(36).padStart(9, "0");
   return t + "-" + randomUUID().replace(/-/g, "").slice(0, 26);
+}
+
+/* ============== 时态边（方案 B，纯 JS）============== */
+
+const digestOf = (s) => createHash("sha256").update(String(s)).digest("hex").slice(0, 16);
+
+/** v1 老库迁移：补齐时态字段，不改动任何既有业务字段。幂等。 */
+function normalizeRow(r, fallbackNow) {
+  if (!r || typeof r !== "object") return r;
+  const created = Number(r.created_at) || fallbackNow;
+  const updated = Number(r.updated_at) || created;
+  if (!Number.isFinite(Number(r.valid_from))) r.valid_from = created;
+  if (r.valid_to === undefined) r.valid_to = null;
+  if (!Number.isFinite(Number(r.tx_time))) r.tx_time = updated;
+  if (r.fact_key === undefined) r.fact_key = null;
+  if (r.superseded_by === undefined) r.superseded_by = null;
+  if (r.tombstone === undefined) r.tombstone = false;
+  return r;
+}
+
+/** 「当前仍然成立」：活跃 + 在有效期内 + 已写入日志。召回池的唯一入口。 */
+function isCurrent(r, at = Date.now()) {
+  if (!r || r.tombstone === true || r.status !== "active") return false;
+  const from = Number(r.valid_from || r.created_at || 0);
+  const to = (r.valid_to === null || r.valid_to === undefined) ? Infinity : Number(r.valid_to);
+  const tx = Number(r.tx_time || r.updated_at || 0);
+  return from <= at && to > at && tx <= at;
+}
+
+/** 双时态有效性：截至 at，业务上有效且当时已经写入。superseded 行在其区间内仍算有效。 */
+function isValidAt(r, at, includeArchived = false) {
+  if (!r || r.tombstone === true || r.status === "deleted") return false;
+  if (!includeArchived && r.status === "archived") return false;
+  const from = Number(r.valid_from || r.created_at || 0);
+  const to = (r.valid_to === null || r.valid_to === undefined) ? Infinity : Number(r.valid_to);
+  const tx = Number(r.tx_time || r.updated_at || 0);
+  return from <= at && to > at && tx <= at;
 }
 
 /* ============== 分词与检索（移植自 meow bm25.ts，纯 JS 零依赖）============== */
@@ -270,7 +315,7 @@ function projectCovers(field, name) {
 /* ============== 存储层（JSON 文件 + 进程内索引 + 防抖落盘）============== */
 
 let ctx = { dataRoot: "", getState: () => ({}), setState: () => {}, log: () => {} };
-const store = { rows: emptyRows(), dir: "", file: "", timer: null };
+const store = { rows: emptyRows(), tombstones: [], dir: "", file: "", timer: null };
 
 function emptyRows() {
   return { soul: [], user: [], project: [], fact: [], lesson: [], topic: [], rules: [] };
@@ -285,7 +330,7 @@ function autoKeywords(entry) {
 
 function load() {
   try {
-    if (!store.file || !fs.existsSync(store.file)) { store.rows = emptyRows(); return; }
+    if (!store.file || !fs.existsSync(store.file)) { store.rows = emptyRows(); store.tombstones = []; return; }
     const raw = fs.readFileSync(store.file, "utf8");
     const data = JSON.parse(raw);
     const rows = emptyRows();
@@ -294,12 +339,20 @@ function load() {
         if (Array.isArray(data.rows[lv])) rows[lv] = data.rows[lv];
       }
     }
+    /* 墓碑先于行生效：备份 / 旧快照恢复时，已删除条目不会复活。 */
+    store.tombstones = (data && Array.isArray(data.tombstones)) ? data.tombstones.slice(-5000) : [];
+    const dead = new Set(store.tombstones.map((t) => t && t.id));
+    const now = Date.now();
+    for (const lv of LEVELS) {
+      rows[lv] = rows[lv].filter((r) => r && !dead.has(r.id)).map((r) => normalizeRow(r, now));
+    }
     store.rows = rows;
-    note("load:", count(), "条记忆");
+    note("load:", count(), "条记忆，墓碑", store.tombstones.length, "条");
   } catch (e) {
     // 文件损坏 / 解析失败：宁可开空库也不让主进程崩
     note("load 失败，开空库:", (e && e.message) || String(e));
     store.rows = emptyRows();
+    store.tombstones = [];
   }
 }
 
@@ -309,7 +362,7 @@ function flush() {
   try {
     fs.mkdirSync(store.dir, { recursive: true });
     const tmp = store.file + ".tmp";
-    fs.writeFileSync(tmp, JSON.stringify({ version: 1, rows: store.rows }, null, 0));
+    fs.writeFileSync(tmp, JSON.stringify({ version: 2, rows: store.rows, tombstones: store.tombstones }, null, 0));
     fs.renameSync(tmp, store.file); // 原子替换，避免写到一半崩成半个 JSON
   } catch (e) {
     note("flush 失败:", (e && e.message) || String(e));
@@ -333,8 +386,28 @@ function insert(entry) {
   if (!entry || !LEVELS.includes(entry.level)) throw new Error("invalid level");
   if (!entry.content || !String(entry.content).trim()) throw new Error("content 不能为空");
   const now = Date.now();
+  const id = entry.id || newId(now);
+  const validFrom = Number.isFinite(Number(entry.valid_from)) ? Number(entry.valid_from) : now;
+
+  /* 版本取代：给了 supersedes 就沿用它的业务键；否则同 fact_key 的当前版本自动封口。
+     旧行只封口、不删除 —— 历史版本链可 asOf() 回溯，不进活跃集合 / 预算 / 召回。 */
+  let factKey = entry.fact_key ? String(entry.fact_key).slice(0, 120) : null;
+  const target = entry.supersedes ? findById(entry.supersedes) : null;
+  if (target && !factKey) factKey = target.row.fact_key || ("row:" + target.row.id);
+  let sealed = 0;
+  for (const r of store.rows[entry.level]) {
+    if (r.status !== "active" || (r.valid_to !== null && r.valid_to !== undefined)) continue;
+    const hit = target ? r.id === target.row.id : (!!factKey && r.fact_key === factKey);
+    if (!hit) continue;
+    r.valid_to = validFrom;
+    r.superseded_by = id;
+    r.status = "superseded";
+    sealed += 1;
+  }
+  if (sealed) note("supersede: 封口", sealed, "条旧版本");
+
   const row = {
-    id: entry.id || newId(now),
+    id,
     level: entry.level,
     title: entry.title ?? null,
     content: String(entry.content),
@@ -350,6 +423,14 @@ function insert(entry) {
     created_at: entry.created_at ?? now,
     updated_at: entry.updated_at ?? now,
     last_accessed_at: null,
+    /* 时态边：valid_* 是业务生效区间，tx_time 是写入日志时刻（双时态）。 */
+    fact_key: factKey,
+    valid_from: validFrom,
+    valid_to: null,
+    /* tx_time 允许显式给出，供导入历史数据时还原「当时已知」的日志时刻。 */
+    tx_time: Number.isFinite(Number(entry.tx_time)) ? Number(entry.tx_time) : now,
+    superseded_by: null,
+    tombstone: false,
   };
   store.rows[entry.level].push(row);
   markDirty();
@@ -378,15 +459,28 @@ function update(id, patch) {
   if (patch.subcategory !== undefined && level === "project") row.subcategory = patch.subcategory;
   if (patch.goal !== undefined && level === "topic") row.goal = patch.goal;
   if (patch.corrected !== undefined && level === "lesson") row.corrected = Number(patch.corrected) || 0;
-  row.updated_at = Date.now();
+  const now = Date.now();
+  row.updated_at = now;
+  row.tx_time = now;
   markDirty();
   return true;
 }
 
 function remove(id) {
+  /* 物理删除语义保持不变（UI 与 memory-wiring-smoke 都依赖「删了就查不到」）；
+     额外写一条墓碑，load() 时先把墓碑里的 id 剔除 —— 备份 / 旧快照恢复不复活。 */
   for (const lv of LEVELS) {
     const i = store.rows[lv].findIndex((x) => x.id === id);
-    if (i >= 0) { store.rows[lv].splice(i, 1); markDirty(); return true; }
+    if (i >= 0) {
+      const [row] = store.rows[lv].splice(i, 1);
+      store.tombstones.push({
+        id: row.id, level: lv, at: Date.now(),
+        digest: digestOf(row.id + ":" + String(row.content || "")),
+      });
+      if (store.tombstones.length > 5000) store.tombstones.shift();
+      markDirty();
+      return true;
+    }
   }
   return false;
 }
@@ -407,24 +501,28 @@ function getAll() {
 
 /** 只给活跃条目（已归档的压缩源不进 UI、不进去重池）。 */
 function getAllActive() {
+  const at = Date.now();
   const out = {};
-  for (const lv of LEVELS) out[lv] = store.rows[lv].filter((r) => r.status === "active");
+  for (const lv of LEVELS) out[lv] = store.rows[lv].filter((r) => isCurrent(r, at));
   return out;
 }
 
 /* stats 里 total/每层条数一律只数 active：归档条目还留在文件里可回溯，
    但不应算进「记忆库还有多少条」，否则压缩完数字不变、用户会以为没生效。 */
 function stats() {
-  const out = { levels: {}, archived: 0 };
+  const out = { levels: {}, archived: 0, superseded: 0, tombstones: store.tombstones.length };
   let total = 0;
   let chars = 0;
   for (const lv of LEVELS) {
     const rows = store.rows[lv];
     const act = rows.filter((r) => r.status === "active");
+    const arch = rows.filter((r) => r.status === "archived").length;
+    const sup = rows.filter((r) => r.status === "superseded").length;
     const ch = act.reduce((s, r) => s + String(r.content || "").length, 0);
     out[lv] = act.length;
-    out.levels[lv] = { count: act.length, chars: ch, archived: rows.length - act.length };
-    out.archived += rows.length - act.length;
+    out.levels[lv] = { count: act.length, chars: ch, archived: arch, superseded: sup };
+    out.archived += arch;
+    out.superseded += sup;
     total += act.length;
     chars += ch;
   }
@@ -514,6 +612,109 @@ function pruneArchived(maxAgeMs = 90 * 86_400_000) {
  *   - fact/lesson/topic 按任务文本关键词命中 topK（全局 + 当前 project 锚定）
  * 空库或 query 为空返回 ''（调用方据此决定是否拼接）。
  */
+/* ============== 方案 B：版本链 API + 混合召回 ============== */
+
+/** 双时态快照：截至 at，业务上有效且当时已写入的条目（分层返回）。 */
+function asOf(ts, opts = {}) {
+  const at = Number.isFinite(Number(ts)) ? Number(ts) : Date.now();
+  const includeArchived = opts.includeArchived === true;
+  const out = {};
+  for (const lv of LEVELS) {
+    out[lv] = store.rows[lv].filter((r) => isValidAt(r, at, includeArchived)).slice();
+  }
+  return out;
+}
+
+/** 同一业务键的完整版本链（含已封口的旧版本），按 valid_from 升序。 */
+function historyOf(factKey) {
+  const key = String(factKey || "");
+  if (!key) return [];
+  const out = [];
+  for (const lv of LEVELS) {
+    for (const r of store.rows[lv]) if (r.fact_key === key) out.push(r);
+  }
+  return out.sort((a, b) => Number(a.valid_from || 0) - Number(b.valid_from || 0));
+}
+
+/** 当前仍生效的那个版本；没有就返回 null。 */
+function currentOf(factKey) {
+  const at = Date.now();
+  const all = historyOf(factKey);
+  for (let i = all.length - 1; i >= 0; i--) if (isCurrent(all[i], at)) return all[i];
+  return null;
+}
+
+/** 显式生成新版本：以旧行为模板封口旧行，返回新行。 */
+function supersede(id, patch = {}) {
+  const found = findById(id);
+  if (!found) return null;
+  const { row } = found;
+  return insert({
+    level: row.level,
+    title: patch.title !== undefined ? patch.title : row.title,
+    content: patch.content !== undefined ? String(patch.content) : row.content,
+    importance: patch.importance !== undefined ? patch.importance : row.importance,
+    keywords: patch.keywords,
+    project: row.project, subcategory: row.subcategory, goal: row.goal,
+    source: patch.source || "supersede",
+    fact_key: row.fact_key || ("row:" + row.id),
+    supersedes: row.id,
+  });
+}
+
+function tombstones() { return store.tombstones.slice(); }
+
+/**
+ * 混合召回：BM25 + 字符 tf 余弦 + 关键词命中，三路 RRF 融合，再叠加小幅新鲜度。
+ * 纯 JS 零模型调用；候选池先用 isCurrent() 下推过滤时态有效性，不让旧版本参与排名。
+ */
+function hybridRecall(query, docsIn, opts = {}) {
+  const docs = Array.isArray(docsIn) ? docsIn
+    : (docsIn && typeof docsIn === "object" ? Object.values(docsIn).flat() : []);
+  const k = opts.k ?? 5;
+  const now = Number.isFinite(Number(opts.now)) ? Number(opts.now) : Date.now();
+  const q = String(query || "").trim();
+  if (!q || !docs.length) return [];
+  const pool = docs.filter((d) => isCurrent(d, now));
+  if (!pool.length) return [];
+
+  const qVec = tfVector(tokenize(q));
+  const vec = pool.map((d) => ({ id: d.id, s: cosine(qVec, tfVector(tokenize(docText(d)))) }))
+    .filter((v) => v.s > 0).sort((a, b) => b.s - a.s);
+  const bm = search(q, pool, { k: pool.length, now: null });
+  const kw = keywordHitScore(q, pool, { k: pool.length, now });
+
+  const RRF_K = 60;
+  const score = new Map();
+  const acc = (list, weight) => {
+    for (let i = 0; i < list.length; i++) {
+      const id = list[i].id;
+      if (!id) continue;
+      score.set(id, (score.get(id) || 0) + weight / (RRF_K + i + 1));
+    }
+  };
+  acc(bm, 1);
+  acc(kw, 1);
+  acc(vec, 0.6);
+
+  const byId = new Map(pool.map((d) => [d.id, d]));
+  const hits = [];
+  for (const [id, s] of score) {
+    const d = byId.get(id);
+    if (!d) continue;
+    const ageDays = Math.max(0, (now - Number(d.updated_at || now)) / 86_400_000);
+    const fresh = Math.max(0.85, 1 - Math.min(0.15, ageDays * 0.002));
+    hits.push({
+      id, level: d.level, title: d.title, content: d.content,
+      importance: d.importance, updated_at: d.updated_at,
+      score: s * fresh * (1 + (Number(d.importance || 1) - 1) * 0.02),
+      method: "hybrid-rrf",
+    });
+  }
+  hits.sort((a, b) => b.score - a.score);
+  return hits.slice(0, k);
+}
+
 /** 常驻注入（user/soul/rules）的字符预算。超了就按 importance→更新时间 丢尾，并明确告知。
  *  1200 字 ≈ 600 token：小规则集（十几条）天然在预算内不受影响，大规则集封顶。 */
 const ALWAYS_BUDGET = 1200;
@@ -529,18 +730,19 @@ function sortAlways(rows) {
 function recall(query, opts = {}) {
   const project = opts.project || null;
   const topK = opts.topK || 4;
+  const nowTs = Date.now();
   if (!query || !String(query).trim()) return "";
   const all = getAll();
   const budget = Number.isFinite(opts.maxAlways) ? Math.max(200, opts.maxAlways) : ALWAYS_BUDGET;
 
   /* 常驻三层：按预算逐条填，超了丢 importance 最低的，并留一行说明（别让模型以为"就这些"）。 */
   const alwaysGroups = [
-    { label: LEVEL_LABELS.user, rows: sortAlways(all.user.filter((r) => r.status === "active")) },
-    { label: LEVEL_LABELS.soul, rows: sortAlways(all.soul.filter((r) => r.status === "active")) },
+    { label: LEVEL_LABELS.user, rows: sortAlways(all.user.filter((r) => isCurrent(r, nowTs))) },
+    { label: LEVEL_LABELS.soul, rows: sortAlways(all.soul.filter((r) => isCurrent(r, nowTs))) },
     {
       label: LEVEL_LABELS.rules,
       rows: sortAlways(all.rules.filter(
-        (r) => r.status === "active" && (isGlobal(r.project) || projectCovers(r.project, project))
+        (r) => isCurrent(r, nowTs) && (isGlobal(r.project) || projectCovers(r.project, project))
       )),
     },
   ];
@@ -560,13 +762,14 @@ function recall(query, opts = {}) {
   if (dropped) parts.push(`（另有 ${dropped} 条长期记忆因篇幅未注入，可在记忆管理里提升重要性优先带上）`);
 
   const hitPool = [...all.fact, ...all.lesson, ...all.topic].filter(
-    (r) => r.status === "active" && (isGlobal(r.project) || !project || projectCovers(r.project, project))
+    (r) => isCurrent(r, nowTs) && (isGlobal(r.project) || !project || projectCovers(r.project, project))
   );
-  const hits = keywordHitScore(query, hitPool, { k: topK });
+  const hits = opts.legacy === true
+    ? keywordHitScore(query, hitPool, { k: topK })
+    : hybridRecall(query, hitPool, { k: topK, now: nowTs });
   /* 命中即"用过"：last_accessed_at / access_count 这两个字段原来只有 insert 时写一次 null、
      之后再没维护过 —— 于是"哪条真被用上过"完全无从判断，压缩只能按时间瞎猜。
      这里补上记录（每次派发最多写 4 条，走 300ms 防抖落盘，成本可忽略）。 */
-  const nowTs = Date.now();
   let touched = false;
   for (const h of hits) {
     const f = findById(h.id);
@@ -604,5 +807,7 @@ module.exports = {
   init, recall, insert, update, remove, findById, list, getAll, getAllActive, stats,
   compactCandidates, archiveMany, pruneArchived,
   tokenize, search, keywordHitScore, findSimilar, isGlobal, projectCovers,
+  /* 方案 B：时态版本链 + 混合召回 */
+  asOf, historyOf, currentOf, supersede, tombstones, hybridRecall, isCurrent,
   flush,
 };

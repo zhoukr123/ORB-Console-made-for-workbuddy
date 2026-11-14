@@ -46,6 +46,10 @@ const APP_FILES = [
      不报错、只是列表空着 —— 又一个"只炸发布版"的坑。
      tools/check-pack-closure.mjs 的 PACK_ASSETS 现在会拦这一类。 */
   'pluginSettings.js',
+  /* 伙伴形态（2026-11-10）：个性页主开关 / 子菜单 / 无气泡对话主体。
+     一个 classic script + 一张样式表，都是 panel.html 用同源相对路径加载的，
+     不在 bridge.mjs 的 import 图里，闭包算不到，只能靠这里登记。 */
+  'companionMode.js', 'companionMode.css',
   'subtitle.html', 'toolbar.html', 'voice.js',
   /* 录屏链路（2026-10-21 新增）：storage.js / mp4finalize.js 被 main.js 引用，
      recbar.html + recbar-preload.js 是悬浮控制条（main.js 用 __dirname 定位）。
@@ -209,6 +213,9 @@ const BRIDGE_LOCAL = [
      漏登记 = 便携版 resources/ 里找不到它们，桥进程 ERR_MODULE_NOT_FOUND 直接起不来，
      开发态因为源码就在旁边所以完全看不出来。由 check-pack-closure 反推锁定。 */
   'pluginEcosystem.mjs', 'pluginMarket.mjs', 'pluginPack.mjs', 'pluginAdapters.mjs',
+  /* DSH 转译适配层（2026-11-11）：bridge.mjs 顶层静态 import installDshPlugin，
+     让 DSH 生态插件能拉包→转译→过闸门安装。漏登记 = 便携版启动即崩。 */
+  'dshAdapter.mjs',
   /* 自动化回收站（2026-11-08）：删除改可撤销后，bridge.mjs 新增的顶层静态 import。 */
   'wfTrash.mjs',
   /* 自动化运行账本（2026-11-08）：三层触发器唯一点火入口的依赖。 */
@@ -229,6 +236,59 @@ const BRIDGE_LOCAL = [
   'wfCheckpoint.mjs',
   /* 回放前预检（2026-11-08）：把「哪几步会失效」提前到动手之前，而不是跑废前四步才发现。 */
   'wfPreflight.mjs',
+  /* 伙伴形态可信内核（2026-11-10，2026-11-12 修订）：bridge.mjs 顶层静态 import，
+     伙伴态「默认受限 + 逐项授权」的统一闸门就挂在 handle() 里。
+     漏登记 = 便携版桥进程 ERR_MODULE_NOT_FOUND，
+     开发态永远看不出来。由 packManifest.test.mjs 与 check-pack-closure 双重反推锁定。 */
+  'companionMode.mjs',
+  /* 人格规格服务端权威表（2026-11-10）：companionMode.mjs 与 bridge.mjs 都静态 import 它。
+     漏登记会让便携版桥在拼 system 提示词时直接 ERR_MODULE_NOT_FOUND。 */
+  'companionPersona.mjs',
+  /* 数字生命六个本地模块 + 编排层（2026-11-10）：digitalLife.mjs 由 bridge.mjs 顶层
+     静态 import，它再 import M2/M3/M4/M5/M6 与情感域；pluginHost.mjs 也直接 import
+     capabilityFlow.mjs（统一 admission 下沉到 register 内部）。全部零外部依赖。 */
+  'temporalStore.mjs', 'capabilityFlow.mjs', 'timingGate.mjs',
+  'expressionMap.mjs', 'recallIndex.mjs', 'affectVault.mjs',
+  /* 上下文税统计 + Coopanion 安全直觉（2026-11-12）：bridge.mjs 顶层静态 import
+     contextTax.mjs 与 coopanionSafety.mjs。漏登记 = 便携版桥启动时 ERR_MODULE_NOT_FOUND。 */
+  'contextTax.mjs', 'coopanionSafety.mjs',
+  'digitalLife.mjs',
+  /* 进阶层（2026-11-11）：lifeAdvance.mjs / lifeModels.mjs 由 bridge.mjs 顶层静态 import，
+     前者再 import 三个纯逻辑模块。漏登记 = 便携版桥启动时 ERR_MODULE_NOT_FOUND。 */
+  'lifeAdvance.mjs', 'lifeModels.mjs', 'lifeIdle.mjs',
+  'interventionPolicy.mjs', 'lifeMetrics.mjs', 'externalEvents.mjs',
+  /* 生命感收口（2026-11-11）：七个模块全部由 bridge.mjs 顶层静态 import。
+     memoryView.mjs 只读 <DATA_DIR>/memory/memory.json，不 require 渲染层模块。
+     漏登记 = 便携版桥启动时 ERR_MODULE_NOT_FOUND，开发态永远看不出来。 */
+  'chatGrounding.mjs', 'lifeProactivity.mjs', 'affectState.mjs', 'affectAppraisal.mjs',
+  /* 2026-11-13：会话内情绪持久化 / 遗忘曲线 / 用户心情 / 疲劳 / 修复 / 收益分配 */
+  'affectSessions.mjs', 'memoryDecay.mjs', 'userMood.mjs', 'fatigue.mjs', 'repairLoop.mjs', 'creditLedger.mjs',
+  'interoception.mjs', 'screenEvidence.mjs', 'temporalGap.mjs', 'moodCongruence.mjs',
+  'emotionRegulation.mjs', 'mindWander.mjs', 'consolidationGate.mjs', 'interruptRecovery.mjs',
+  'openThreads.mjs', 'characterPack.mjs', 'characterStore.mjs',
+  'ltrr.mjs', 'semanticRecall.mjs', 'memoryView.mjs',
+  /* 真实感收口（2026-11-11 晚）：四个模块全部由 bridge.mjs 顶层静态 import。
+     personaDraft.mjs 再静态 import companionPersona.mjs / chatGrounding.mjs（均已登记）。
+     漏登记 = 便携版桥启动时 ERR_MODULE_NOT_FOUND，开发态永远看不出来。 */
+  'confabulationGuard.mjs', 'relationalMetrics.mjs',
+  'lifeTraces.mjs', 'personaDraft.mjs',
+  /* 观察层（2026-11-11 晚）：屏幕 / 剪贴板「变化检测」，零依赖，无子进程。 */
+  'screenAware.mjs',
+  /* 「看见了什么」的描述环形 + 预算闸门（2026-11-11 夜）：只存文字，不碰像素。 */
+  'screenPercept.mjs',
+  'screenCadence.mjs',
+  /* 表达策略层（2026-11-11 夜）：情绪决定「这句话做什么」，纯确定性查表。 */
+  'companionStrategy.mjs',
+  /* 人格专属记忆（2026-11-11 夜）：soul / rules / topic 三层归人格私有，其余共享。 */
+  'personaMemory.mjs',
+  /* 认知层四件（2026-11-13）：全部由 bridge.mjs 顶层静态 import。
+     G1 叙事自我 / G2 用户模型 / G3 后果预测 / G4 内在动机。
+     漏登记 = 便携版桥启动时 ERR_MODULE_NOT_FOUND，开发态永远看不出来
+     （源码就在旁边）；由 packManifest.test.mjs 从 bridge 的 import 反推锁定。 */
+  'narrativeSelf.mjs', 'userModelView.mjs', 'consequenceModel.mjs', 'intrinsicMotives.mjs',
+  'pluginHooks.mjs', 'companionPlugins.mjs', 'desktopAgent.mjs', 'ecosystemReplay.mjs',
+  /* 确定性绘图 → PNG（2026-11-11 晚）：只依赖 node:zlib，无子进程、无外部资源。 */
+  'pngDraw.mjs',
 ];
 
 /* 随包释放的示例自动化（桥读 DATA_DIR/workflows，打包态 DATA_DIR 是 APPDATA，
@@ -687,6 +747,8 @@ const must = [
   path.join('resources', 'app', 'panel.css'),
   path.join('resources', 'app', 'automation.css'),
   path.join('resources', 'app', 'automation.js'),
+  path.join('resources', 'app', 'companionMode.js'),
+  path.join('resources', 'app', 'companionMode.css'),
   path.join('resources', 'app', 'memory.js'),
   path.join('resources', 'app', 'voicepack', 'index.js'),
   path.join('resources', 'bridge.mjs'),

@@ -290,6 +290,17 @@
     guide: ['sleep', 'loading'],
     tsundere: ['shy', 'sleep'],
   };
+
+  /* 用户装的角色包（2026-11-13）。上面三张表是**内置默认**，包只覆盖它提供的那部分：
+     只给一张 greet 的包也能装，其余表情自动回落到内置图，不会因为缺键就不播。
+     资源以 data: URL 下发 —— 包文件在 userData 里，不在页面 self 范围内，
+     而 CSP 是 img-src 'self' data:，走 data: 是唯一不需要放宽 CSP 的路。 */
+  let packView = null;
+  const gifOf = (id) => (packView && packView.gifSrc && packView.gifSrc[id]) || GIF_SRC[id] || '';
+  const idlePoolOf = () => (packView && packView.idlePool && packView.idlePool.length ? packView.idlePool : IDLE_POOL);
+  const affinityOf = () => (packView && packView.affinity && Object.keys(packView.affinity).length ? packView.affinity : AFFINITY);
+  /* 当前有哪几张能播：内置永远都在，包只是多给几张或少给几张。 */
+  const gifIdsOf = () => Object.keys(Object.assign({}, GIF_SRC, (packView && packView.gifSrc) || {}));
   const IDLE_MS = 120000;
 
   let charCfg = { persona: 'gentle', gif: { enabled: true, off: [] } };
@@ -334,11 +345,11 @@
 
   /** 播一张。times = 0 表示一直播到被打断（执行中那张）。 */
   function playGif(id, times) {
-    if (!gifReady() || gifOff(id) || !GIF_SRC[id]) return false;
+    if (!gifReady() || gifOff(id) || !gifOf(id)) return false;
     clearGif();
     curGif = id;
     icon.classList.add('gif');
-    icon.src = GIF_SRC[id];
+    icon.src = gifOf(id);
     if (times > 0) {
       /* 时长没解析出来（文件被换过）就按 1.2s 兜底 —— 总比永远卡在动图上好 */
       const ms = (loopMsOf(id) || 1200) * times;
@@ -348,7 +359,7 @@
   }
 
   function pickIdleGif(pool) {
-    const fav = AFFINITY[charCfg.persona] || [];
+    const fav = affinityOf()[charCfg.persona] || [];
     const bag = pool.slice();
     for (const id of fav) if (pool.indexOf(id) >= 0) bag.push(id, id, id);
     return bag[Math.floor(Math.random() * bag.length)] || pool[0];
@@ -363,7 +374,7 @@
     if (body.classList.contains('docked')) return 'docked';                 // 贴边收起
     if (document.documentElement.classList.contains('no-motion')) return 'no-motion';
     if (document.visibilityState !== 'visible') return 'hidden';            // 窗口被认为不可见
-    if (!IDLE_POOL.some((id) => !gifOff(id))) return 'pool-empty';          // 四张全被单关
+    if (!idlePoolOf().some((id) => !gifOff(id))) return 'pool-empty';          // 待机池全被单关
     return '';
   }
 
@@ -380,7 +391,7 @@
       return;
     }
     if (lastSkipWhy) { lastSkipWhy = ''; }
-    const id = pickIdleGif(IDLE_POOL.filter((x) => !gifOff(x)));
+    const id = pickIdleGif(idlePoolOf().filter((x) => !gifOff(x)));
     const ok = playGif(id, 3);
     idleLog('播放 ' + id + (ok ? '' : '（被 playGif 拒绝）') + '，已空闲 ' + Math.round(waited / 1000) + 's');
     /* 下一次从"这三遍演完"以后再开始数，不然动图还没演完就又被算进下一轮空闲 */
@@ -425,6 +436,29 @@
         },
       };
       gifMeta = cfg.gifMeta || {};
+      /* 用户装的角色包：覆盖底图与表情表。资源是 data: URL（见文件头的说明）。
+         只覆盖它真给了的那几张，缺的回落内置 —— 一个只做了 greet 的包也该能用。 */
+      if (cfg.pack && typeof cfg.pack === 'object') {
+        packView = {
+          id: String(cfg.pack.id || ''),
+          name: String(cfg.pack.name || ''),
+          gifSrc: (cfg.pack.gifSrc && typeof cfg.pack.gifSrc === 'object') ? cfg.pack.gifSrc : null,
+          idlePool: Array.isArray(cfg.pack.idlePool) ? cfg.pack.idlePool : null,
+          affinity: (cfg.pack.affinity && typeof cfg.pack.affinity === 'object') ? cfg.pack.affinity : null,
+          loopMs: (cfg.pack.loopMs && typeof cfg.pack.loopMs === 'object') ? cfg.pack.loopMs : null,
+        };
+        /* 包的 loopMs 优先级高于内置解析出来的那份：包作者知道自己那张转多久 */
+        if (packView.loopMs) gifMeta = Object.assign({}, gifMeta, packView.loopMs);
+        if (cfg.pack.base) { baseSrc = cfg.pack.base; if (!curGif) icon.src = baseSrc; }
+        idleLog('角色包=' + (packView.name || packView.id || '?')
+          + ' 表情=' + Object.keys(packView.gifSrc || {}).length + ' 张');
+      } else if (cfg.pack === null && packView) {
+        /* 切回内置：底图回 icon.png，表情表回内置那七张 */
+        packView = null;
+        baseSrc = 'icon.png';
+        if (!curGif) icon.src = baseSrc;
+        idleLog('角色包=内置');
+      }
       touchActivity();
       idleLog('收到偏好：人格=' + charCfg.persona
         + ' 动图=' + (charCfg.gif.enabled ? '开' : '关')
