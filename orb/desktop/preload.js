@@ -57,7 +57,10 @@ contextBridge.exposeInMainWorld("orb", {
      真正的明文留在主进程写的那份文件里，由 bridge 直接读。 */
   cmGet: () => ipcRenderer.invoke("cm-get"),
   cmSet: (patch) => ipcRenderer.invoke("cm-set", patch),
+  /* 清掉已配的文件（只清文件）。 */
   cmClear: () => ipcRenderer.invoke("cm-clear"),
+  /* 清掉已配的文件 + 桥注册进 CLI 模型清单的条目。 */
+  cmDel: () => ipcRenderer.invoke("cm-del"),
   /* 设置 › 通道 › 检索工具（独立栏目）：key 只写不读，读回来的是掩码。
      明文只留在主进程，启动桥时由它注入 ORB_SEARCH_API_KEY，绝不经 HTTP。 */
   searchToolGet: () => ipcRenderer.invoke("search-tool-get"),

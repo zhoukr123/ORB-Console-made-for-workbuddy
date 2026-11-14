@@ -7244,10 +7244,54 @@ safeHandle("cm-set", (_e, patch) => {
   }
 }, { ok: false });
 
+/* 清本地配置：只删文件，不碰别的，留给「取消」类操作。 */
 safeHandle("cm-clear", () => {
   try { fs.unlinkSync(cmFile()); } catch { /* 本来就没有 */ }
   return { ok: true };
 }, { ok: false });
+
+/* 删除自定义模型：清掉 custom-model.json（面板再读时看到未配置），
+   并把桥注册进 CLI 模型清单的 ORB 条目撤回——它指向的接口已经不存在了，
+   留在清单里只会让 base url 无法解析。 */
+safeHandle("cm-del", () => {
+  try {
+    cliModelsDelOrb();
+    fs.unlinkSync(cmFile());
+    return { ok: true };
+  } catch (e) {
+    return { ok: false, error: String((e && e.message) || e) };
+  }
+}, { ok: false });
+
+/** 按 ORB_CONTROL_VENDOR 从 CLI 模型清单里撤回 ORB 注册的条目；
+ * 读吐/损坏时静默返回，绝不能让一条写坏。
+ * 路径取法要和工作区里桥的那份一致：有 WORKBUDDY_CONFIG_DIR /
+ * CODEBUDDY_CONFIG_DIR 用环境变量，否则 <home>/.workbuddy/models.json。 */
+/* 桥在 CLI 模型清单里写 `vendor: "ORB 控制台"` 的那一批条目：只有它们由 ORB 控制，
+   删除时只收回自己的，用户的模型清单留原样。 */
+const ORB_CONTROL_VENDOR = "ORB 控制台";
+
+function cliModelsDelOrb() {
+  const confDir = String(process.env.WORKBUDDY_CONFIG_DIR || process.env.CODEBUDDY_CONFIG_DIR || "")
+    .trim() || path.join(process.env.USERPROFILE || process.env.HOME || "", ".workbuddy");
+  const f = process.env.ORB_CLI_MODELS || path.join(confDir, "models.json");
+  if (!fs.existsSync(f)) return;
+  let j;
+  try { j = JSON.parse(fs.readFileSync(f, "utf8")); } catch { return; /* 读不懂就别动它 */ }
+  /* 现版本是裸数组，万一 CLI 改成了 {models:[...]} 外壳，按原形状写回去。 */
+  const arr = Array.isArray(j) ? j : (j && Array.isArray(j.models) ? j.models : null);
+  if (!arr) return;
+  const keep = arr.filter((x) => !x || x.vendor !== ORB_CONTROL_VENDOR);
+  if (keep.length === arr.length) return;
+  const payload = Array.isArray(j) ? keep : Object.assign({}, j, { models: keep });
+  try {
+    try { fs.copyFileSync(f, f + ".orb-bak"); } catch { /* 备份失败不阻断开删 */ }
+    /* 先写临时文件再 rename，避免写一半把用户的模型清单毁掉。 */
+    const tmp = f + ".orb-tmp";
+    fs.writeFileSync(tmp, JSON.stringify(payload, null, 2) + "\n", "utf8");
+    fs.renameSync(tmp, f);
+  } catch { /* 写失败就保持原样，面板那侧仍会清掉本地配置 */ }
+}
 
 /* ---------- 设置 › 通道 › 检索工具（独立栏目） ----------
  * 三条通道**只回脱敏视图**：面板永远拿不到明文 key。明文只在 spawnBridge

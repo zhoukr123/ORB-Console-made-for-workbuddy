@@ -1620,17 +1620,17 @@
     outline: 2px solid var(--accent); outline-offset: 2px;
   }
   @media (prefers-reduced-motion: reduce) {
-    .pinned:hover, .mcell:hover, .mbtn:hover, .more-btn:hover { transform: none; }
+    .pinned:hover, .mcell:hover, .mbtn:hover, .more-btn:hover, .chip:hover { transform: none; }
     .sheet .recskin, .sheet .colorsw, .sheet .gradsw, .themecard .tcimg { transition: none; }
     .recskin-ck, .colorsw .ck, .gradsw .ck { transition: none; }
   }
   html.no-motion .pinned:hover, html.no-motion .mcell:hover,
-  html.no-motion .mbtn:hover, html.no-motion .more-btn:hover,
+  html.no-motion .mbtn:hover, html.no-motion .more-btn:hover, html.no-motion .chip:hover,
   html.no-motion .recskin:hover, html.no-motion .colorsw:hover,
   html.no-motion .gradsw:hover,
   html.no-motion .send:hover { transform: none; }
   html.no-motion .send:active, html.no-motion .pinned:active,
-  html.no-motion .mcell:active, html.no-motion .mbtn:active,
+  html.no-motion .mcell:active, html.no-motion .mbtn:active, html.no-motion .chip:active,
   html.no-motion .more-btn:active, html.no-motion .minibtn:active,
   html.no-motion .mlist button:active, html.no-motion .themecard:active,
   html.no-motion .setnav-i:active, html.no-motion .pedit-tab:active,
@@ -1988,6 +1988,12 @@
     padding: 3px 8px 3px 7px;
   }
   .chip.withico svg { width: 14px; height: 14px; display: block; flex: 0 0 auto; }
+  /* 危险操作 chip：底/字/描边走 danger，悬停加深。 */
+  .chip.danger {
+    background: var(--danger-soft); border-color: var(--danger); color: var(--danger);
+  }
+  .chip.danger:hover { background: var(--danger); color: #fff; transform: translateY(-1px); }
+  .chip.danger:active { transform: scale(.96); }
   /* 模型更新钮：拉取中刷新图标转动（只动 transform，与全套图标动效同语言）；
      no-motion / prefers-reduced-motion 双兜底见下方对应区块 */
   #wbmodelRefresh .rf-ico { transform-origin: center; }

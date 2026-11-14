@@ -73,11 +73,23 @@
     <div class="slotmsg" id="cmMsg">Key 只存在本机，读回来只显示后四位。</div>
     <div class="cm-actions">
       <button class="mbtn" id="cmCancel" type="button">取消</button>
+      <button class="mbtn danger" id="cmDelete" type="button" title="删除这个自定义模型：接口地址、Key、模型名全部清掉，注册进 CLI 模型清单的条目也会一起清掉">删除</button>
       <button class="mbtn" id="cmTest" type="button" title="发一条真实请求，看接口通不通">测试</button>
       <button class="mbtn pri" id="cmSave" type="button">保存</button>
     </div>
   </div>
 </div>
+<!-- 删除自定义模型：二次确认，颜色走 danger。 -->
+<div class="hist-mask" id="cmDelMask"><div class="hist-box" style="top:110px;max-width:400px">
+  <div class="hist-hd">⚠️ 删除自定义模型</div>
+  <div id="cmDelBody" style="font-size:13px;line-height:1.6;color:var(--fg-soft);margin:12px 0 16px">
+    确定要删除吗？<br>接口地址 / Key / 模型名都会消失，下拉里的“自定义：”也会被移除。
+  </div>
+  <div style="display:flex;gap:8px;justify-content:flex-end">
+    <button class="mbtn" id="cmDelCancel">取消</button>
+    <button class="mbtn danger" id="cmDelConfirm">确定删除</button>
+  </div>
+</div></div>
 <!-- 自动化编辑器：步骤树可视化 + 增删排序 + 参数编辑 -->
 <div class="hist-mask" id="wfEditMask"><div class="hist-box" id="wfEditBox" style="top:30px;max-height:88%"></div></div>
 <div class="hist-mask" id="cfmMask"><div class="hist-box" style="top:110px">
@@ -1264,6 +1276,7 @@
           <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
             <button class="chip" id="cmOpen" type="button" title="填一个自己的 OpenAI 兼容接口：人格台词会用它生成；打开「接管后台任务」后，后台任务也改用它跑（会注册进 CodeBuddy CLI 的模型清单）">自定义…</button>
             <span class="muted" id="cmState" style="font-size:calc(11.5px * var(--fs-scale))">未配置自定义模型</span>
+            <button class="chip danger" id="cmDeleteRow" type="button" title="删除当前已配置的自定义模型（接口地址 / Key / 模型名），删掉后不再出现在下拉里" style="display:none">删除</button>
           </div>
         </div>
         <div class="row2 slot-actions" style="justify-content:flex-start;margin-top:0">
@@ -4528,6 +4541,12 @@ function renderCmState() {
     el.textContent = '未配置自定义模型';
     el.style.color = '';
   }
+  /* 配了就露一个「删掉它」的按钮；没配就不该出现。 */
+  const btn = document.getElementById('cmDeleteRow');
+  if (btn) btn.style.display = cmConfigured() ? '' : 'none';
+  /* 弹窗里也一样的口径：删不掉的东西不该出现在用户手边。 */
+  const del = document.getElementById('cmDelete');
+  if (del) del.style.display = cmConfigured() ? '' : 'none';
 }
 
 async function cmLoad() {
@@ -4588,6 +4607,40 @@ function cmClose() {
     cmSetMsg('没配置就没法接管后台任务，先把地址和模型名填上。', 'err');
   }
   cmFromSelect = false;
+}
+
+function cmDelOpen() {
+  const m = document.getElementById('cmDelMask');
+  if (!m) return;
+  m.classList.add('on');
+  document.getElementById('cmDelConfirm').focus();
+  /* 点遮罩 / 取消 = 只是收起，不删东西；安全防护：点空处不触发本次操作。 */
+  m.onclick = (e) => { if (e.target === m) cmDelClose(); };
+}
+function cmDelClose() {
+  const m = document.getElementById('cmDelMask');
+  if (m) m.classList.remove('on');
+  m && (m.onclick = null);
+}
+async function cmDel() {
+  const had = (cmCur && cmCur.name) || (cmCur && cmCur.model) || '';
+  cmDelClose();
+  try {
+    const r = await window.orb.cmDel();
+    if (r && r.ok !== true) throw new Error((r && r.error) || '删除失败');
+    /* 删掉配置后：状态提示、下拉里的自定义项、之前选的模型一起清零。 */
+    cmCur = null; cmSelPrev = ''; cmFromSelect = false;
+    try { renderCmState(); renderWbModels(null, true); } catch {}
+    /* 选中的 model 也可能是刚才删的那个：它在列表里已不是自己的选项，
+       留着它下次派任务会找不到对应的入口。 */
+    const sel = document.getElementById('wbmodel');
+    if (sel && (sel.value === CM_SEL || String(sel.value).startsWith('custom-local:'))) sel.value = '';
+    /* 注册退回：cliModelsDelOrb 会替用户把 ORB 模型清单条目拿掉。 */
+    addMsg('Orb', '已删除 ' + (had || '这个自定义模型') + '（注册进 CLI 模型清单的条目也清了）。', 'ok');
+  } catch (e) {
+    addMsg('Orb', '删除失败：' + esc(String((e && e.message) || e)).slice(0, 200), 'err');
+    try { renderCmState(); renderWbModels(null, true); } catch {}
+  }
 }
 
 async function cmSaveForm() {
@@ -4718,11 +4771,17 @@ async function cmTest() {
   if (b('cmOpen')) b('cmOpen').addEventListener('click', () => cmOpen(false));
   if (b('cmCancel')) b('cmCancel').addEventListener('click', cmClose);
   if (b('cmSave')) b('cmSave').addEventListener('click', cmSave);
+  /* 删就删在弹窗里：先点删除，它在底部确认后操作。 */
+  if (b('cmDelete')) b('cmDelete').addEventListener('click', cmDelOpen);
+  if (b('cmDelConfirm')) b('cmDelConfirm').addEventListener('click', cmDel);
+  if (b('cmDelCancel')) b('cmDelCancel').addEventListener('click', cmDelClose);
   if (b('cmTest')) b('cmTest').addEventListener('click', cmTest);
   if (b('cmTools')) b('cmTools').addEventListener('click', () => {
     cmToolsOn = !cmToolsOn;
     renderCmTools();
   });
+  /* 设置页面里“已配置”的删除行按钮：只在那条线出现，点远了就弹同样的确认。 */
+  if (b('cmDeleteRow')) b('cmDeleteRow').addEventListener('click', cmDelOpen);
   cmLoad();
 })();
 
