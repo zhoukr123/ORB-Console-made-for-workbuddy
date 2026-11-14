@@ -379,8 +379,13 @@
     if (Date.now() - camState.lastAt < CAM.minGapMs) return;
     if (camState.fails >= CAM.maxFails) { stopCamera(); note('摄像头连着失败，先关掉了。'); return; }
     if (typeof window.askVlm !== 'function') return;
+    /* 设备由设置页的「摄像头」选择决定，与摄像头小框读同一份 OrbCamPick 偏好；
+       模块缺席时回退到原来的默认约束，行为不打折。 */
+    var camConstraint = (window.OrbCamPick && typeof window.OrbCamPick.video === 'function')
+      ? window.OrbCamPick.video({ width: 640, height: 480 })
+      : { width: 640, height: 480 };
     var getStream = camState.stream ? Promise.resolve(camState.stream)
-      : navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480 }, audio: false });
+      : navigator.mediaDevices.getUserMedia({ video: camConstraint, audio: false });
     getStream.then(function (s) {
       camState.stream = s;
       if (!camState.video) {
@@ -1793,6 +1798,18 @@
     /* 手动触发一次状态刷新（自检 / 调试用，不改变任何开关）。 */
     refreshPanels: function () { refreshLife(); refreshObserve(); refreshAffect(); syncTraces(); refreshGrants(); },
   });
+
+  /* 设置页换了摄像头：丢掉旧流，下一拍按新设备重开。
+     不关定时器、不改开关状态 —— 只换「看的是哪颗」。 */
+  function resetCameraStream() {
+    try { if (camState.stream) camState.stream.getTracks().forEach(function (t) { t.stop(); }); } catch (e) {}
+    camState.stream = null;
+    try { if (camState.video) camState.video.srcObject = null; } catch (e) {}
+    camState.lastAt = 0;
+    camState.fails = 0;
+    if (camState.on) tickCamera();
+  }
+  try { window.addEventListener('orb-camera-device', resetCameraStream); } catch (e) {}
 
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
   else init();

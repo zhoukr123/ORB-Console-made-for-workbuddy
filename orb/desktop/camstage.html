@@ -223,7 +223,7 @@
     <div class="sil">
       <svg width="46" height="46" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="12" cy="7.6" r="3.3"/><path d="M4.6 20.6c0-3.5 3.3-5.8 7.4-5.8s7.4 2.3 7.4 5.8v.4H4.6Z"/></svg>
     </div>
-    <span class="tag">摄像头画面</span>
+    <span class="tag" id="camTag">摄像头画面</span>
     <div class="hd" data-hd="nw"></div><div class="hd" data-hd="n"></div><div class="hd" data-hd="ne"></div>
     <div class="hd" data-hd="w"></div><div class="hd" data-hd="e"></div>
     <div class="hd" data-hd="sw"></div><div class="hd" data-hd="s"></div><div class="hd" data-hd="se"></div>
@@ -667,6 +667,14 @@
     var p = (window.orb && window.orb.init) ? window.orb.init() : Promise.resolve(null);
     Promise.resolve(p).then(function (s) {
       sf = (s && Number(s.sf)) > 0 ? Number(s.sf) : (window.devicePixelRatio || 1);
+      /* 设备名由面板经 IPC 传入（这一页仍不采集摄像头），让用户确认摆的是哪颗。 */
+      var camTag = document.getElementById('camTag');
+      var devLabel = String((s && s.deviceLabel) || '');
+      var devId = String((s && s.deviceId) || '');
+      if (camTag) {
+        camTag.textContent = devLabel ? ('摄像头 · ' + devLabel) : '摄像头画面（系统默认）';
+        camTag.title = devId || '跟随 Windows 当前默认采集设备';
+      }
       var c = (s && s.cam) || {};
       shape = ['circle', 'round', 'square'].indexOf(c.shape) >= 0 ? c.shape : 'round';
       ratio = ['16:9', '4:3', '1:1', 'custom', 'free'].indexOf(c.ratio) >= 0 ? c.ratio : '4:3';

@@ -5168,6 +5168,10 @@ safeHandle("cam-stage-open", async (_e, opts) => {
       fontScale: Number.isFinite(Number(subIn.fontScale)) ? Math.max(0.5, Math.min(2.5, Number(subIn.fontScale))) : 1,
       fontFamily: typeof subIn.fontFamily === "string" ? subIn.fontFamily.slice(0, 80) : "",
     },
+    /* 摄像头设备偏好由面板经 IPC 带过来：摆位层只显示名字，不采集画面。
+       跨窗口读 localStorage 不可靠（分区 / 写盘时序），这里不信那份。 */
+    deviceId: String(o.deviceId || "").slice(0, 256),
+    deviceLabel: String(o.deviceLabel || "").slice(0, 160),
     dip: { w: disp.size.width, h: disp.size.height },
     sf: disp.scaleFactor || 1,
     region: rgOk

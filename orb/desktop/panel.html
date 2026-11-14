@@ -113,6 +113,14 @@
     <button class="mbtn pri" id="creditClose">关闭</button>
   </div>
 </div></div>
+<!-- 摄像头设备选择：「看一眼」与「摄像头小框」共用同一颗（OrbCamPick 偏好）。 -->
+<div class="hist-mask" id="camDeviceMask"><div class="hist-box" style="top:120px;max-width:420px">
+  <div class="hist-hd">📷 选择摄像头</div>
+  <div id="camDeviceList" style="max-height:260px;overflow:auto;margin:12px 0 14px"></div>
+  <div style="padding:0 12px 12px;display:flex;gap:7px;justify-content:flex-end">
+    <button class="mbtn" id="camDeviceCancel">取消</button>
+  </div>
+</div></div>
 <!-- 录屏字幕校对浮层：面板内浮层（与历史/自动化同一套 .hist-mask 外壳），不新开窗口。
      任何改动都只留在 subRows 里，点「确认」才落盘 —— 校对不该悄悄覆盖磁盘。 -->
 <div class="hist-mask" id="subMask" role="dialog" aria-modal="true" aria-labelledby="subTitle" aria-hidden="true">
@@ -854,7 +862,7 @@
           </div>
           <div class="cam-body">
             <div class="field"><label>摄像头</label>
-              <button class="chip" id="camDevice" type="button" title="暂用系统默认摄像头；多设备选择将在摄像头采集接入后提供">默认摄像头</button>
+              <button class="chip" id="camDevice" type="button" title="选择摄像头：「看一眼」与摄像头小框共用这颗。默认跟随 Windows 当前采集设备">默认摄像头</button>
             </div>
             <div class="field"><label>形状 </label>
               <div class="recskin-row compact" id="camShapePick">
@@ -13931,6 +13939,12 @@ const OrbCamPick = (() => {
       if (id) { localStorage.setItem(KEY, id); if (lab) localStorage.setItem(LBL, lab); }
       else { localStorage.removeItem(KEY); localStorage.removeItem(LBL); }
     } catch {}
+    /* 换设备要通知正在跑的「看一眼」丢掉旧流，否则它一直用着换之前那颗。 */
+    try {
+      window.dispatchEvent(new CustomEvent("orb-camera-device", {
+        detail: { deviceId: id || "", label: lab || "" },
+      }));
+    } catch {}
   };
   /* 先取一次流解锁 label（未授权前 enumerateDevices 给空 label），再枚举 videoinput。 */
   const list = async () => {
@@ -13948,6 +13962,70 @@ const OrbCamPick = (() => {
   };
   return { get, set, list, video, label };
 })();
+/* companionMode.js 是另一个 <script>，显式挂 window 省得依赖顶层 const 的词法作用域。 */
+window.OrbCamPick = OrbCamPick;
+
+/* ---------- 设置 › 录屏 › 摄像头设备选择 ---------- */
+function renderCamDeviceLabel() {
+  const b = document.getElementById("camDevice");
+  if (!b) return;
+  const id = OrbCamPick.get(), lab = OrbCamPick.label();
+  b.textContent = id ? (lab || "已选摄像头") : "默认摄像头";
+  b.classList.toggle("sel", !!id);
+  b.title = id
+    ? "当前：" + (lab || id) + "　｜　「看一眼」与摄像头小框共用这颗，点击更换"
+    : "跟随 Windows 当前默认采集设备；点击选择具体摄像头";
+}
+function closeCamDevicePick() {
+  const m = document.getElementById("camDeviceMask");
+  if (m) m.classList.remove("on");
+}
+async function chooseCamDevice(d) {
+  OrbCamPick.set(d.deviceId || "", d.label || "");
+  renderCamDeviceLabel();
+  closeCamDevicePick();
+  const msg = document.getElementById("camMsg");
+  /* 选中即试开一次：选了颗拔掉/被占用的设备却毫无提示，比不让选更糟。 */
+  let s = null;
+  try {
+    s = await navigator.mediaDevices.getUserMedia({ video: OrbCamPick.video(), audio: false });
+  } catch (e) {
+    if (msg) msg.textContent = "已选「" + d.label + "」，但这颗摄像头打不开：" + String((e && e.message) || e).slice(0, 120);
+    return;
+  } finally {
+    if (s) { try { s.getTracks().forEach((t) => t.stop()); } catch {} }
+  }
+  if (msg) msg.textContent = "已选「" + d.label + "」：「看一眼」与摄像头小框共用这颗。";
+}
+async function openCamDevicePick() {
+  const mask = document.getElementById("camDeviceMask");
+  const list = document.getElementById("camDeviceList");
+  if (!mask || !list) return;
+  mask.classList.add("on");
+  list.innerHTML = '<div class="muted" style="font-size:12px;padding:4px 12px">正在读取摄像头列表…（首次会请求一次采集权限）</div>';
+  const devs = await OrbCamPick.list();
+  const cur = OrbCamPick.get();
+  const rows = [{ deviceId: "", label: "系统默认摄像头" }].concat(devs);
+  list.innerHTML = "";
+  rows.forEach((d) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "chip" + (cur === d.deviceId ? " sel" : "");
+    b.style.cssText = "display:block;width:calc(100% - 24px);margin:0 12px 7px;text-align:left;white-space:normal";
+    b.textContent = (cur === d.deviceId ? "✓ " : "") + d.label;
+    b.title = d.deviceId || "跟随 Windows 当前默认采集设备";
+    b.addEventListener("click", () => chooseCamDevice(d));
+    list.appendChild(b);
+  });
+  if (!devs.length) {
+    list.innerHTML = '<div class="muted" style="font-size:12px;padding:4px 12px">没检测到摄像头，或采集权限被拒绝。仍可保持「系统默认」。</div>';
+  }
+}
+document.getElementById("camDeviceCancel").addEventListener("click", closeCamDevicePick);
+document.getElementById("camDeviceMask").addEventListener("click", (e) => {
+  if (e.target.id === "camDeviceMask") closeCamDevicePick();
+});
+renderCamDeviceLabel();
 
 /* ---------- 设置 › 录屏：音频来源 / 摄像头小框 / 预览模式 ----------
  * 与 recPrefs 同一模式：主进程落盘（set-recaudio / set-reccam），渲染层只发
@@ -14117,6 +14195,8 @@ async function pvOpenPreview() {
     try {
       r = await orb.camStageOpen({
         cam: Object.assign({}, camPrefs),
+        /* 设备偏好走 IPC 传，不靠跨窗口 localStorage（分区/写盘时序都不可靠）。 */
+        deviceId: OrbCamPick.get(), deviceLabel: OrbCamPick.label(),
         /* 录制区域（0..1 比例）必须显式带过去：摆位层的可摆放边界就是它。
            全屏时 recRegionRatio() 返回 null，这里补成 0,0,1,1 的显式整屏 ——
            让"没给"和"就是整屏"在协议上分得开，摆位层才不用去翻跨窗口的 localStorage。 */
@@ -14168,6 +14248,7 @@ async function openFullPreview() {
   try {
     r = await orb.camStageOpen({
       cam: Object.assign({}, camPrefs),
+      deviceId: OrbCamPick.get(), deviceLabel: OrbCamPick.label(),
       region: recRegionRatio() || { x: 0, y: 0, w: 1, h: 1 },
       sub,
     });
@@ -14886,10 +14967,7 @@ function bindRecScreenSettings() {
       next ? "摄像头小框已开启：进「预览模式」摆好位置大小，录屏时按此呈现。" : "摄像头小框已关闭，录屏不再叠加。");
   });
   const dv = document.getElementById("camDevice");
-  if (dv) dv.addEventListener("click", () => {
-    const msg = document.getElementById("camMsg");
-    if (msg) msg.textContent = "暂用系统默认摄像头；多设备选择将在摄像头采集接入后提供。";
-  });
+  if (dv) dv.addEventListener("click", openCamDevicePick);
   document.querySelectorAll("#camShapePick .recskin").forEach((b) => {
     b.addEventListener("click", () => patchCam({ shape: b.dataset.shape }, "camMsg",
       "形状已切换为" + CAM_SHAPE_NAME[b.dataset.shape] + (b.dataset.shape === "circle" ? "（等比缩放）。" : "（可拖边调宽高）。")));
