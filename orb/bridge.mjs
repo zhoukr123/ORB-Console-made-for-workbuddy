@@ -9893,6 +9893,14 @@ async function handle(req, res) {
         error: "急停期间不处理主动开口配置" });
       return;
     }
+    /* 伙伴态未下放任何能力（只读）：除了 drain 领取已授权的表达，其余写入口一律拒绝。
+       在只读态下 test 只给 grant / mode 等控制面写权限，自动是最后一条"参加者"。
+       drain 除外——它是纯读快照（(table 落盘由桥接管），让前台在只读态也能领空话。 */
+    if (action !== "drain" && companionMode.isReadOnly()) {
+      send(res, 403, { ok: false, code: COMPANION_DENY.READ_ONLY, readOnly: true,
+        error: "只读态下开不了主动开口：先在「授权管理」里下放任意一项能力（一项就够），再回来点" });
+      return;
+    }
     let r;
     if (action === "mode") r = proactivity.setMode(String((b && b.mode) || ""));
     else if (action === "grant") r = proactivity.issueGrant({ actor: "host", ttlMs: b.ttlMs });
