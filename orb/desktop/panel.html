@@ -176,7 +176,7 @@
   </header>
 
   <div class="strip">
-    <button class="credit" id="credit" title="控制台本次运行消耗的积分（点击查看明细）">
+    <button class="credit" id="credit" title="本次运行本机 WorkBuddy 消耗的积分（点击查看明细）">
       <svg class="credit-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2 4.5 13.5H11l-1 8.5 8.5-11.5H12l1-8.5Z"/></svg>
       <b id="creditVal">—</b>
       <span class="credit-delta" id="creditDelta"></span>
@@ -238,8 +238,12 @@
       <!-- 实时听：仅伴侣模式显示。点一下说话，识别成文字直接发给伙伴（听，不是让伙伴说）。 -->
       <button class="mic" id="companionMic" title="实时听（伴侣模式）：点一下说话，识别成文字发给伙伴" aria-label="实时听" hidden>
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0"/><path d="M12 18v3"/></svg></button>
-      <button class="send" id="send">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path class="plane" d="M21.4 3.2 3.4 10.4l6.6 2.6 2.6 6.6 8.8-16.4Z"/><path class="plane" d="M10 13 21.4 3.2"/></svg>发送</button>
+      <!-- 发送 ⇄ 终止：同一枚按钮两套图标/文案，靠 .stopping 切，不重建 DOM。
+           终止图标 = 圆角方框里一枚实心方块（「停这一项」），与顶栏急停的「圆+斜杠」明确区分。 -->
+      <button class="send" id="send" type="button" data-mode="send" title="发送" aria-label="发送">
+        <svg class="ico-send" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path class="plane" d="M21.4 3.2 3.4 10.4l6.6 2.6 2.6 6.6 8.8-16.4Z"/><path class="plane" d="M10 13 21.4 3.2"/></svg><span class="lbl-send">发送</span>
+        <svg class="ico-stop" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4.4" y="4.4" width="15.2" height="15.2" rx="4.2"/><rect class="stop-core" x="9" y="9" width="6" height="6" rx="1.5" fill="currentColor" stroke="none"/></svg><span class="lbl-stop">终止</span>
+      </button>
     </div>
   </div>
 
@@ -1290,7 +1294,7 @@
         </div>
         <div class="row2 slot-actions">
           <span class="login-row" style="display:inline-flex;align-items:center">
-            <button class="pri" id="wb-login" title="打开 codebuddy-login.cmd 登录 CodeBuddy CLI。后台派发失败、积分恒 0 时，多半是这里没登录">打开登录脚本</button>
+            <button class="pri" id="wb-login" title="打开 codebuddy-login.cmd 登录 CodeBuddy CLI。后台派发失败时多半是这里没登录；积分显示读的是 WorkBuddy 用量库，与此无关">打开登录脚本</button>
             <span class="hint">登录后才派得动后台任务</span>
           </span>
           <button id="wb-redetect" title="重新检测系统里是否已安装 CodeBuddy CLI（装完后点它即可，无需重启控制台）">重新检测</button>
@@ -1901,6 +1905,58 @@ const API = (() => {
 const msgs = document.getElementById('msgs');
 const input = document.getElementById('input');
 const sendBtn = document.getElementById('send');
+
+/* ---------- 发送 ⇄ 终止：只管当前这一单 ----------
+ * 任务派出去（poll 起轮询）→ 按钮变「终止」；输入框里出现新文字 → 立刻变回「发送」。
+ * 终止走 /api/job/<id>/abort：桥侧 abortJob 只 taskkill 这一单 jobProcs 里的进程。
+ * 绝不碰 /api/stop —— 那是全局急停，会断前台执行与录制、卸触发器、拒绝新任务。 */
+/* SEND_STOP_MODE_BEGIN（运行时桩测试按此边界提取，勿移动标记） */
+let activeJobId = '';
+let sendMode = 'send';
+let sendAborting = false;
+
+function syncSendMode() {
+  const hasText = !!(input.value && input.value.trim());
+  const next = (activeJobId && !hasText) ? 'stop' : 'send';
+  if (next === sendMode && sendBtn.dataset.mode === next) return;
+  sendMode = next;
+  sendBtn.dataset.mode = next;
+  sendBtn.classList.toggle('stopping', next === 'stop');
+  sendBtn.title = next === 'stop'
+    ? '终止当前这一项任务：只停它自己的进程，不影响其它任务，也不是急停'
+    : '发送';
+  sendBtn.setAttribute('aria-label', next === 'stop' ? '终止当前任务' : '发送');
+}
+function setActiveJob(id) {
+  if (!id) return;
+  activeJobId = String(id);
+  syncSendMode();
+}
+function clearActiveJob(id) {
+  /* 多个任务并行时，只清掉自己那一单，别把别人的终止入口顺手撤了。 */
+  if (id && activeJobId && activeJobId !== String(id)) return;
+  activeJobId = '';
+  syncSendMode();
+}
+async function abortActiveJob() {
+  if (!activeJobId || sendAborting) return;
+  const id = activeJobId;
+  sendAborting = true;
+  sendBtn.classList.add('aborting');
+  try {
+    const r = await post('/api/job/' + encodeURIComponent(id) + '/abort', { reason: '面板·终止当前任务' });
+    addMsg('Orb', r && r.ok
+      ? '已终止当前这一项任务（只停了它的进程，其它任务与控制台不受影响）。'
+      : '这一单已经结束了，不用再终止。', 'sys');
+  } catch (e) {
+    addMsg('Orb', '终止失败：' + esc(String((e && e.message) || e)), 'err');
+  } finally {
+    sendAborting = false;
+    sendBtn.classList.remove('aborting');
+    clearActiveJob(id);
+  }
+}
+/* SEND_STOP_MODE_END */
 const attachBtn = document.getElementById('attach');
 const attachBar = document.getElementById('attachBar');
 const toolsBox = document.getElementById('tools');
@@ -2291,7 +2347,8 @@ function render() {
 }
 
 function syncBusy() {
-  sendBtn.disabled = frontBusy;
+  /* 终止态永远可点：前台忙是另一条通道的事，不能把「停当前这一单」的刹车锁住。 */
+  sendBtn.disabled = frontBusy && sendBtn.dataset.mode !== 'stop';
   const busy = !!(frontBusy || runningJobs > 0);
   /* 边沿触发陪伴台词：进入忙碌念"执行中"，退出忙碌由 onTaskDone / onTaskFail 收尾，
      这里只翻状态位，不念"完成"（避免和完成台词叠在一起）。 */
@@ -4796,6 +4853,9 @@ function pollSilent(jobId, handler) {
 function poll(id, node, taskText, silent, tStart) {
   // 优先 SSE 实时推送（生成即到屏，替代原 2s 轮询）；不支持或出错退回原轮询，零退化。
   const t0 = tStart || Date.now();
+  /* 非静默任务一进入轮询就把按钮切到「终止」。挂在这里而不是某个派发函数里，
+     是因为后台 / 结构化 / 视觉接管的派发路径都汇到 poll，一处挂接全覆盖。 */
+  if (!silent) setActiveJob(id);
   let es = null;
   let legacyTimer = null;
   let tickTimer = null;
@@ -4900,6 +4960,8 @@ function poll(id, node, taskText, silent, tStart) {
 
   const stop = () => {
     cancelStream();
+    /* 轮询收尾（完成 / 失败 / 中止 / 状态丢失）都走这里：按钮回正为「发送」。 */
+    clearActiveJob(id);
     if (es) { try { es.close(); } catch {} es = null; }
     if (legacyTimer) { clearInterval(legacyTimer); legacyTimer = null; }
     if (tickTimer) { clearInterval(tickTimer); tickTimer = null; }
@@ -15642,6 +15704,8 @@ function autoGrow() {
   input.style.height = Math.min(input.scrollHeight, 132) + 'px';
 }
 input.addEventListener('input', autoGrow);
+/* 用户一敲新文字就变回「发送」；把文字删干净且任务还在跑时又变回「终止」。 */
+input.addEventListener('input', syncSendMode);
 /* 打字期间把只读预取 / CLI 预热跑起来：发送时命中的是已完成的结果。
    失败一律静默，预取永远不是派发的前置依赖。 */
 input.addEventListener('input', () => { try { prefetch.note(input.value); } catch {} });
@@ -15666,7 +15730,10 @@ input.addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); }
   if (e.key === 'Escape') window.orb.closePanel();
 });
-sendBtn.addEventListener('click', send);
+sendBtn.addEventListener('click', () => {
+  if (sendBtn.dataset.mode === 'stop') abortActiveJob();
+  else send();
+});
 attachBtn.addEventListener('click', pickAttachments);
 
 /* ---------- 链接附件（粘贴网址 / B 站分享文案） ----------
@@ -16138,14 +16205,13 @@ function removeConvsItem(id) {
 }
 
 /* ---------------- 积分 / 额度 ----------------
- * 只统计「ORB 控制台自己花掉的」积分，不统计用户正在交谈的那个 WorkBuddy 对话。
- *
- * 归因在 bridge 侧做：派发后台任务前后各快照一次 WorkBuddy 的用量库，
- *   · 派发期间**新出现**的会话 → 认定是这次任务建的，整段计入；
- *   · 之前就存在的会话（含用户正在聊的对话）→ 一律不计，它涨多少都不算到 ORB 头上。
- * 所以面板这里拿到的 credits 就是"控制台这次对话"的消耗。纯本地只读，不发外网请求。
- *
- * 刷新节奏刻意比主状态轮询慢（20s），页面隐藏时完全不刷。 */
+ * 双口径（2026-11-14 修正「花了积分却恒 0」）：
+ *   · 主数值 allDelta = 本机 WorkBuddy **全部会话**自 ORB 启动以来的积分增量。
+ *     以前刻意排除用户正在聊的对话，加上 CLI -p 任务根本不写 session_usage，
+ *     两头落空 → 显示永远 0。现在用启动基线相减，用户一消耗就会涨。
+ *   · credits = ORB 后台派发任务单独归因的那笔，明细里单列，两者不互相冒充。
+ * 数据源是 WorkBuddy 本地用量库，纯本地只读，不发外网请求。
+ * 10 秒轮询；页面隐藏时跳过，重新可见/手动点开时立即补刷。 */
 const creditBtn = document.getElementById('credit');
 const creditMask = document.getElementById('creditMask');
 let creditLast = null;   // 上一次读到的累计值，用来算增量
@@ -16158,8 +16224,13 @@ function fmtCredit(n) {
   return n >= 100 ? Math.round(n).toString() : (Math.round(n * 10) / 10).toString();
 }
 
-async function refreshCredits() {
-  if (document.hidden) return;
+/* 库读不到时 allDelta 为 null，回退到旧的 ORB 派发口径，而不是显示一个假 0。 */
+function creditShown(d) {
+  return (typeof d.allDelta === 'number' && isFinite(d.allDelta)) ? d.allDelta : d.credits;
+}
+
+async function refreshCredits(force) {
+  if (document.hidden && !force) return;
   let d = null;
   try { d = await api('/api/credits'); } catch { /* 忽略：额度是锦上添花，不能拖垮面板 */ }
   if (!d || !d.ok) {
@@ -16171,20 +16242,21 @@ async function refreshCredits() {
   creditBtn.classList.remove('err');
   creditData = d;
 
+  const shown = creditShown(d);
   const prev = creditLast;
-  creditLast = d.credits;
-  document.getElementById('creditVal').textContent = fmtCredit(d.credits);
+  creditLast = shown;
+  document.getElementById('creditVal').textContent = fmtCredit(shown);
 
-  if (prev != null && d.credits - prev > 0.01) {
-    const delta = Math.round((d.credits - prev) * 10) / 10;
+  if (prev != null && shown - prev > 0.01) {
+    const delta = Math.round((shown - prev) * 10) / 10;
     document.getElementById('creditDelta').textContent = '+' + (delta < 10 ? delta.toFixed(1) : Math.round(delta));
     creditBtn.classList.remove('bump');
     void creditBtn.offsetWidth;   // 强制重排，让动画能连续触发
     creditBtn.classList.add('bump');
   }
   creditBtn.title =
-    `控制台本次运行已消耗 ${d.credits} 积分\n` +
-    `派发 ${d.tasks} 次 · 最近一次 ${d.last}\n` +
+    `本次运行本机已消耗 ${shown} 积分（WorkBuddy 全部会话）\n` +
+    `其中 ORB 后台任务 ${d.credits} 积分 · 派发 ${d.tasks} 次 · 最近一次 ${d.last}\n` +
     `后台模型 ${d.model || '默认'}${d.running ? '\n有任务正在跑' : ''}\n点击查看明细`;
   if (creditMask.classList.contains('on')) renderCreditDetail();
 }
@@ -16195,17 +16267,19 @@ function renderCreditDetail() {
   if (!d) { body.innerHTML = '<div class="cr-note">暂无数据</div>'; return; }
   const tkRows = Array.isArray(d.tokRecent) ? d.tokRecent : [];
   const customRuns = tkRows.filter((r) => r && r.engine === 'custom').length;
-  /* 派发过但一分没花 → 以前只可能是 CLI 未登录。现在还有第二种解释：
-     任务走了自定义模型（花的是用户自己的额度，本来就不产生积分）。
-     不区分的话，用自定义模型的用户每次打开都被告知「你没登录」，是纯误导。 */
-  const warn = (d.tasks > 0 && d.credits === 0 && !customRuns)
-    ? '<div style="margin-top:10px;padding:8px 10px;border-radius:var(--r-sm);' +
-      /* 别写死浅底配色：深空主题下 --danger-soft 是深底，暗红字压上去几乎看不见。
-         三个值全走令牌，由主题自己保证对比度。 */
-      'background:var(--danger-soft);border:1px solid var(--danger);color:var(--danger);font-size:11.5px;line-height:1.6">' +
-      '派发过 ' + d.tasks + ' 次却没产生消耗 —— 后台走的 CodeBuddy CLI 大概率<b>未登录</b>。' +
-      '双击桌面的 <b>codebuddy-login.cmd</b> 登录一次即可。</div>'
-    : '';
+  /* 不再一口咬定「CLI 未登录」：实测 CLI -p 任务本就不写 session_usage，
+     自定义模型也走用户自己的额度。只在库读不到 / 本次运行确实零增量时给中性说明。 */
+  const noteStyle = 'margin-top:10px;padding:8px 10px;border-radius:var(--r-sm);' +
+    /* 别写死浅底配色：深空主题下 --danger-soft 是深底，暗红字压上去几乎看不见。
+       三个值全走令牌，由主题自己保证对比度。 */
+    'background:var(--danger-soft);border:1px solid var(--danger);color:var(--danger);font-size:11.5px;line-height:1.6';
+  const warn = !d.db
+    ? '<div style="' + noteStyle + '">读不到 WorkBuddy 本地用量库（workbuddy.db），积分数据暂不可用。</div>'
+    : (d.tasks > 0 && d.allDelta === 0 && d.credits === 0 && !customRuns
+      ? '<div style="' + noteStyle + '">派发过 ' + d.tasks + ' 次后台任务，但用量库本次运行没有新增积分：' +
+        'CodeBuddy CLI 的 -p 任务通常不写 session_usage，自定义模型花的是你自己的额度。' +
+        '用 WorkBuddy 客户端模型产生的消耗会随消息落库后在这里出现。</div>'
+      : '');
   /* 任务用量明细：一行一个任务，输入/输出/台词分开列。
      「台词」不是附赠品，它是这个任务真金白银多花的那一笔，所以必须同框。 */
   const tokBlock = tkRows.length
@@ -16226,32 +16300,34 @@ function renderCreditDetail() {
         }).join('') +
         '<div style="font-size:11px;color:var(--muted);margin-top:6px;line-height:1.6">' +
           (customRuns ? '自定义模型的任务花的是你自己的额度，按 token 计，不进上面的积分统计。<br>' : '') +
-          'CLI 的 --output-format text 不报用量，所以纯 CLI 任务只有积分、没有 token。</div>' +
+          'CLI --output-format text 不报 token；-p 任务通常也不写用量库，故纯 CLI 任务不一定进积分账。</div>' +
       '</div>'
     : '';
+  const libraryTotal = typeof d.allTimeAll === 'number' ? d.allTimeAll : d.allTime;
   body.innerHTML =
     '<div class="cr-grid">' +
-      '<div class="cr-cell"><div class="k">本次运行消耗</div><div class="v">' + fmtCredit(d.credits) +
-        '<small>积分</small></div></div>' +
-      '<div class="cr-cell"><div class="k">最近一次任务</div><div class="v">' + esc(d.last) +
-        '<small>积分</small></div></div>' +
+      '<div class="cr-cell"><div class="k">本次运行消耗</div><div class="v">' + fmtCredit(creditShown(d)) +
+        '<small>积分 · 全部会话</small></div></div>' +
+      '<div class="cr-cell"><div class="k">ORB 后台任务</div><div class="v">' + fmtCredit(d.credits) +
+        '<small>积分 · 最近 ' + esc(d.last) + '</small></div></div>' +
       '<div class="cr-cell"><div class="k">后台派发次数</div><div class="v">' + d.tasks +
         '<small>次</small></div></div>' +
-      '<div class="cr-cell"><div class="k">历史累计</div><div class="v">' + fmtCredit(d.allTime) +
-        '<small>积分</small></div></div>' +
+      '<div class="cr-cell"><div class="k">用量库累计</div><div class="v">' + fmtCredit(libraryTotal) +
+        '<small>积分 · 全部会话</small></div></div>' +
     '</div>' +
     tokBlock +
     '<div class="cr-note">' +
       (d.running ? '<b style="color:var(--accent-fg)">有 ' + esc(d.running) + ' 个后台任务正在跑…</b><br>' : '') +
-      '<b>统计口径</b> 只算控制台自己派发出去的后台任务（前台自动化不耗积分）<br>' +
-      '<b>后台模型</b> ' + esc(d.model || '默认（跟随 CLI）') + ' · 已归集 ' + d.sessions + ' 个会话<br>' +
+      '<b>统计口径</b> 主数值＝本机 WorkBuddy 全部会话自 ORB 启动以来的积分增量（含你正在聊的对话）<br>' +
+      '<b>ORB 后台任务</b> 单独归因：只算派发期间新建并继续增长的会话，已归集 ' + d.sessions + ' 个<br>' +
+      '<b>后台模型</b> ' + esc(d.model || '默认（跟随 CLI）') + '<br>' +
       '<b>起始</b> ' + new Date(d.since).toLocaleString('zh-CN') + '（重启 ORB 归零）<br>' +
-      '<span style="opacity:.75">数据源：WorkBuddy 本地用量库，只读；每 20 秒自动刷新</span>' +
+      '<span style="opacity:.75">数据源：WorkBuddy 本地用量库，只读；每 10 秒自动刷新</span>' +
     '</div>' + warn;
 }
 
 creditBtn.addEventListener('click', async () => {
-  await refreshCredits();
+  await refreshCredits(true);
   renderCreditDetail();
   creditMask.classList.add('on');
 });
@@ -16260,11 +16336,13 @@ creditMask.addEventListener('click', (e) => {
 });
 document.getElementById('creditClose').addEventListener('click', () => creditMask.classList.remove('on'));
 document.getElementById('creditRefresh').addEventListener('click', async () => {
-  await refreshCredits();
+  await refreshCredits(true);
   renderCreditDetail();
 });
-setInterval(() => refreshCredits(), 20000);
-refreshCredits();
+setInterval(() => refreshCredits(), 10000);
+/* 悬浮窗从隐藏恢复时立刻补一次，避免用户看到的还是隐藏前的旧数字。 */
+document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshCredits(true); });
+refreshCredits(true);
 document.getElementById('histMask').addEventListener('click', (e) => {
   // 点击遮罩空白处关闭（点条目本身不关，交给条目自己的处理）
   if (e.target.id === 'histMask') e.target.classList.remove('on');
@@ -17449,7 +17527,8 @@ function renderStop(s) {
        ② 记下时刻，让随后 15s 内到达的迟到结果也不许按成功收尾。
      旧实现里「已急停」系统消息下面还出现傲娇的「好了好了，拿去」，
      就是因为成功台词走的是另一条链路，这里什么都没拦。 */
-  if (!wasOn && stopOn) { try { markTaskAbort('stop'); } catch {} }
+  /* 全局急停已经把所有单子停了，别再留一个指向已死任务的「终止」按钮。 */
+  if (!wasOn && stopOn) { try { markTaskAbort('stop'); } catch {} try { clearActiveJob(); } catch {} }
   // 顶栏那枚
   const b = document.getElementById('stopBtn');
   if (b) {
@@ -20855,7 +20934,7 @@ window.orb.onAvatar((url) => { if (url) document.getElementById('avatar').src = 
     try { ok = !!(await window.orb.openCliLogin()); } catch (e) { ok = false; }
     if (msg) {
       msg.textContent = ok
-        ? '✅ 已打开登录窗口，按提示扫码 / 填账号完成登录。\n登录成功后后台任务才能派动（派发失败、积分恒 0 基本都是没登录）。'
+        ? '✅ 已打开登录窗口，按提示扫码 / 填账号完成登录。\n登录成功后后台任务才能派动；积分显示读的是 WorkBuddy 本地用量库，与 CLI 登录无关。'
         : '❌ 没能打开登录脚本。\n请手动在命令行执行 codebuddy，按提示选择登录方式并在浏览器完成认证'
           + '（会话内输入 /login 可重新登录）；若 CLI 不在 PATH 中，先设置环境变量 ORB_WB_CLI 或在 orb/local.conf 里写 wbCli。';
     }

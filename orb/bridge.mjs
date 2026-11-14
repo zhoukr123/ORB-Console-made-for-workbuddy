@@ -9071,17 +9071,16 @@ function rtOpenBrowser() {
 
 /* ══════════ 积分 / 额度 ══════════
    WorkBuddy 把每条消息的真实积分消耗写进 ~/.workbuddy/workbuddy.db 的
-   session_usage.credit_json（{ 消息ID: 积分 }）。
+   session_usage.credit_json（{ 消息ID: 积分 }）。只读、不写、不联网。
 
-   ★ 关键取舍：不能"取最新那个会话"就完事 —— 那样显示的是用户正在交谈的那个
-     WorkBuddy 对话的消耗，而不是 ORB 控制台自己花掉的。
-     所以这里做「归因」：只有 ORB 派发出去的后台任务（CLI 一次性执行，每次新建会话）
-     才计入。做法是在 spawnOnce 前后各快照一次 session 表：
-       · 派发期间**新出现**的会话 → 认定是这次任务建的，整段计入；
-       · 之前就存在的会话（比如用户正在用的 WorkBuddy 对话）→ 一律不计，
-         哪怕它在增长也不算，避免把别人的账算到 ORB 头上。
-     之后每次 /api/credits 只补记"已认领会话"的新增，不再认领新会话。
-   只读、不写、不联网。 */
+   ★ 2026-11-14 修正「消耗了积分面板却恒 0」：原先只统计 ORB 派发任务期间新建的
+     会话，但实测 CLI -p 任务压根不往 session_usage 写 credit_json，用户真正在消耗
+     积分的会话又被口径明确排除 —— 两头落空，数字永远是 0。现在给双口径：
+
+       · allDelta（面板主数值）：本次 ORB 运行以来，**本机全部会话**的积分增量。
+         以首次读到库的累计总量为基线，之后同口径相减。用户用模型花钱就会涨。
+       · credits（明细里的「ORB 后台任务」）：保留原来的归因口径，只认 metered
+         派发期间新出现、且后续继续增长的会话。两笔账分开列，不互相冒充。 */
 // ORB_WB_DB 只用于离线单测（指向一份造出来的库），正常运行时不设。
 const WB_DB = process.env.ORB_WB_DB || (() => {
   const home = process.env.USERPROFILE || process.env.HOME || "";
@@ -9107,34 +9106,56 @@ try {
 } catch { /* 首次运行没有文件 */ }
 let creditsBase = null;   // 上一次快照：session_id -> 累计积分
 
+/* 全量口径：与 orbCredits 分开，避免把「本机全部会话」误记成 ORB 自己花的。
+   baseline 在首次成功读到库时建立；读库失败不推进基线、也不伪造 0 增量。 */
+let creditsAllBaseline = null;
+let creditsAllDelta = 0;
+let lastSnapTotal = null;   // 最近一次成功快照的全库累计积分
+
 function saveCreditsAllTime() {
   try { writeJsonAtomic(CREDITS_FILE, { allTime: Math.round(creditsAllTime * 100) / 100, updatedAt: Date.now() }, 1); } catch { /* ignore */ }
 }
 
-/** 快照：读一次 session_usage，返回 Map<sessionId, 该会话累计积分>。 */
+/** 快照：读一次 session_usage，返回 Map<sessionId, 该会话累计积分>。
+    同一趟顺手累加全库总量，供 allDelta 使用 —— 不额外读一次库，两个口径天然同源。 */
 async function snapCredits() {
   const m = new Map();
-  if (!WB_DB || !fsSync.existsSync(WB_DB)) return m;
-  let db = null;
-  try {
-    const { DatabaseSync } = await import("node:sqlite");
-    db = new DatabaseSync(WB_DB, { readOnly: true });
-    for (const r of db.prepare("select session_id, credit_json from session_usage").all()) {
-      let v = 0;
-      try {
-        const o = JSON.parse(r.credit_json || "{}") || {};
-        for (const k of Object.keys(o)) if (typeof o[k] === "number") v += o[k];
-      } catch { /* ignore */ }
-      m.set(String(r.session_id), v);
-    }
-  } catch { /* 库被锁/不存在就当空快照，绝不影响主流程 */ }
-  finally { try { db?.close(); } catch { /* ignore */ } }
+  let total = 0, ok = false;
+  if (WB_DB && fsSync.existsSync(WB_DB)) {
+    let db = null;
+    try {
+      const { DatabaseSync } = await import("node:sqlite");
+      db = new DatabaseSync(WB_DB, { readOnly: true });
+      for (const r of db.prepare("select session_id, credit_json from session_usage").all()) {
+        let v = 0;
+        try {
+          const o = JSON.parse(r.credit_json || "{}") || {};
+          for (const k of Object.keys(o)) if (typeof o[k] === "number") v += o[k];
+        } catch { /* 坏行按 0 计，不影响其它行 */ }
+        m.set(String(r.session_id), v);
+        total += v;
+      }
+      ok = true;
+    } catch { /* 库被锁/不存在就当读失败，绝不影响主流程 */ }
+    finally { try { db?.close(); } catch { /* ignore */ } }
+  }
+  lastSnapTotal = ok ? Math.round(total * 100) / 100 : null;
   return m;
+}
+
+/** 推进全量口径：库被重置/回滚时重设基线，不把负数当消耗。 */
+function trackAllCredits() {
+  if (lastSnapTotal === null) return;
+  if (creditsAllBaseline === null) { creditsAllBaseline = lastSnapTotal; return; }
+  const d = Math.round((lastSnapTotal - creditsAllBaseline) * 100) / 100;
+  if (d < 0) { creditsAllBaseline = lastSnapTotal; creditsAllDelta = 0; return; }
+  creditsAllDelta = d;
 }
 
 /** 用最新快照推进账本。allowNew=true 时才认领新会话（只在派发任务期间开）。 */
 async function pumpCredits(allowNew, before) {
   const now = await snapCredits();
+  trackAllCredits();
   if (!now.size) { creditsBase = now; return 0; }
   const prev = before || creditsBase;
   let add = 0;
@@ -9179,8 +9200,12 @@ async function readCredits() {
   await pumpCredits(false, null);          // 补记已认领会话的增长
   const data = {
     ok: true,
-    scope: "orb",                          // 只统计控制台自己派发的任务
+    scope: "orb",                          // credits 字段的口径仍是 ORB 派发任务
     credits: orbCredits.total,
+    /* 面板主数值：本机全部会话的本次运行增量。库读不到时给 null，面板回退到 credits。 */
+    allDelta: lastSnapTotal === null ? null : creditsAllDelta,
+    allBaseline: creditsAllBaseline,
+    allTimeAll: lastSnapTotal,             // 用量库里全部会话的历史累计
     tasks: orbCredits.tasks,
     last: orbCredits.last,
     running: orbCredits.running,
@@ -9188,7 +9213,7 @@ async function readCredits() {
     since: orbCredits.since,
     sessions: orbSessions.size,
     model: WB_MODEL || "",
-    db: !!creditsBase,
+    db: lastSnapTotal !== null,
     /* 本次运行的任务用量明细（最近 20 条），任务与人格台词分开给，
        面板据此显示「这个任务一共花了多少」—— 两笔都算在同一个任务头上。 */
     tokRecent: TOK.history,

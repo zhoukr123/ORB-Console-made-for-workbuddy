@@ -4149,3 +4149,53 @@ html.no-motion .tk-strip, html.no-motion .tk-strip .art-detail { animation: none
 .wb-ask-opt:active { transform: scale(.99); }
 .wb-ask-label { font-weight: 600; }
 .wb-ask-desc { margin-top: 3px; color: var(--fg-soft, #6b7280); font-size: 12px; font-weight: 400; }
+
+/* ===== 发送 ⇄ 终止（只停当前这一单，不是全局急停） =====
+   同一枚按钮两套图标 / 文案，靠 .stopping 切换，不重建 DOM。
+   颜色全部走主题变量：默认 / t1 / t2 / t3 / t4 自动跟随，无写死色值。 */
+.send .ico-stop, .send .lbl-stop { display: none; }
+.send .ico-send { display: block; }
+.send .lbl-send { display: inline; }
+.send.stopping .ico-send, .send.stopping .lbl-send { display: none; }
+.send.stopping .ico-stop { display: block; }
+.send.stopping .lbl-stop { display: inline; }
+
+/* 终止态改走危险色软底 + 内描边。用 box-shadow 而不是 border：
+   .send 基类是 border:none，加 1px 边框会让按钮尺寸跳一下。
+   [data-theme] 前缀把特异性抬到与各主题覆盖规则同级，写在文件末尾即生效。 */
+.send.stopping,
+[data-theme] .send.stopping {
+  background: var(--danger-soft);
+  color: var(--danger);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--danger) 52%, transparent),
+              0 1px 3px color-mix(in srgb, var(--danger) 18%, transparent);
+}
+.send.stopping:hover,
+[data-theme] .send.stopping:hover {
+  background: var(--danger-soft);
+  color: var(--danger);
+  box-shadow: inset 0 0 0 1px var(--danger),
+              0 4px 12px color-mix(in srgb, var(--danger) 26%, transparent);
+}
+.send.stopping:active { transform: translateY(0) scale(.97); }
+/* 白色高光在浅色 danger-soft 上会糊成一片，压低透明度 */
+.send.stopping::after { opacity: .26; }
+
+/* 切换瞬间图标淡入放大；中心方块缓慢呼吸 = 这一单还活着、随时可以叫停。 */
+@keyframes stopIconIn { from { opacity: 0; transform: scale(.72); } to { opacity: 1; transform: scale(1); } }
+@keyframes stopCorePulse { 0%, 100% { opacity: 1; } 50% { opacity: .45; } }
+.send.stopping .ico-stop { transform-origin: 50% 50%; animation: stopIconIn .26s var(--ease) both; }
+.send.stopping .stop-core { transform-origin: 50% 50%; animation: stopCorePulse 1.8s ease-in-out infinite; }
+/* 请求在飞：停掉呼吸，避免看起来还能再点一次 */
+.send.aborting { cursor: progress; }
+.send.aborting .ico-stop { animation: none; opacity: .55; }
+.send.aborting .stop-core { animation: none; }
+
+@media (prefers-reduced-motion: reduce) {
+  .send.stopping .ico-stop, .send.stopping .stop-core { animation: none; }
+  .send.stopping:hover, .send.stopping:active { transform: none; }
+}
+html.no-motion .send.stopping .ico-stop,
+html.no-motion .send.stopping .stop-core { animation: none; }
+html.no-motion .send.stopping:hover,
+html.no-motion .send.stopping:active { transform: none; }
