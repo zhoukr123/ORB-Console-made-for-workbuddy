@@ -546,6 +546,16 @@ function pruneLocales(outDir) {
 function pruneNodeModules(outDir) {
   const nm = path.join(outDir, 'resources', 'node_modules');
   const dead = ['onnxruntime-web', 'onnxruntime-node', 'onnxruntime-common'];
+  /* 精简版追加剔除（2026-12-06，约 41MB）：
+     - @img（sharp 原生二进制 27.9MB）：sharp 只被 orb/tools 的图集生成/检查脚本
+       引用（webp-to-atlas / check-atlas-matte / check-sprite-align），这些都是
+       **构建期工具**，发布包里根本不随包；包内 tools 只有 register-browser-host.mjs，
+       运行时闭包里零引用。
+     - @huggingface（transformers 13MB）：visualAnchor.mjs 的 createClipMatcher
+       动态 import 它做 CLIP 视觉嵌入（C1 档），但它还需联网下 Xenova 模型才工作，
+       且 getExtractor() 整段 try/catch 会降级回 C0（返回 null），离线机上本就用不上。
+     完整版保留这两组，精简版剔除；降级路径已验证不会崩。 */
+  if (SLIM) dead.push('@img', '@huggingface');
   for (const d of dead) {
     const p = path.join(nm, d);
     if (fs.existsSync(p)) {
