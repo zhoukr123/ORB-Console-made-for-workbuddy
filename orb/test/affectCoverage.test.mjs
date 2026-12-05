@@ -64,7 +64,9 @@ test("AF-1 九维 + 两快变量全部有事件能触及，没有一条是「只
 test("AF-2 除手调外，每条事件至少同时改 3 条分量（「多条」不是修辞）", () => {
   const thin = [];
   for (const ev of EVENT_IDS) {
-    if (ev === "affect.user-mood") continue;   // 位移式，不走增量表
+    /* 位移式事件（手调 / 换人格）在表里是空条目，它们的位移由 setMood / setPersona
+       唯一确定，不参与「至少改 3 维」这条增量纪律。 */
+    if (ev === "affect.user-mood" || ev === "affect.persona") continue;
     const n = dimsTouchedBy(ev).length;
     if (n < 3) thin.push(ev + ":" + n);
   }

@@ -1,0 +1,1438 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<meta name="description" content="ORB 2.5D 桌宠渲染页（基于 Anime2.5DRig，MIT）">
+<title>ORB 2.5D 桌宠</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23421827'/%3E%3Ctext x='16' y='23' font-size='20' font-family='sans-serif' font-weight='800' text-anchor='middle' fill='%23ff9cb0'%3EA%3C/text%3E%3C/svg%3E">
+<link rel="stylesheet" href="lib/app.css">
+<style>
+/* ORB 桌宠页覆盖：app.css 里 body.obs #stage 铺满 100vw/100vh（原为 OBS 全屏取帧用），
+   在透明桌宠窗里会把 1024 画布 fit 到整屏高 → 角色近满屏。这里改成居中的方形舞台，
+   占屏比对齐 Live2D 档，角色不再撑满屏幕；只作用于 obs 模式，不影响编辑器页。 */
+body.obs #stage{
+  position:fixed!important;
+  inset:auto!important;
+  left:50%!important; top:50%!important;
+  transform:translate(-50%,-50%);
+  width:min(74vh,92vw)!important;
+  height:min(74vh,92vw)!important;
+  max-height:1180px;
+  background:transparent!important;
+  cursor:default;
+}
+/* ---- ORB 能力状态气泡（2026-12-03）----
+   控制台 19 类能力共用一个玻璃质感气泡，靠图标 / 主色 / 微动画区分。
+   只在 body.obs 桌宠态显示，编辑器页保持原样。气泡不接管点击。 */
+/* 位置：由 status-bubble.js 的 place() 按 viewport（模型画布）实测屏幕坐标
+   动态锚定到额头旁 —— left/top 都是 JS 写入的像素值。默认给一组值仅为首帧兜底。
+   模型在屏幕左半边 → 气泡在模型右侧（箭头朝左指回角色）；右半边 → .sb-flip 镜像。
+   配色：主色取主题 --accent（--ac-rgb 由主进程 themeVarsScript 注入），
+   STATUS_META 的类型色只作主题缺席时的兜底 —— 保证换肤后气泡同步跟随。 */
+#orbStatusBubble{
+  display:none; position:absolute; z-index:40; left:68%; top:14%;
+  align-items:center; gap:8px; padding:7px 13px 7px 10px;
+  border:1px solid rgba(var(--ac-rgb,184,166,255),.38); border-radius:14px;
+  background:linear-gradient(135deg, rgba(var(--ac-rgb,184,166,255),.16), rgba(26,22,32,.90) 62%);
+  color:#f7f3fa;
+  -webkit-backdrop-filter:blur(12px); backdrop-filter:blur(12px);
+  box-shadow:0 8px 26px rgba(0,0,0,.32), 0 0 0 1px rgba(var(--ac-rgb,184,166,255),.08) inset, inset 0 1px 0 rgba(255,255,255,.07);
+  font:500 12px/1.25 "Segoe UI",system-ui,sans-serif; letter-spacing:.02em;
+  white-space:nowrap; pointer-events:none; opacity:0;
+  transform:translate(10px,-50%) scale(.94); transform-origin:left center;
+  transition:opacity .2s ease, transform .24s cubic-bezier(.2,.9,.25,1.12);
+}
+body.obs #orbStatusBubble{ display:flex; }
+#orbStatusBubble.show{ opacity:1; transform:translate(0,-50%) scale(1); }
+/* 箭头移到左侧中部，指回角色头部；底色与气泡渐变左端一致。 */
+#orbStatusBubble::after{
+  content:""; position:absolute; left:-5px; top:50%; width:9px; height:9px;
+  transform:translateY(-50%) rotate(45deg);
+  background:rgba(30,26,38,.94); border-left:1px solid rgba(var(--ac-rgb,184,166,255),.38);
+  border-bottom:1px solid rgba(var(--ac-rgb,184,166,255),.38);
+}
+#orbStatusBubble.pop{ animation:sb-pop .34s cubic-bezier(.2,.9,.25,1.2); }
+@keyframes sb-pop{ 0%{transform:translate(0,-50%) scale(1)} 42%{transform:translate(3px,-50%) scale(1.07)} 100%{transform:translate(0,-50%) scale(1)} }
+/* 镜像态：模型在屏幕右半边时气泡移到头部左侧，箭头改到右侧指回角色。
+   由 status-bubble.js 按【模型画布 viewport 的实测中心】切换 .sb-flip；
+   left/top 同由 place() 写入，这里只覆盖 transform-origin 与入场动画方向。 */
+#orbStatusBubble.sb-flip{ transform-origin:right center; transform:translate(-10px,-50%) scale(.94); }
+#orbStatusBubble.sb-flip.show{ transform:translate(0,-50%) scale(1); }
+#orbStatusBubble.sb-flip::after{ left:auto; right:-5px; border-left:0;
+  border-right:1px solid rgba(var(--ac-rgb,184,166,255),.38); }
+#orbStatusBubble.sb-flip.pop{ animation:sb-pop-flip .34s cubic-bezier(.2,.9,.25,1.2); }
+@keyframes sb-pop-flip{ 0%{transform:translate(0,-50%) scale(1)} 42%{transform:translate(-3px,-50%) scale(1.07)} 100%{transform:translate(0,-50%) scale(1)} }
+.sb-icon{ width:22px; height:22px; flex:0 0 22px; color:var(--sb-accent,#d8c8ff); }
+.sb-icon svg{ width:22px; height:22px; display:block; fill:none; stroke:currentColor; stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round; }
+.sb-dot{ width:6px; height:6px; border-radius:50%; background:var(--sb-accent,#d8c8ff); box-shadow:0 0 0 3px rgba(255,255,255,.10); animation:sb-breathe 1.8s ease-in-out infinite; }
+@keyframes sb-breathe{ 0%,100%{opacity:.45; transform:scale(.85)} 50%{opacity:1; transform:scale(1.12)} }
+.sb-text b{ font-weight:500; }
+.sb-text span{ display:block; margin-top:1px; font-size:10px; font-weight:400; opacity:.62; max-width:180px; overflow:hidden; text-overflow:ellipsis; }
+#orbStatusBubble.sb-think .sb-icon circle{ animation:sb-wave 1.05s ease-in-out infinite; }
+#orbStatusBubble.sb-think .sb-icon circle:nth-child(2){ animation-delay:.13s }
+#orbStatusBubble.sb-think .sb-icon circle:nth-child(3){ animation-delay:.26s }
+@keyframes sb-wave{ 0%,100%{opacity:.28; transform:translateY(0)} 45%{opacity:1; transform:translateY(-3px)} }
+#orbStatusBubble.sb-voice .sb-icon .wave{ animation:sb-wave 1s ease-in-out infinite; transform-origin:center }
+#orbStatusBubble.sb-voice .sb-icon .wave:nth-of-type(2){ animation-delay:.2s }
+#orbStatusBubble.sb-screen .sb-icon .scan{ animation:sb-scan 1.6s ease-in-out infinite }
+@keyframes sb-scan{ 0%{transform:translateY(-5px);opacity:0} 20%{opacity:1} 80%{opacity:1} 100%{transform:translateY(8px);opacity:0} }
+#orbStatusBubble.sb-capture .sb-icon .rec{ animation:sb-breathe 1s ease-in-out infinite }
+#orbStatusBubble.sb-video .sb-icon .film{ animation:sb-march 1.4s linear infinite }
+@keyframes sb-march{ to{stroke-dashoffset:-12} }
+#orbStatusBubble.sb-search .sb-icon{ animation:sb-search 1.9s ease-in-out infinite }
+@keyframes sb-search{ 0%,100%{transform:rotate(0)} 25%{transform:rotate(-11deg)} 65%{transform:rotate(9deg)} }
+#orbStatusBubble.sb-web .sb-icon .flip{ animation:sb-flip 2s ease-in-out infinite; transform-origin:12px 12px }
+@keyframes sb-flip{ 0%,70%,100%{opacity:.35} 80%,90%{opacity:1} }
+#orbStatusBubble.sb-file .sb-icon .scan{ animation:sb-scan 1.6s ease-in-out infinite }
+#orbStatusBubble.sb-write .sb-icon .tip{ animation:sb-write 1.3s ease-in-out infinite; transform-origin:4px 19px }
+@keyframes sb-write{ 0%,100%{transform:rotate(0)} 50%{transform:rotate(-9deg)} }
+#orbStatusBubble.sb-image .sb-icon .sun{ animation:sb-breathe 1.7s ease-in-out infinite; transform-origin:16px 8px }
+#orbStatusBubble.sb-browser .sb-icon .tab{ animation:sb-flip 2.2s ease-in-out infinite }
+#orbStatusBubble.sb-desktop .sb-icon .ripple{ animation:sb-ripple 1.5s ease-out infinite; transform-origin:9px 10px }
+@keyframes sb-ripple{ 0%{opacity:.8; transform:scale(.4)} 100%{opacity:0; transform:scale(1.35)} }
+#orbStatusBubble.sb-memory .sb-icon .spark{ animation:sb-breathe 1.4s ease-in-out infinite; transform-origin:18px 6px }
+#orbStatusBubble.sb-workflow .sb-icon .gear{ animation:sb-spin 3.4s linear infinite; transform-origin:12px 12px }
+@keyframes sb-spin{ to{transform:rotate(360deg)} }
+#orbStatusBubble.sb-plugin .sb-icon .piece{ animation:sb-wobble 2s ease-in-out infinite; transform-origin:12px 12px }
+@keyframes sb-wobble{ 0%,100%{transform:rotate(0)} 45%{transform:rotate(7deg)} }
+#orbStatusBubble.sb-team .sb-icon circle{ animation:sb-wave 1.5s ease-in-out infinite }
+#orbStatusBubble.sb-team .sb-icon circle:nth-child(2){ animation-delay:.15s }
+#orbStatusBubble.sb-team .sb-icon circle:nth-child(3){ animation-delay:.3s }
+#orbStatusBubble.sb-stop .sb-icon{ animation:sb-breathe .85s ease-in-out infinite }
+#orbStatusBubble.sb-idle .sb-icon circle{ animation:sb-wave 2.2s ease-in-out infinite }
+#orbStatusBubble.sb-idle .sb-icon circle:nth-child(2){ animation-delay:.3s }
+#orbStatusBubble.sb-idle .sb-icon circle:nth-child(3){ animation-delay:.6s }
+@media (prefers-reduced-motion:reduce){ #orbStatusBubble *,#orbStatusBubble{ animation:none!important; transition:none } }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand"><span class="brand-mark" aria-hidden="true">A</span><div><h1>Anime2.5DRig</h1><span>2.5D AVATAR STUDIO · <span id="appVersion">v2.0</span></span></div></div>
+  <div class="sample-actions" role="group" aria-label="サンプルを読み込む">
+    <button class="btn" type="button" data-sample="A" title="sample2.psd を読み込む">サンプルA</button>
+    <button class="btn" type="button" data-sample="B" title="sample.psd を読み込む">サンプルB</button>
+  </div>
+  <span id="modelName">モデル未読込</span>
+  <button class="obs-chip" type="button" id="obsChip" hidden title="OBS連携の設定を開く">OBS</button>
+  <div class="header-actions">
+    <button class="btn primary" type="button" id="btnOpen" title="PSDを開く（Ctrl+O）">PSDを開く</button>
+    <div class="btn-group" role="group" aria-label="履歴">
+      <button class="btn icon" type="button" id="btnUndo" disabled title="元に戻す（Ctrl+Z）" aria-label="元に戻す">↶</button>
+      <button class="btn icon" type="button" id="btnRedo" disabled title="やり直す（Ctrl+Shift+Z）" aria-label="やり直す">↷</button>
+    </div>
+    <button class="btn" type="button" id="btnPause" data-model-action disabled aria-pressed="false" title="一時停止（Space）">一時停止</button>
+    <button class="btn" type="button" id="btnPng" data-model-action disabled title="現在のポーズを透過PNGで保存">PNG保存</button>
+    <button class="btn" type="button" id="btnRecord" data-model-action disabled title="モーションを動画で保存">録画</button>
+    <button class="btn" type="button" id="btnReadme">使い方</button>
+  </div>
+</header>
+<div id="main">
+  <div id="stage" class="checker">
+    <div id="viewport">
+      <canvas id="cv" aria-label="アバターのプレビュー"></canvas>
+      <svg id="overlay" aria-hidden="true"></svg>
+    </div>
+    <div id="orbStatusBubble" role="status" aria-live="polite" aria-label="ORB 当前状态">
+      <span class="sb-icon" aria-hidden="true"></span>
+      <span class="sb-dot" aria-hidden="true"></span>
+      <span class="sb-text"><b>在想</b><span></span></span>
+    </div>
+    <div id="stageLabel">PREVIEW <span>背景の市松模様は出力されません</span></div>
+    <div id="stageTools">
+      <span id="recBadge" hidden>● REC</span>
+      <button class="stage-btn" type="button" id="btnAnchorMode" data-model-action disabled aria-pressed="false" title="アンカー編集（E）">アンカー編集</button>
+      <button class="stage-btn" type="button" id="btnZoom" title="ホイールで拡大、ドラッグで移動。クリックで全体表示（F）">全体</button>
+      <span id="fps" aria-hidden="true"></span>
+    </div>
+    <div id="anchorHint" hidden>点をドラッグして基準位置を調整（矢印キーで1px・Shift+矢印で10px）。Esc または E で終了</div>
+    <div id="camPreview" hidden>
+      <canvas id="camCanvas" width="192" height="144" aria-label="カメラ映像のプレビュー"></canvas>
+      <button type="button" id="camPreviewClose" aria-label="カメラ映像を隠す" title="カメラ映像を隠す">✕</button>
+    </div>
+    <div id="appStatus" role="status" aria-live="polite">PSDを読み込むと編集を始められます</div>
+    <div id="drop">
+      <div class="drop-symbol" aria-hidden="true">＋</div><p class="eyebrow">YOUR ART, IN MOTION</p>
+      <h2>イラストに、動きを。</h2>
+      <p>パーツ分けしたPSDをドロップ。<br>目・口・髪を読み取り、その場で動き出します。</p>
+      <p class="drop-hint">RGB / 8bit PSD・128MBまで<br>レイヤー名は face / eyewhite / mouth_open や「顔・白目・前髪」など。フォルダにも対応。</p>
+      <div class="btns drop-actions">
+        <button class="btn primary" type="button" id="btnFile">PSDファイルを選ぶ</button>
+        <button class="btn" type="button" data-sample="A" title="sample2.psd を読み込む">サンプルAを読み込む</button>
+        <button class="btn" type="button" data-sample="B" title="sample.psd を読み込む">サンプルBを読み込む</button>
+        <button class="btn" type="button" id="btnReadme2">READMEを読む</button>
+      </div>
+      <div class="progress" id="loadProgress" hidden><span></span></div>
+      <p id="dropStatus"></p>
+      <button class="btn" type="button" id="btnCancelLoad" hidden>読み込みを中止</button>
+      <input type="file" id="fileInput" accept=".psd,.json,application/json" hidden>
+    </div>
+  </div>
+  <div id="panel">
+    <div class="panel-head"><div><p class="eyebrow">WORKSPACE</p><h2>モデルを調整</h2></div>
+      <div class="panel-head-actions"><button class="btn compact" type="button" id="btnShortcuts" title="キーボードショートカット（?）">ショートカット</button><button class="btn compact" type="button" id="btnCollapse">すべて畳む</button></div></div>
+    <label class="search-box">設定を検索<input type="search" id="controlSearch" placeholder="目、髪、口、レイヤー…" autocomplete="off"></label>
+    <p id="searchEmpty" hidden>一致する設定がありません</p>
+
+    <section class="sec" data-sec="auto"><h2>自動</h2>
+      <div class="toggles">
+        <button type="button" class="tg on" id="tgIdle">アイドル</button>
+        <button type="button" class="tg on" id="tgBlink">自動まばたき</button>
+        <button type="button" class="tg on" id="tgRand">ランダム動作</button>
+        <button type="button" class="tg on" id="tgTalk">ランダム口パク</button>
+        <button type="button" class="tg" id="tgCam">カメラ追従</button>
+        <button type="button" class="tg" id="tgMouse">マウス追従</button>
+        <button type="button" class="tg" id="tgMic">マイク口パク</button>
+        <button type="button" class="tg on" id="tgPhys">髪の物理</button>
+      </div>
+    </section>
+    <section class="sec" data-sec="preset"><h2>表情プリセット</h2>
+      <div class="btns presets">
+        <button class="btn" type="button" data-preset="neutral">通常<kbd>1</kbd></button>
+        <button class="btn" type="button" data-preset="smile">笑顔<kbd>2</kbd></button>
+        <button class="btn" type="button" data-preset="usume">薄目<kbd>3</kbd></button>
+        <button class="btn" type="button" data-preset="surprise">驚き<kbd>4</kbd></button>
+        <button class="btn" type="button" data-preset="jito">ジト目<kbd>5</kbd></button>
+        <button class="btn" type="button" data-preset="winkL">ウインク左<kbd>6</kbd></button>
+        <button class="btn" type="button" data-preset="winkR">ウインク右<kbd>7</kbd></button>
+      </div>
+      <p class="section-hint">同じボタンかキーをもう一度押すと解除。<kbd>0</kbd> で解除。</p>
+    </section>
+    <section class="sec" data-sec="head"><h2>顔の向き</h2>
+      <div class="row"><label>角度 X</label><input type="range" id="pAngleX" min="-1" max="1" step="0.01" value="0"><span class="val"></span></div>
+      <div class="row"><label>角度 Y</label><input type="range" id="pAngleY" min="-1" max="1" step="0.01" value="0"><span class="val"></span></div>
+      <div class="row"><label>角度 Z</label><input type="range" id="pAngleZ" min="-1" max="1" step="0.01" value="0"><span class="val"></span></div>
+    </section>
+    <section class="sec" data-sec="eyes"><h2>目</h2>
+      <div class="row"><label>左目の開き</label><input type="range" id="pEyeL" min="0" max="1" step="0.01" value="1"><span class="val"></span></div>
+      <div class="row"><label>右目の開き</label><input type="range" id="pEyeR" min="0" max="1" step="0.01" value="1"><span class="val"></span></div>
+      <div class="row"><label>視線 X</label><input type="range" id="pEyeX" min="-1" max="1" step="0.01" value="0"><span class="val"></span></div>
+      <div class="row"><label>視線 Y</label><input type="range" id="pEyeY" min="-1" max="1" step="0.01" value="0"><span class="val"></span></div>
+      <div class="row"><label>瞳スケール</label><input type="range" id="pIrisScale" min="0.5" max="1.3" step="0.01" value="1"><span class="val"></span></div>
+      <div class="row"><label>閉じ目スケール左</label><input type="range" id="pEyeScaleL" min="0.5" max="1.5" step="0.01" value="1"><span class="val"></span></div>
+      <div class="row"><label>閉じ目スケール右</label><input type="range" id="pEyeScaleR" min="0.5" max="1.5" step="0.01" value="1"><span class="val"></span></div>
+      <div class="row"><label>閉じやすさ</label><input type="range" id="pEyeEase" min="0" max="1" step="0.01" value="0.3"><span class="val"></span></div>
+      <div class="row"><label>差分 上下</label><input type="range" id="pEyeCY" min="-1" max="1" step="0.01" value="0"><span class="val"></span></div>
+      <div class="row"><label>差分 角度</label><input type="range" id="pEyeCAng" min="-1" max="1" step="0.01" value="0"><span class="val"></span></div>
+    </section>
+    <section class="sec" data-sec="brow"><h2>眉</h2>
+      <div class="row"><label>眉（上下）</label><input type="range" id="pBrow" min="-1" max="1" step="0.01" value="0"><span class="val"></span></div>
+      <div class="row"><label>眉角度 対称</label><input type="range" id="pBrowAngSym" min="-1" max="1" step="0.01" value="0"><span class="val"></span></div>
+      <div class="row"><label>眉角度 左</label><input type="range" id="pBrowAngL" min="-1" max="1" step="0.01" value="0"><span class="val"></span></div>
+      <div class="row"><label>眉角度 右</label><input type="range" id="pBrowAngR" min="-1" max="1" step="0.01" value="0"><span class="val"></span></div>
+    </section>
+    <section class="sec" data-sec="mouth"><h2>口</h2>
+      <div class="row"><label>開き</label><input type="range" id="pMouthOpen" min="0" max="1" step="0.01" value="0"><span class="val"></span></div>
+      <div class="row"><label>形（笑い）</label><input type="range" id="pMouthForm" min="-1" max="1" step="0.01" value="0"><span class="val"></span></div>
+      <div class="row"><label>閉じ口 上下</label><input type="range" id="pMouthCY" min="-1" max="1" step="0.01" value="0"><span class="val"></span></div>
+      <div class="row"><label>閉じやすさ</label><input type="range" id="pMouthEase" min="0" max="1" step="0.01" value="0.72"><span class="val"></span></div>
+      <div class="row"><label>閉じ口 角度</label><input type="range" id="pMouthCAng" min="-1" max="1" step="0.01" value="0"><span class="val"></span></div>
+      <div class="row"><label>口スケール</label><input type="range" id="pMouthScale" min="0.5" max="1.5" step="0.01" value="1"><span class="val"></span></div>
+    </section>
+    <section class="sec" data-sec="bangs"><h2>前髪</h2>
+      <div class="row"><label>揺れ</label><input type="range" id="pFhAmp" min="0" max="3" step="0.01" value="2"><span class="val"></span></div>
+      <div class="row"><label>柔らかさ</label><input type="range" id="pFhSoft" min="0" max="2" step="0.01" value="0.4"><span class="val"></span></div>
+      <div class="row"><label>ブロック左</label><input type="range" id="pBangL" min="-1" max="1" step="0.01" value="0"><span class="val"></span></div>
+      <div class="row"><label>ブロック中央</label><input type="range" id="pBangC" min="-1" max="1" step="0.01" value="0"><span class="val"></span></div>
+      <div class="row"><label>ブロック右</label><input type="range" id="pBangR" min="-1" max="1" step="0.01" value="0"><span class="val"></span></div>
+    </section>
+    <section class="sec" data-sec="body"><h2>体・物理</h2>
+      <div class="row"><label>体の傾き</label><input type="range" id="pBody" min="-1" max="1" step="0.01" value="0"><span class="val"></span></div>
+      <div class="row"><label>腕の高さ</label><input type="range" id="pArmY" min="-1" max="1" step="0.01" value="0"><span class="val"></span></div>
+      <div class="row"><label>腕位置補正</label><input type="range" id="pArmPos" min="-1" max="1" step="0.01" value="0"><span class="val"></span></div>
+      <div class="row"><label>胸の揺れ</label><input type="range" id="pBust" min="0" max="4" step="0.01" value="2.5"><span class="val"></span></div>
+      <div class="row"><label>胸位置 上下</label><input type="range" id="pBustY" min="-3" max="3" step="0.01" value="1"><span class="val"></span></div>
+      <div class="row"><label>後髪の揺れ</label><input type="range" id="pPhysAmp" min="0" max="3" step="0.01" value="2"><span class="val"></span></div>
+      <div class="row"><label>後髪柔らかさ</label><input type="range" id="pSoft" min="0" max="3" step="0.01" value="2"><span class="val"></span></div>
+      <div class="row"><label>小物の揺れ</label><input type="range" id="pAccAmp" min="0" max="3" step="0.01" value="1"><span class="val"></span></div>
+    </section>
+    <section class="sec" data-sec="anchors"><h2>アンカー（基準点）</h2>
+      <p class="section-hint">目・口・首などの自動検出位置がずれているときに、プレビュー上でドラッグして直せます。</p>
+      <div class="btns">
+        <button class="btn" type="button" id="btnAnchorMode2" data-model-action disabled aria-pressed="false">アンカーを編集<kbd>E</kbd></button>
+        <button class="btn" type="button" id="btnResetAnchors" data-model-action disabled>自動検出の位置に戻す</button>
+      </div>
+      <p class="section-hint" id="anchorSummary"></p>
+    </section>
+    <section class="sec" data-sec="tracking"><h2>カメラ・マイク</h2>
+      <p class="section-hint">カメラ追従は顔のランドマークから、頭の向き・まばたき・視線・口・眉・笑顔を読み取ります。</p>
+      <div class="btns">
+        <button class="btn" type="button" id="btnCalibrate" disabled title="カメラ追従中に、正面を向いて自然な表情で押してください">正面を記録（キャリブレーション）</button>
+        <button class="btn" type="button" id="btnClearCalibration" disabled>記録を消す</button>
+      </div>
+      <p class="section-hint" id="calibrationStatus">未記録（標準の顔の比率で判定します）</p>
+      <label class="check-row"><input type="checkbox" id="prefLinkEyes"> 左右のまばたきを連動（オフでウインクを検出）</label>
+      <label class="check-row"><input type="checkbox" id="prefTrackBrow"> 眉を追跡</label>
+      <label class="check-row"><input type="checkbox" id="prefTrackSmile"> 笑顔（口の形）を追跡</label>
+      <label class="check-row"><input type="checkbox" id="prefCamPreview"> カメラ映像を小さく表示</label>
+      <div class="row"><label>頭の感度</label><input type="range" id="prefHeadGain" min="0.3" max="2" step="0.01"><span class="val"></span></div>
+      <div class="row"><label>まばたき感度</label><input type="range" id="prefEyeGain" min="0.5" max="2" step="0.01"><span class="val"></span></div>
+      <div class="row"><label>口の感度</label><input type="range" id="prefMouthGain" min="0.5" max="2.5" step="0.01"><span class="val"></span></div>
+      <div class="row"><label>眉の感度</label><input type="range" id="prefBrowGain" min="0" max="2" step="0.01"><span class="val"></span></div>
+      <div class="row"><label>視線の感度</label><input type="range" id="prefGazeGain" min="0" max="2" step="0.01"><span class="val"></span></div>
+      <div class="row"><label>なめらかさ</label><input type="range" id="prefSmoothing" min="0" max="1" step="0.01"><span class="val"></span></div>
+      <div class="row"><label>マイク感度</label><input type="range" id="prefMicGain" min="0.25" max="4" step="0.01"><span class="val"></span></div>
+      <div class="row"><label>ノイズゲート</label><input type="range" id="prefMicGate" min="0" max="0.5" step="0.01"><span class="val"></span></div>
+      <div class="meter" id="micMeter" title="マイク入力（線はノイズゲート）"><span class="meter-level"></span><span class="meter-gate"></span></div>
+    </section>
+    <section class="sec" data-sec="obs"><h2>OBS連携</h2>
+      <p class="section-hint" id="obsStatus">start_obs.bat（obs_server.py）で開くと、このブラウザで開いたPSD・調整・表情がOBSへ自動で反映されます。</p>
+      <label class="check-row"><input type="checkbox" id="prefObsSync"> OBS表示へ同期する</label>
+      <div class="copy-row"><input type="text" id="obsUrl" readonly aria-label="OBSのブラウザソースURL"><button class="btn compact" type="button" id="btnCopyObsUrl">コピー</button></div>
+      <p class="section-hint">OBSの「ブラウザ」ソースに上のURLを設定します。幅・高さはPSDのサイズに合わせてください。</p>
+    </section>
+    <section class="sec" data-sec="export"><h2>書き出し</h2>
+      <div class="field-row"><label for="prefExportBg">背景</label><select id="prefExportBg"><option value="transparent">透過</option><option value="green">グリーンバック</option><option value="dark">ダーク</option></select></div>
+      <div class="field-row"><label for="prefRecSeconds">録画の長さ</label><select id="prefRecSeconds"><option value="3">3秒</option><option value="5">5秒</option><option value="10">10秒</option><option value="15">15秒</option><option value="30">30秒</option><option value="60">60秒</option></select></div>
+      <div class="field-row"><label for="prefRecFps">フレームレート</label><select id="prefRecFps"><option value="30">30fps</option><option value="60">60fps</option></select></div>
+      <div class="field-row"><label for="prefRecFormat">形式</label><select id="prefRecFormat"></select></div>
+      <div class="btns">
+        <button class="btn" type="button" id="btnPng2" data-model-action disabled>PNGを保存</button>
+        <button class="btn" type="button" id="btnRecord2" data-model-action disabled>録画を開始</button>
+      </div>
+      <p class="section-hint" id="recordStatus">動画は元のPSDサイズで書き出します。透過はWebM（Chrome / Edge）で保持されます。</p>
+    </section>
+    <section class="sec" data-sec="save"><h2>保存・設定</h2>
+      <div class="btns">
+        <button class="btn" type="button" id="btnSaveSettings" data-model-action disabled title="このブラウザに保存（Ctrl+S）">調整を保存</button>
+        <button class="btn" type="button" id="btnRestoreSettings" data-model-action disabled>保存状態に戻す</button>
+        <button class="btn" type="button" id="btnExportSettings" data-model-action disabled>設定JSONを書き出す</button>
+        <button class="btn" type="button" id="btnImportSettings" data-model-action disabled>設定JSONを読み込む</button>
+        <button class="btn" type="button" id="btnReset">数値リセット</button>
+        <button class="btn" type="button" id="btnSavePsd" data-model-action disabled>軽量PSDを保存</button>
+      </div>
+      <p class="section-hint">調整はこのブラウザにモデル別で保存。別の環境へはJSONで持ち出せます（JSONはプレビューにドロップしても読み込めます）。</p>
+      <input type="file" id="settingsInput" accept=".json,application/json" hidden>
+      <div id="utilStatus" role="status" aria-live="polite"></div>
+    </section>
+    <section class="sec" data-sec="background"><h2>背景</h2>
+      <div class="btns">
+        <button class="btn" type="button" data-bg="checker">透過</button>
+        <button class="btn" type="button" data-bg="green">GB</button>
+        <button class="btn" type="button" data-bg="dark">ダーク</button>
+      </div>
+    </section>
+    <section class="sec" data-sec="layers"><h2>レイヤー</h2><p class="section-hint">上が奥、下が手前。ドラッグか ↑↓ で並べ替え、▸ で濃さ・奥行きを調整します。</p><button class="btn compact" type="button" id="btnResetLayers" data-model-action disabled>レイヤー設定を初期化</button><div id="layers"><p class="section-hint">PSDの読み込み後に表示されます</p></div></section>
+    <section class="sec" data-sec="info"><h2>モデル情報・診断</h2><div id="rigInfo">モデル未読込</div><ul id="diagnostics"></ul></section>
+  </div>
+</div>
+<div class="overlay-dialog" id="readmeOverlay" role="dialog" aria-modal="true" aria-labelledby="readmeTitle"><div class="dialog-win">
+  <div class="dialog-head"><b id="readmeTitle">使い方</b><button class="btn" type="button" id="readmeClose" aria-label="使い方を閉じる">✕</button></div>
+  <div class="dialog-body" id="readmeBody"></div>
+</div></div>
+<div class="overlay-dialog" id="shortcutOverlay" role="dialog" aria-modal="true" aria-labelledby="shortcutTitle"><div class="dialog-win narrow">
+  <div class="dialog-head"><b id="shortcutTitle">キーボードショートカット</b><button class="btn" type="button" id="shortcutClose" aria-label="ショートカットを閉じる">✕</button></div>
+  <div class="dialog-body"><table class="shortcut-table" id="shortcutTable"></table></div>
+</div></div>
+<script src="lib/ag-psd.min.js"></script>
+<script src="lib/rigger.js"></script>
+<script src="lib/genericparts.js"></script>
+<script src="lib/runtime.js"></script>
+<script src="lib/face-features.js"></script>
+<script src="lib/renderer.js"></script>
+<script src="lib/devices.js"></script>
+<script src="lib/recorder.js"></script>
+<script src="lib/obs-sync.js"></script>
+<script src="lib/app.js"></script>
+<script src="../live2d/orbImprov.js"></script>
+<script src="facs.js"></script>
+<script src="lib/gesture-detector.js"></script>
+<script>
+/* ORB 桌宠桥接（薄层，不改引擎源码）：
+   1) 光标命中判定 → window.orb.petInteractive，让主进程把透明窗从穿透切为可点；
+   2) agent 表演事件（character-expression / pet-affect）→ 引擎 OBS 跟踪通道
+      （BroadcastChannel 'anime25d-camera'），复用引擎原生 receiveTracking，
+      从而驱动头部角度、眼睑、眉、口型、视线，零改引擎。 */
+(function(){
+  var orb = window.orb || {};
+  var face = new BroadcastChannel('anime25d-camera');
+
+  /* ---- 1) 命中判定：像素级（2026-12-03 改造，缩小到模型实际大小）----
+       旧版按 viewport 矩形命中——但 viewport 是 fit 后的方形舞台，角色只占其中
+       一部分，四角大片透明区也会接管鼠标/触发拖动，干扰桌面其他区域操控。
+       新版先用矩形做粗筛（快），再用引擎 hitTestPixel 按各层 alpha 掩膜精判：
+       只有光标真的落在角色像素上才成立。引擎未就绪时退回矩形，避免启动期失效。 */
+  function hitTest(x, y){
+    var vp = document.getElementById('viewport');
+    var cv = document.getElementById('cv');
+    if(!vp) return false;
+    var r = vp.getBoundingClientRect();
+    if(x < r.left || x > r.right || y < r.top || y > r.bottom) return false;
+    if(!cv || !window.Anime25D || typeof window.Anime25D.hitTestPixel !== 'function') return true;
+    /* CSS 坐标 → 位图坐标。cv 的 CSS 尺寸由 viewport 决定（canvas width:100%）。
+       cv.width/height 是位图像素；两者比值即换算系数。 */
+    var cr = cv.getBoundingClientRect();
+    if(!cr.width || !cr.height) return true;
+    var bx = (x - cr.left) / cr.width * cv.width;
+    var by = (y - cr.top) / cr.height * cv.height;
+    return window.Anime25D.hitTestPixel(bx, by) === true;
+  }
+  /* 命中分区：viewport 已按角色 fit，按归一化坐标划成头/发/手/身/挂件。
+     分区只决定"摸到哪里"，不改九维数值；数值由主进程 affectState.EFFECT 与
+     本地 DSL 原语各自负责，前端没有直接改心境的权限。 */
+  /* 2026-12-05 细分：原「body」一整块太笼统，摸肩和摸裙摆拿到同一句提示词，
+     模型只能瞎猜（「空气开关」）。现按画布归一化坐标切成 9 区，每区有独立的
+     触感/心理语义，经 pet-touch → bridge → proactiveContext 传给 agent。
+     分区只决定「摸到哪里」，不改九维数值。 */
+  /* 2026-12-05 细化：分区直接按 PSD 实测图层 bbox（rigger 输出，画布 1440×1920）。
+     fit() 把竖版画布 fit 进方形 stage：viewport 宽=0.75 画布高，左右各留 0.125，
+     所以视口坐标 (nx,ny) 反算画布坐标为 cx=(nx-0.125)*1920、cy=ny*1920。
+     命中顺序按「小特征 → 大块」排：眼/嘴/脸先于头发，饰物先于衣服，手先于裙。
+     每个 zone 与 bridge.mjs 的 TOUCH_ZONE_CONTEXT 一一对应。 */
+  var ZONE_BOXES = [
+    /* 小特征先于大块：眼/嘴/脸分区 → 发饰/头发 → 脸兜底 → 身体各层。 */
+    ['eye_left',       658, 269, 712, 318],
+    ['eye_right',      754, 269, 812, 318],
+    ['mouth',          706, 323, 776, 366],
+    ['forehead',       660, 251, 812, 285],
+    ['cheek_left',     644, 285, 700, 360],
+    ['cheek_right',    770, 280, 827, 360],
+    ['chin',           680, 366, 790, 381],
+    ['headwear',       645, 168, 882, 268],
+    ['back_hair_top',  580, 108, 887, 251],
+    ['front_hair',     580, 251, 887, 372],
+    ['face',           644, 251, 827, 381],
+    ['back_hair_l',    345, 108, 478, 657],
+    ['back_hair_l',    478, 108, 580, 445],
+    ['back_hair_r',    887, 108, 982, 445],
+    ['back_hair_r',    982, 108,1171, 657],
+    ['neck',           713, 362, 780, 423],
+    ['handwear_1',     574, 445, 650, 657],
+    ['handwear_2',     478, 613, 644, 976],
+    ['handwear_3',     478, 930, 539,1043],
+    ['handwear_4',     821, 445, 923, 684],
+    ['handwear_5',     821, 647, 982,1009],
+    ['handwear_6',     921, 970, 988,1053],
+    ['bag',            755, 823, 943,1030],
+    ['plush',          528, 879, 689,1127],
+    ['bead',           628, 847, 684, 941],
+    ['topwear_upper',  613, 372, 873, 650],
+    ['topwear_lower',  613, 650, 873, 847],
+    ['bottomwear_1',   500, 719, 936,1551],
+    ['bottomwear_2',   370, 823,1088,1549],
+    ['bottomwear_3',   435, 819,1067,1577],
+    ['legwear',        627,1556, 824,1696],
+    ['footwear',       617,1649, 828,1786],
+  ];
+  function hitZone(x, y){
+    var vp = document.getElementById('viewport');
+    if(!vp) return 'body';
+    var r = vp.getBoundingClientRect();
+    if(!r.width || !r.height) return 'body';
+    var nx = clamp((x - r.left) / r.width, 0, 1);
+    var ny = clamp((y - r.top) / r.height, 0, 1);
+    var cx = (nx - 0.125) * 1920, cy = ny * 1920;
+    if(cx < 0 || cx > 1440 || cy < 0 || cy > 1920) return 'body';
+    for(var i = 0; i < ZONE_BOXES.length; i++){
+      var b = ZONE_BOXES[i];
+      if(cx >= b[1] && cx <= b[3] && cy >= b[2] && cy <= b[4]) return b[0];
+    }
+    return 'body';
+  }
+  /* PSD 分区 → 表达端点事件（仍是 pet.head / pet.poke / pet.hand / pet.body 四类，
+     细节由 zone 字段承载；事件枚举不变，避免影响心境数值与白名单）。 */
+  function zoneEvent(zone){
+    var headZone = /^(eye_|mouth$|forehead$|cheek_|chin$|face$|headwear$|front_hair$|back_hair_)/.test(zone);
+    var handZone = /^handwear_/.test(zone);
+    var accZone  = /^(bag$|plush$|bead$|bottomwear_[123]$)/.test(zone);
+    return headZone ? 'pet.head' : handZone ? 'pet.hand' : accZone ? 'pet.poke' : 'pet.body';
+  }
+  /* 手势 → 微表情 / 眨眼 / 口型的本地即时反馈矩阵（2026-12-05）。
+     这些是"肌肉级即时反应"，与 agent 的肢体动作并行、互不覆盖：
+     agent 决定身体怎么动，这里决定脸上先闪过什么。全部走 fireMicro 低强度或现成触发器。 */
+  var GESTURE_MICRO = {
+    tap:       {expr:'surprise', intensity:0.32, dur:240, blink:true},
+    doubletap: {expr:'giggle',   intensity:0.42, dur:340, blink:true},
+    hold:      {expr:'blush',    intensity:0.38, dur:520},
+    stroke:    {expr:'bliss',    intensity:0.46, dur:620},   // 抚摸：闭眼享受
+    flick:     {expr:'panic',    intensity:0.34, dur:280},   // 快速掠过：被吓一跳
+    hover:     {expr:'curious',  intensity:0.24, dur:420}    // 悬停：好奇 glance
+  };
+  /* 部位 × 手势联合映射（2026-12-05 统一）：原「主进程 pet-micro 回推」按部位挑表情，
+     页面本地按手势挑表情，同一次触摸走两遍 → 视觉上连闪两次。现在把部位语义并进
+     本地这一条路径，手势定情绪基调、部位做细调，单一来源、零 IPC 往返。 */
+  function microForZone(zone, gesture){
+    var z = String(zone || '');
+    var head = /^(eye_|mouth$|forehead$|cheek_|chin$|face$|headwear$|front_hair$|back_hair_)/.test(z);
+    var acc  = /^(bag$|plush$|bead$|bottomwear_[123]$)/.test(z);
+    if(gesture === 'stroke') return head ? 'bliss' : acc ? 'curious' : 'giggle';
+    if(gesture === 'flick')  return 'panic';
+    if(gesture === 'hover')  return head ? 'blush' : 'curious';
+    if(gesture === 'doubletap') return head ? 'giggle' : 'playful';
+    if(gesture === 'hold')   return head ? 'blush' : 'smirk';
+    return head ? 'blush' : acc ? 'puzzled' : 'surprise'; // tap
+  }
+  function onGesture(gesture, zone, x, y){
+    if(!gesture) return;
+    /* drag 是窗口拖拽，不是触碰反应：只走原有舞台位移，不上报心境/微表情。 */
+    if(gesture === 'drag') return;
+    /* ① 悬停是"路过看一眼"，不是触碰：只给一记轻量神态，不上报心境、
+         不登记主动开口、不触发 agent 动作决策。业界桌宠（数字伴侣/DSH）的通例是
+         悬停门槛拉长且只做轻量反馈，把 LLM 决策留给明确的 tap/hold/stroke/flick。 */
+    if(gesture !== 'hover'){
+      var ev = zoneEvent(zone);
+      /* 心境事件：所有明确手势共用同一白名单事件，gesture 作为附加字段透传，
+         便于将来按手势给不同增量（当前 affectState 只看 event，不解析 gesture）。 */
+      if(typeof orb.petTouch === 'function') orb.petTouch({event:ev, zone:zone, gesture:gesture});
+    }
+    /* ② 本地即时微表情：不依赖 agent（可能 skip），保证每次触摸肉眼可见。 */
+    var m = GESTURE_MICRO[gesture];
+    if(m && typeof fireMicro === 'function'){
+      fireMicro(microForZone(zone, gesture), m.intensity, m.dur);
+      if(m.blink && typeof triggerBlink === 'function') triggerBlink();
+    }
+  }
+  function onPetTap(zone){ onGesture('tap', zone); }  // 兼容旧调用点
+  /* ---- 1b) 鼠标视线跟随（2026-12-03 改造：只在模型周边才跟随）----
+       旧版始终跟随——鼠标在屏幕任意角落，眼睛都盯着，既不自然也暴露"被监视感"。
+       新版：只有光标进入模型 viewport 外扩的环带（周边合适范围）才跟随；
+       离开环带 gaze 平滑回中。环带按 viewport 尺寸取边距，随缩放自适应。
+       · 内圈 = viewport 本身（鼠标在角色上，必然跟随）
+       · 环带 = viewport 四周各扩 GAZE_MARGIN 比例（默认 0.35 倍视口宽/高）
+       · 环带外：回中，不跟随 */
+  var GAZE_MARGIN = 0.35;
+  function nearModel(p){
+    var vp = document.getElementById('viewport');
+    if(!p || !vp) return false;
+    var r = vp.getBoundingClientRect();
+    if(!r.width || !r.height) return false;
+    var mx = r.width * GAZE_MARGIN, my = r.height * GAZE_MARGIN;
+    return p.x >= r.left - mx && p.x <= r.right + mx &&
+           p.y >= r.top - my && p.y <= r.bottom + my;
+  }
+  var gaze = {x:0, y:0}, gazeTarget = {x:0, y:0};
+  function updateGaze(p){
+    if(!nearModel(p)){ gazeTarget.x = 0; gazeTarget.y = 0; return; }
+    var vp = document.getElementById('viewport');
+    var r = vp.getBoundingClientRect();
+    if(!r.width || !r.height){ return; }
+    var cx = r.left + r.width/2, cy = r.top + r.height/2;
+    /* 以角色半宽/半高为度量，乘 0.75 收一点幅度，避免眼珠顶到眼角。 */
+    gazeTarget.x = clamp((p.x - cx) / (r.width/2)  * 0.75, -1, 1);
+    gazeTarget.y = clamp((p.y - cy) / (r.height/2) * 0.75, -1, 1);
+  }
+  function stepGaze(){
+    /* 40ms 心跳里插值，和引擎 14/s 平滑叠加，眼神移动柔和不跳。 */
+    gaze.x += (gazeTarget.x - gaze.x) * 0.18;
+    gaze.y += (gazeTarget.y - gaze.y) * 0.18;
+  }
+  if(typeof orb.onPetCursor === 'function'){
+    orb.onPetCursor(function(p){
+      updateGaze(p);
+      /* 2026-12-05 手势识别：记录最新光标位置，供 40ms 心跳里的长按/悬停判定。 */
+      if(p){ lastCursor.x = p.x; lastCursor.y = p.y; }
+      var inside = !!p && hitTest(p.x, p.y);
+      /* 拖拽期间强制续租，避免主控盯光标循环把窗口判成穿透而丢鼠标。 */
+      if(dragActive) inside = true;
+      if(typeof orb.petInteractive === 'function') orb.petInteractive(inside);
+    });
+  }
+
+  /* ---- 1c) 右键角色 = 控制台悬浮球同款菜单（对齐 Live2D 路线 pet.html:1587）----
+     主进程 pet-context handler（main.js:4257）与 preload orb.petContext（preload.js:382）
+     都已现成，B 线只是没调用。只在角色命中区拦；角色外右键不 preventDefault，照常穿透。 */
+  document.body.addEventListener('contextmenu', function(e){
+    if(!hitTest(e.clientX, e.clientY)) return;
+    e.preventDefault();
+    if(typeof orb.petInteractive === 'function') orb.petInteractive(true);
+    if(typeof orb.petContext === 'function') orb.petContext({x:e.clientX, y:e.clientY});
+  });
+
+  /* ---- 1d) 左键拖拽 + 细粒度手势（2026-12-05）----
+     全屏透明窗默认穿透；只在角色可见区按下才接管。拖动只改页面内 #stage 位移，
+     窗口永不移动，无 DPI 跳飞。petMove begin/end 告诉主进程强制接管/交还租约。
+     手势识别器（lib/gesture-detector.js）把按下/移动/抬起解析成 7 类手势：
+     tap/doubletap/hold/stroke/drag/hover/flick。drag 仍走舞台位移，其余走 onGesture。 */
+  var dragActive = false, dragStart = {x:0,y:0}, stageStart = {x:0,y:0}, suppressClick = false;
+  var GD = window.OrbGesture ? window.OrbGesture.create() : null;
+  /* 用闭包变量记录累积位移，不从 transform 反解——calc(-50% + Npx) 正则不可靠。 */
+  var stagePos = {x:0, y:0};
+  function setStageOffset(x, y){
+    stagePos.x = x; stagePos.y = y;
+    var st = document.getElementById('stage');
+    if(st) st.style.transform = 'translate(calc(-50% + ' + x + 'px), calc(-50% + ' + y + 'px))';
+  }
+  /* 位移后命中区要跟着 viewport 走——hitTest 用的是 getBoundingClientRect，天然跟随。 */
+  document.body.addEventListener('pointerdown', function(e){
+    if(e.button !== 0 || !hitTest(e.clientX, e.clientY)) return;
+    try { document.body.setPointerCapture(e.pointerId); } catch(err) {}
+    dragActive = true;
+    dragStart = {x:e.clientX, y:e.clientY};
+    stageStart = {x:stagePos.x, y:stagePos.y};
+    if(GD) GD.down(e.clientX, e.clientY, e.timeStamp || Date.now(), true);
+    if(typeof orb.petMove === 'function') orb.petMove({phase:'begin'});
+    if(typeof orb.petInteractive === 'function') orb.petInteractive(true);
+    e.preventDefault();
+  });
+  window.addEventListener('pointermove', function(e){
+    var inside = hitTest(e.clientX, e.clientY);
+    if(GD){
+      var g = GD.move(e.clientX, e.clientY, e.timeStamp || Date.now(), inside);
+      /* drag 由识别器判定（连续同向两步越过阈值）；一旦命中才开始移动舞台，
+         避免原来的"单步 4px 就移动"让轻微手抖也拖动角色。 */
+      if(g === 'drag'){
+        if(!dragActive){ dragActive = true;
+          if(typeof orb.petMove === 'function') orb.petMove({phase:'begin'}); }
+      }
+      if(g && g !== 'drag') onGesture(g, hitZone(e.clientX, e.clientY), e.clientX, e.clientY);
+    }
+    if(!dragActive) return;
+    var dx = e.clientX - dragStart.x, dy = e.clientY - dragStart.y;
+    setStageOffset(stageStart.x + dx, stageStart.y + dy);
+  });
+  function endDrag(e){
+    if(!dragActive && !GD) return;
+    var x = e ? e.clientX : dragStart.x, y = e ? e.clientY : dragStart.y;
+    var g = GD ? GD.up(x, y, e ? (e.timeStamp || Date.now()) : Date.now()) : null;
+    var wasDrag = dragActive;
+    if(dragActive){
+      dragActive = false;
+      if(e && Number.isFinite(e.pointerId)) { try { document.body.releasePointerCapture(e.pointerId); } catch(err) {} }
+      if(typeof orb.petMove === 'function') orb.petMove({phase:'end'});
+    }
+    if(g && e && hitTest(x, y)) onGesture(g, hitZone(x, y), x, y);
+    if(typeof orb.petInteractive === 'function') orb.petInteractive(hitTest(x, y));
+  }
+  window.addEventListener('pointerup', endDrag);
+  window.addEventListener('pointercancel', function(e){ if(GD) GD.cancel(); endDrag(e); });
+  window.addEventListener('blur', function(){ if(GD) GD.cancel(); endDrag(null); });
+  /* 40ms 心跳里 tick：驱动长按/悬停超时（不依赖 move 事件） */
+  var gestureTickAt = 0;
+  function stepGesture(now){
+    if(!GD || now - gestureTickAt < 40) return;
+    gestureTickAt = now;
+    var vp = document.getElementById('viewport');
+    var r = vp && vp.getBoundingClientRect();
+    var inside = !!(r && lastCursor.x >= r.left && lastCursor.x <= r.right &&
+      lastCursor.y >= r.top && lastCursor.y <= r.bottom);
+    var g = GD.tick(lastCursor.x, lastCursor.y, now, inside);
+    if(g) onGesture(g, hitZone(lastCursor.x, lastCursor.y), lastCursor.x, lastCursor.y);
+  }
+  var lastCursor = {x:-1, y:-1};
+
+  /* ---- 2) 导演层心跳（D0）：复用 orbImprov.microLayer 生成生理微动 ----
+     关键：引擎在 camLive 时会禁用自带 idle/rand/blink（app.js 的 !camLive 条件），
+     所以只要桥接推 face，就必须由导演层自己持续输出呼吸/扫视/微动/眨眼，
+     否则角色会「僵住」。这里用 ~40ms 心跳维持 camLive，并把表情/口型事件作为
+     覆盖层叠加在微动之上——这就是未来 A/B/C 三线共用的导演层在 B 线的孤岛验证。 */
+  var IMP = window.OrbImprov || null;
+  var clamp = function(v, lo, hi){ v=Number(v)||0; return Math.max(lo, Math.min(hi, v)); };
+  /* num(v,d)：有限数转换，非数取默认。2026-12-05 修复：fireMicro() 曾调用
+     未定义的 num()（facs.js 里的同名函数是闭包私有的，页面拿不到），导致
+     onCharacterExpression 回调在 fireMicro 处抛 ReferenceError，后面的对话
+     动作 DSL / gesture / 口型 beats 全部被跳过——这是「对话不触发表情与动作」
+     的直接根因。 */
+  var num = function(v, d){ v = Number(v); return isFinite(v) ? v : d; };
+  /* ---- LLM 现场动作 DSL（通道 A/B 共用执行器）----
+     主进程已校验一遍，这里再校验一次；非法动作直接忽略，绝不打断呼吸/口型。
+     activeMotion 只在 dur 内采样，结束后自动回 null，动作不会黏住。 */
+  var activeMotion = null, lastMotionDsl = null;
+  /* 表情/神态导演层（2026-12-04 改）：心境缓慢回基准，不再有常驻硬锁。
+     两层结构：
+       ① emotionTarget —— 由心境(九维相对 baseline)+性格(personaId)+对话背景
+          (userFeeling/fatigue/proactivityMode)每 2s 快照实时算出的表情基调；
+       ② emotionOverride —— 对话文本/agent DSL 显式指定的表情，带 hold 时长，
+          过期后自动回落，交给①接管。
+     moodEmotion 每帧向「(override 未过期 ? override : target)」指数平滑跟踪，
+     因此任何表情变化都是渐变过渡（缓慢回基准），不会硬切，也不会永久锁死。 */
+  var emotionLocked = false; // 保留字段仅供旧探针读取，恒为 false；不再参与逻辑
+  function playMotionDsl(dsl){
+    if(!IMP || typeof IMP.validateMotionDsl !== 'function') return false;
+    var v = IMP.validateMotionDsl(dsl);
+    if(!v.ok) return false;
+    if(v.dsl.expression) pushExpression(v.dsl.expression);
+    lastMotionDsl = v.dsl;
+    activeMotion = {dsl: v.dsl, start: performance.now(), dur: v.dsl.dur * 1000};
+    return true;
+  }
+  function motionFrame(now){
+    if(!IMP || !activeMotion || typeof IMP.sampleDslFrame !== 'function') return {};
+    var el = (now - activeMotion.start) / 1000;
+    if(el < 0 || el > activeMotion.dsl.dur){ activeMotion = null; return {}; }
+    /* 传入 2.5D 实测的轴上限，解掉 orbImprov 默认的 ±0.6（否则头部复杂动作被钳死）。 */
+    return IMP.sampleDslFrame(activeMotion.dsl, el, {axisLimit: 2.2, bodyLimit: 2.4});
+  }
+  /* 能力状态气泡已在 status-bubble.js 注册了 orb.onAvatarStatus 监听器。 */
+  if(typeof orb.onOrbPrims === 'function'){
+    orb.onOrbPrims(function(msg){
+      if(!IMP || !msg || !msg.config) return;
+      if(typeof IMP.registerPrims === 'function') IMP.registerPrims(msg.config);
+    });
+  }
+  if(typeof orb.onMotionDsl === 'function') orb.onMotionDsl(playMotionDsl);
+
+  /* ---- 能力状态气泡 ----
+     显示逻辑已移至 external/status-bubble.js（零额外 token）。
+     这里只把排他性 kv 差值表留一份给后续视觉调优。 */
+  var SB_CAPS = ['think','chat','voice','screen','capture','video','search','web','file','write','image','browser','desktop','memory','workflow','plugin','team','stop','idle'];
+
+  /* 表情三层状态：
+     moodEmotion  = 当前实际输出（每帧向有效目标平滑，微动叠加在其上）；
+     emotionTarget= 心境+性格+对话背景实时基准；
+     emotionOverride = 对话/agent 显式表情（带 hold 到期时间戳）。 */
+  var moodEmotion = {
+    eL:1, eR:1, br:0, mf:0, mo:0, ax:0, ay:0, ex:0, ey:0,
+    az:0, mAng:0, bAL:0, bAR:0, isc:1
+  };
+  var emotionTarget = {eL:1, eR:1, br:0, mf:0, ax:0, ay:0, ex:0, ey:0,
+    az:0, mAng:0, bAL:0, bAR:0, isc:1};
+  var emotionOverride = null;   // {eL,eR,br,mf,ax,ay,ex,ey, until}
+  var lastEmotionStep = 0;
+  /* 情绪 → 眼开度/眉/嘴角/头倾/嘴开合，值为引擎参数区间。
+     mo 是"表情自带的张嘴量"：默认闭嘴，但惊讶/兴奋等表情可自然张嘴。 */
+  /* 表情基调一律不带张嘴量（mo=0）：用户规则是"嘴巴默认闭上，只有文字 lip.beats
+     或明确张嘴动作才张开"。app.js:1079 的 mouthOpen 阈值≈0.30，此前 happy/excited/
+     surprise 自带 mo 0.12~0.55，被 onPetAffect 误判为兴奋时嘴就一直张着——这是
+     截图"默认张嘴"的根因。张嘴现在只由 triggerMouth（文字 beats/动作）驱动。 */
+  var EMOTION = {
+    happy:   {eL:0.85, eR:0.85, br:0.35, mf:0.5,  ax:0, ay:0.05},
+    excited: {eL:1.0,  eR:1.0,  br:0.5,  mf:0.6,  ax:0.08},
+    gentle:  {eL:0.7,  eR:0.7,  br:0.1,  mf:0.25},
+    shy:     {eL:0.55, eR:0.55, br:-0.1, mf:0.15, ax:-0.12, ex:-0.15},
+    think:   {eL:0.75, eR:0.75, br:0.2,  mf:-0.1, ay:0.18},
+    sad:     {eL:0.6,  eR:0.6,  br:-0.25,mf:-0.3, ax:-0.1},
+    surprise:{eL:1.0,  eR:1.0,  br:0.6,  mf:0.0,  ax:0.15},
+    neutral: {eL:1.0,  eR:1.0,  br:0,    mf:0,    ax:0, ay:0, ex:0, ey:0},
+    /* 2026-12-04 补齐青年女性常用神态：与原有 8 类并列，均由心境/对话/agent 显式驱动。
+       语义仍遵守 mo=0（张嘴只由文字 beats 驱动），差异落在眼睑/眉/嘴角/头倾角/视线。 */
+    angry:   {eL:0.82, eR:0.82, br:-0.55,mf:-0.45,ax:0.08, ay:-0.06},
+    fear:    {eL:1.0,  eR:1.0,  br:0.2,  mf:-0.22,ax:-0.08,ex:-0.2},
+    worried: {eL:0.82, eR:0.82, br:-0.18,mf:-0.25,ax:-0.08,ay:0.12, ex:0.1},
+    disgust: {eL:0.66, eR:0.66, br:-0.42,mf:-0.5, ay:-0.1, ex:-0.2},
+    contempt:{eL:0.72, eR:0.78, br:0.12, mf:0.18, ax:0.14, ex:-0.18},
+    smug:    {eL:0.68, eR:0.78, br:0.25, mf:0.28, ax:0.12, ex:-0.16},
+    love:    {eL:0.62, eR:0.62, br:0.15, mf:0.45, ax:-0.1, ex:-0.12},
+    proud:   {eL:0.9,  eR:0.9,  br:0.3,  mf:0.35, ay:-0.12},
+    curious: {eL:1.0,  eR:1.0,  br:0.35, mf:0.05, ax:0.18, ex:0.25},
+    sleepy:  {eL:0.35, eR:0.35, br:-0.1, mf:-0.05,ay:0.14},
+    focused: {eL:0.8,  eR:0.8,  br:-0.05,mf:0.0,  ay:0.1},
+    playful: {eL:0.82, eR:0.88, br:0.25, mf:0.4,  ax:0.15, ex:0.2},
+    relieved:{eL:0.72, eR:0.72, br:0.05, mf:0.4,  ay:-0.05},
+    awkward: {eL:0.8,  eR:0.8,  br:0.1,  mf:-0.1, ax:-0.15,ex:-0.25},
+    /* 2026-12-05 二次元青年女性神态原生降级表（FACS 缺席时仍可见）。
+       mo 恒 0：张嘴只由文字 beats 驱动，撇嘴/咬唇靠嘴角与眼睑表达。 */
+    pout:     {eL:0.9,  eR:0.9,  br:-0.15,mf:-0.65,mAng:-0.3},
+    sidelong: {eL:0.64, eR:0.64, ex:0.72, ey:-0.12,az:0.6},
+    starry:   {eL:1.0,  eR:1.0,  br:0.5,  mf:0.4, isc:1.35},
+    smirk:    {eL:0.56, eR:0.56, mf:0.58, mAng:0.6, az:0.15},
+    lipbite:  {eL:0.78, eR:0.78, mf:0.06, mAng:0.05},
+    deadpan:  {eL:0.28, eR:0.28, br:-0.1, mf:0.0},
+    tsundere: {eL:0.74, eR:0.74, br:-0.45,mf:-0.42,ex:-0.3,az:-0.6,mAng:-0.12},
+    sly:      {eL:0.56, eR:0.56, mf:0.58, mAng:0.5, ex:0.3, az:0.6},
+    teary:    {eL:0.78, eR:0.78, br:0.3,  mf:-0.37,ey:-0.12},
+    /* 第二批原生降级表 */
+    squintlaugh:{eL:0.42, eR:0.42, mf:0.6,  mAng:0.2},
+    puff:     {eL:0.85, eR:0.85, mf:-0.3,  mAng:-0.12},
+    dumbfound:{eL:1.0,  eR:1.0,  br:0.5,  isc:1.3},
+    wry:      {eL:0.62, eR:0.78, mf:0.5,  mAng:0.45},
+    coquette: {eL:0.5,  eR:0.5,  mf:0.45, mAng:0.24, ay:0.2},
+    fierce:   {eL:0.7,  eR:0.7,  br:-0.4, mf:0.0},
+    upset:    {eL:0.78, eR:0.78, br:0.2,  mf:-0.45,mAng:-0.16},
+    daze:     {eL:0.5,  eR:0.5,  ey:-0.15,mf:0.0},
+    patient:  {eL:0.78, eR:0.78, mf:0.05, ay:0.1},
+    headtilt: {eL:0.9,  eR:0.9,  br:0.25, mf:0.38, ay:0.1},
+    /* 第三批原生降级表：FACS 缺席时仍可见，mo 恒 0。 */
+    wink:      {eL:0.9,  eR:0.35, mf:0.35, mAng:0.1},
+    eyeroll:   {eL:0.7,  eR:0.7,  ey:0.45, ex:-0.1},
+    stare:     {eL:1.0,  eR:1.0,  br:0.1,  isc:1.1},
+    browraise: {eL:1.0,  eR:1.0,  br:0.45, bAL:0.2, bAR:0.2},
+    pucker:    {eL:0.9,  eR:0.9,  mf:-0.35},
+    tongueout: {eL:0.9,  eR:0.9,  mf:0.1},
+    lipspress: {eL:0.9,  eR:0.9,  mf:-0.2},
+    grin:      {eL:0.6,  eR:0.6,  mf:0.65, mAng:0.12},
+    gasp:      {eL:1.0,  eR:1.0,  br:0.5,  isc:1.2},
+    blush:     {eL:0.6,  eR:0.6,  mf:0.3,  ax:-0.08, ex:-0.18},
+    bashful:   {eL:0.55, eR:0.55, mf:0.25, ax:-0.1,  ex:-0.2, ay:-0.1},
+    flustered: {eL:1.0,  eR:1.0,  br:0.2,  mf:-0.1,  isc:1.1},
+    panic:     {eL:1.0,  eR:1.0,  br:0.3,  mf:-0.3,  isc:1.15},
+    timid:     {eL:0.75, eR:0.75, br:-0.2, mf:-0.35, ex:-0.25},
+    hideface:  {eL:0.15, eR:0.15, mf:-0.2, ax:0.15},
+    bliss:     {eL:0.12, eR:0.12, mf:0.5},
+    giggle:    {eL:0.5,  eR:0.5,  mf:0.5,  mAng:0.18, ay:0.1},
+    sweet:     {eL:0.65, eR:0.65, mf:0.45, mAng:0.15},
+    smitten:   {eL:0.62, eR:0.62, mf:0.4,  ax:-0.1,  isc:1.1},
+    lovestruck:{eL:0.8,  eR:0.8,  mf:0.45, ay:0.1,  isc:1.3},
+    puzzled:   {eL:0.82, eR:0.82, br:-0.15,mf:-0.1, ay:0.14},
+    questioning:{eL:1.0, eR:1.0,  br:0.3,  mf:0.0,  ay:0.14},
+    realization:{eL:1.0, eR:1.0,  br:0.3,  mf:0.25, ay:-0.08, isc:1.15},
+    pensive:   {eL:0.75, eR:0.75, br:-0.3, mf:-0.15,ey:-0.1},
+    brooding:  {eL:0.7,  eR:0.7,  br:-0.4, mf:-0.3,  ey:-0.12},
+    helpless:  {eL:0.7,  eR:0.7,  mf:-0.3, mAng:-0.15, ay:0.12},
+    dejected:  {eL:0.65, eR:0.65, br:-0.35,mf:-0.4,  ay:0.14},
+    resentful: {eL:0.75, eR:0.75, br:-0.4, mf:-0.35, ex:-0.15},
+    aloof:     {eL:0.55, eR:0.55, mf:0.0,  ex:0.15,  ey:-0.1},
+    haughty:   {eL:0.7,  eR:0.7,  mf:0.3,  ay:-0.12, ax:-0.08},
+    scornful:  {eL:0.6,  eR:0.6,  mf:-0.2, ex:-0.18, az:0.4},
+    composed:  {eL:0.8,  eR:0.8,  br:0.0,  mf:0.0,  ay:0.05},
+    relaxed:   {eL:0.75, eR:0.75, br:0.1,  mf:0.2},
+    eager:     {eL:1.0,  eR:1.0,  br:0.4,  mf:0.4,  ay:-0.08, isc:1.12},
+    airheaded: {eL:0.6,  eR:0.6,  mf:0.0,  ey:0.15,  ay:0.1},
+    yawn:      {eL:0.15, eR:0.15, mf:0.0,  ey:0.12,  ax:0.1},
+    sobb:      {eL:0.7,  eR:0.7,  br:-0.25,mf:-0.4,  ey:-0.1},
+    facepalm:  {eL:0.5,  eR:0.5,  mf:-0.25,ax:0.18},
+    perfunctory:{eL:0.6, eR:0.6,  mf:0.0,  ey:-0.08},
+    microsmile:{eL:0.85, eR:0.85, mf:0.12},
+    microbrow: {eL:0.95, eR:0.95, br:0.14},
+    microfrown:{eL:0.9,  eR:0.9,  br:-0.14},
+    microlip:  {eL:0.92, eR:0.92, mf:-0.1, mAng:-0.06},
+    microglance:{eL:0.8, eR:0.8,  ex:0.2,  az:0.25},
+    microsurprise:{eL:1.0,eR:1.0,  br:0.14, isc:1.08}
+  };
+  /* OrbSpeech 的表情名 → 本引擎 EMOTION 键。
+     修复（2026-12-03）：主进程 OrbSpeech.EMOTION_TO_EXPR 输出
+     smile/shy/surprised/angry/sad/gloom/sleepy/calm，而本表键是
+     happy/excited/gentle/shy/think/sad/surprise/neutral，仅 shy/sad 重合，
+     其余全落回 neutral → 表情几乎看不出变化（用户反馈"表情没生效"根因之一）。 */
+  var EMOTION_ALIAS_B = {
+    smile:'happy', surprised:'surprise', angry:'angry', gloom:'sad',
+    sleepy:'sleepy', calm:'neutral', excitement:'excited', joy:'happy',
+    fear:'fear', disgust:'disgust', contempt:'contempt',
+    /* 扩展别名：agent / OrbSpeech / 对话背景常用词都落到独立表情，不再混同一个 sad。 */
+    anxious:'worried', anxiety:'worried', concerned:'worried', worry:'worried',
+    dread:'fear', terrified:'fear',
+    smug:'smug', proud:'proud', curious:'curious', interested:'curious',
+    love:'love', adore:'love', affectionate:'love', tender:'love',
+    focused:'focused', serious:'focused', concentrated:'focused',
+    playful:'playful', teasing:'playful', mischievous:'playful',
+    relieved:'relieved', awkward:'awkward', embarrassed:'shy', flustered:'shy',
+    drowsy:'sleepy', tired:'gentle',
+    /* 2026-12-05 二次元青年女性常用神态别名：agent / 对话 / 触摸都可点到。 */
+    pout:'pout', pouting:'pout', sulk:'pout', pouty:'pout', '撇嘴':'pout',
+    glance:'sidelong', sidelong:'sidelong', sideeye:'sidelong', '偷瞄':'sidelong',
+    starry:'starry', starryeyed:'starry', '星星眼':'starry',
+    smirk:'smirk', '坏笑':'smirk', lipbite:'lipbite', '咬唇':'lipbite',
+    deadpan:'deadpan', '无语':'deadpan', tsundere:'tsundere', '傲娇':'tsundere',
+    sly:'sly', '狡黠':'sly', teary:'teary', '泪眼':'teary',
+    /* 第二批神态别名 */
+    squintlaugh:'squintlaugh', '眯眼笑':'squintlaugh', '笑眯眯':'squintlaugh',
+    puff:'puff', '鼓腮':'puff', dumbfound:'dumbfound', '惊呆':'dumbfound', '愣住':'dumbfound',
+    wry:'wry', '坏心思':'wry', coquette:'coquette', '撒娇':'coquette',
+    fierce:'fierce', '认真':'fierce', upset:'upset', '委屈':'upset',
+    daze:'daze', '恍惚':'daze', patient:'patient', '耐心':'patient',
+    headtilt:'headtilt', '歪头':'headtilt',
+    /* 第三批神态别名：覆盖 agent / 触摸 / 对话可能出现的中文口语与英文同义词。 */
+    wink:'wink', '眨眼':'wink', blinkew:'wink',
+    eyeroll:'eyeroll', '翻白眼':'eyeroll', '白眼':'eyeroll',
+    stare:'stare', '凝视':'stare', '直视':'stare',
+    browraise:'browraise', '挑眉':'browraise',
+    pucker:'pucker', '嘟嘴':'pucker', '亲吻嘴':'pucker',
+    tongueout:'tongueout', '吐舌':'tongueout', '吐舌头':'tongueout',
+    lipspress:'lipspress', '抿嘴':'lipspress',
+    grin:'grin', '露齿笑':'grin', '咧嘴笑':'grin',
+    gasp:'gasp', '倒吸气':'gasp', '倒吸':'gasp',
+    blush:'blush', '脸红':'blush', '害羞脸红':'blush',
+    bashful:'bashful', '羞涩':'bashful',
+    flustered:'flustered', '慌乱':'flustered', '慌张':'flustered',
+    panic:'panic', '惊恐':'panic',
+    timid:'timid', '胆怯':'timid', '怯':'timid',
+    hideface:'hideface', '捂脸':'hideface',
+    bliss:'bliss', '陶醉':'bliss', '闭眼笑':'bliss',
+    giggle:'giggle', '窃笑':'giggle', '痴笑':'giggle',
+    sweet:'sweet', '甜笑':'sweet',
+    smitten:'smitten', '心动':'smitten',
+    lovestruck:'lovestruck', '花痴':'lovestruck', '迷恋':'lovestruck',
+    puzzled:'puzzled', '疑惑':'puzzled', '不解':'puzzled',
+    questioning:'questioning', '疑问':'questioning',
+    realization:'realization', '恍然大悟':'realization', '恍然':'realization',
+    pensive:'pensive', '沉思':'pensive',
+    brooding:'brooding', '忧郁':'brooding',
+    helpless:'helpless', '无奈':'helpless',
+    dejected:'dejected', '失意':'dejected', '沮丧':'dejected',
+    resentful:'resentful', '幽怨':'resentful',
+    aloof:'aloof', '冷傲':'aloof',
+    haughty:'haughty', '傲气':'haughty',
+    scornful:'scornful', '轻蔑':'scornful', '鄙夷':'scornful',
+    composed:'composed', '冷静':'composed', '镇定':'composed',
+    relaxed:'relaxed', '放松':'relaxed',
+    eager:'eager', '期待':'eager',
+    airheaded:'airheaded', '天然呆':'airheaded', '呆萌':'airheaded',
+    yawn:'yawn', '哈欠':'yawn', '打哈欠':'yawn',
+    sobb:'sobb', '哭泣':'sobb', '哭':'sobb',
+    facepalm:'facepalm', '扶额':'facepalm',
+    perfunctory:'perfunctory', '敷衍':'perfunctory', '应付':'perfunctory',
+    microsmile:'microsmile', '憋笑':'microsmile',
+    microbrow:'microbrow', '眉闪':'microbrow',
+    microfrown:'microfrown', '微皱眉':'microfrown',
+    microlip:'microlip', '唇抽':'microlip',
+    microglance:'microglance', '微瞥':'microglance',
+    microsurprise:'microsurprise', '微惊':'microsurprise'
+  };
+  /* 表情通道全集：新增 az/mAng/bAL/bAR/isc 走同一条平滑链，确保新神态能真正出画。 */
+  var EMOTION_KEYS = ['eL','eR','br','mf','ax','ay','ex','ey','az','mAng','bAL','bAR','isc'];
+  var FACS = window.OrbFACS || null;
+  /* FACS 组合幅度软化：AU6+12 满强度叠加的 mf≈0.70，比原生预设(0.50)略强；
+     乘 0.88 让观感贴近原表，同时保留 AU 组合带来的复合差异。 */
+  var FACS_GAIN = 0.88;
+  function emotionOf(name){
+    name = EMOTION_ALIAS_B[name] || name;
+    return EMOTION[name] || EMOTION.neutral;
+  }
+  function facsToKeys(vec){
+    var o = {};
+    EMOTION_KEYS.forEach(function(k){
+      /* isc(虹膜缩放)中性是 1，和眼睑一样是绝对值；其余通道中性 0。 */
+      var neutral = (k === 'eL' || k === 'eR' || k === 'isc') ? 1 : 0;
+      var v = (vec && vec[k] !== undefined) ? vec[k] : neutral;
+      o[k] = neutral + (v - neutral) * FACS_GAIN;
+    });
+    return o;
+  }
+  /* 表情向量：FACS AU 组合优先（22 类语义名 + '6+12' / 'au:6+12@0.7' 等复合表达式），
+     FACS 缺席时回退到原生 22 类预设表，保证零依赖降级。 */
+  function emotionVec(name, intensity){
+    var canon = name ? (EMOTION_ALIAS_B[name] || name) : '';
+    /* 2026-12-05 强度分档：scale∈(0,1] 对应 FACS A~E。默认 1 与旧行为等价。 */
+    var scale = clamp(num(intensity, 1), 0.15, 1);
+    if(FACS){
+      var fv = null;
+      if(FACS.isAuSpec(canon)) fv = FACS.compose(scale < 1 ? canon+'@'+scale : canon);
+      else if(FACS.EMOTION_AU[canon]) fv = FACS.emotionVec(canon, scale);
+      if(fv) return facsToKeys(fv);
+    }
+    var e = emotionOf(name), o = {};
+    EMOTION_KEYS.forEach(function(k){
+      var neutral = (k === 'eL' || k === 'eR' || k === 'isc') ? 1 : 0;
+      var v = (e[k] !== undefined && e[k] !== null) ? e[k] : neutral;
+      o[k] = absoluteKey(k) ? neutral + (v-neutral)*scale : v*scale;
+    });
+    return o;
+  }
+  function absoluteKey(k){ return k === 'eL' || k === 'eR' || k === 'isc'; }
+  /* 把表情名字面量写入基准（心境通道用）：mo 恒 0，张嘴唯一入口是 triggerMouth。 */
+  function setEmotion(name){
+    emotionTarget = emotionVec(name);
+  }
+  /* 对话/agent 显式表情：作为限时覆盖层，holdMs 后自动回落到心境基准。
+     holdMs 由主进程下发（OrbSpeech 的 emotionHoldMs，默认 2400）；0 表示不覆盖。 */
+  function pushExpression(name, holdMs){
+    if(!name) return;
+    var v = emotionVec(name);
+    v.until = performance.now() + clamp(Number(holdMs) || 2400, 200, 12000);
+    emotionOverride = v;
+  }
+  /* 每帧跟踪：取 override（未到期）或心境基准，指数平滑逼近，实现"缓慢回基准"。
+     2026-12-05 分通道时间常数：旧版所有通道共用 τ=1.1s，嘴和眼同步到达，
+     看着像贴图切换而不是"活人"。按 FACS 四区拆开：
+       嘴(mf/mAng/mo) τ=0.18s 先动 → 眼(eL/eR/isc) τ=0.45s 笑意后到 →
+       眉(bAL/bAR/br) τ=0.30s 居中 → 头身(ax/ay/az) τ=0.55s 最后微跟。
+     约 0.25s 的嘴→眼相位差正是杜兴真笑的时序，由时间常数自然产生，不硬编码延迟。
+     释放（override 到期回落）统一 τ=1.4s，让情绪"停留"而不是一闪即收。 */
+  var TAU_EXPR = { mf:0.18, mAng:0.18, mo:0.18,
+    eL:0.45, eR:0.45, isc:0.45,
+    br:0.30, bAL:0.30, bAR:0.30,
+    ax:0.55, ay:0.55, az:0.55, ex:0.18, ey:0.18 };
+  function stepEmotion(now){
+    var active = emotionOverride && now < emotionOverride.until;
+    var src = active ? emotionOverride : emotionTarget;
+    if(emotionOverride && !active) emotionOverride = null;
+    EMOTION_KEYS.forEach(function(key){
+      var tau = active ? (TAU_EXPR[key] || 0.30) : 1.4;
+      var k = 1 - Math.exp(-0.04 / tau);
+      moodEmotion[key] += (src[key] - moodEmotion[key]) * k;
+    });
+    /* ── FACS 微表情层（2026-12-05）──
+       业界成熟口径（Ekman / ARKit 52 blendshapes）：微表情是 200~400ms 低强度 AU
+       突发，快起快落、泄漏真实情绪，但不改变主表情基准。这里在 moodEmotion 之上
+       临时叠加一个衰减向量；与主表情解耦，到期自动清，不写 emotionTarget。 */
+    stepMicro(now);
+  }
+
+  /* 微表情状态：{base:Vec, delta:Vec, until, start}。触发由对话/心境事件驱动，
+     也支持低频自发（近 4~9s 随机一次），避免死板。 */
+  var microExpr = null, nextMicroAt = performance.now() + 3000 + Math.random()*4000;
+  /* 触发去重（2026-12-05）：一次触摸可能同时经过「页面手势本地反馈」与
+     「主进程 pet-micro 回推」两条路径；若不去重，后一记会覆盖前一记的 base，
+     表现为同一部位连闪两次/抽搐。这里做最小间隔 + 同名合并在 250ms 内丢弃。 */
+  var lastMicroAt = -1e9, lastMicroKey = '';
+  function fireMicro(name, intensity, durMs){
+    if(!FACS) return;
+    var key = String(name||'').toLowerCase();
+    var now = performance.now();
+    if(now - lastMicroAt < 120) return;                       // 任何两记之间至少 120ms
+    if(key === lastMicroKey && now - lastMicroAt < 250) return; // 同一表情 250ms 内合并
+    lastMicroAt = now; lastMicroKey = key;
+    intensity = clamp(num(intensity, 0.4), 0.15, 0.7);
+    durMs = clamp(num(durMs, 260), 180, 420);
+    /* 2026-12-05 根因修复：旧代码一律 FACS.compose(EMOTION_AU[name] || '6+12')，
+       绕开了 FACS.emotionVec() 内的 CHANNEL_BOOST。于是撇嘴的 mAng、偷瞄的 ex、
+       星星眼/惊呆的 isc、翻白眼的 ey 等**定点增强全部丢失**，只剩 AU 组合的基础
+       通道，肉眼几乎看不出——这就是「新表情没生效」的直接原因。
+       现在统一走 emotionVec（满强度含 boost），再由 env*intensity 缩放到微表情量级；
+       AU 字面量（如 '6+12@0.7'）仍走 compose，保持既有用法。 */
+    var vec = (FACS.isAuSpec && FACS.isAuSpec(key)) ? FACS.compose(key) : FACS.emotionVec(key);
+    if(!vec) return;
+    /* 若上一记还在，先撤销它的叠加量，避免两记微表情叠加到失真。 */
+    clearMicroDelta();
+    microExpr = {vec:vec, intensity:intensity, start:now, until:now+durMs, applied:null};
+  }
+  function microBounds(k){
+    var absolute = (k==='eL'||k==='eR'||k==='isc');
+    return { neutral: absolute ? 1 : 0,
+      lo: absolute ? (k==='isc'?0.6:0) : -1,
+      hi: absolute ? (k==='isc'?1.5:1) : 1 };
+  }
+  /* 撤销上一帧写入的增量（而非恢复触发前快照）：
+     旧实现把整张脸写回 base，会抹掉这 200~400ms 内 stepEmotion 对主表情的平滑，
+     到期瞬间跳回旧值——看起来就是"表情一闪就没 / 没生效"。改为逐帧记账增量，
+     撤销后主表情自然接续，微表情只是叠在活的表情之上。 */
+  function clearMicroDelta(){
+    if(!microExpr || !microExpr.applied) return;
+    EMOTION_KEYS.forEach(function(k){
+      var b = microBounds(k);
+      moodEmotion[k] = clamp(moodEmotion[k] - (microExpr.applied[k] || 0), b.lo, b.hi);
+    });
+    microExpr.applied = null;
+  }
+  function stepMicro(now){
+    if(!microExpr) return;
+    clearMicroDelta();                       // 先撤掉上一帧，让主表情平滑不被冻结
+    if(now >= microExpr.until){ microExpr = null; return; }
+    /* 快起(fade-in 25%) + 平台 + 平滑回落(fade-out 40%) 的包络，避免抽搐。 */
+    var p = (now - microExpr.start) / (microExpr.until - microExpr.start);
+    var env = p < 0.25 ? (p/0.25) : (p > 0.6 ? (1-p)/0.4 : 1);
+    env = clamp(env, 0, 1) * microExpr.intensity;
+    microExpr.applied = {};
+    EMOTION_KEYS.forEach(function(k){
+      var b = microBounds(k);
+      var delta = ((microExpr.vec[k]!==undefined?microExpr.vec[k]:b.neutral) - b.neutral) * env;
+      microExpr.applied[k] = delta;
+      moodEmotion[k] = clamp(moodEmotion[k] + delta, b.lo, b.hi);
+    });
+  }
+  /* ── 心境+性格+对话背景 → 表情基准（实时，每 2s 快照重算）──
+     与 Live2D 侧 orbInteraction.compose() 同构，但用 2.5D 的离散表情表表达：
+       ① 心境九维相对该人格 baseline 的偏移 → valence/arousal；
+       ② 性格 PAD 底色（对齐 orb.interaction.json 的 personaPAD）；
+       ③ 对话背景：用户情绪/疲劳/主动开口模式 → 表情偏置与保持时长。
+     结果写 emotionTarget，再由 stepEmotion 平滑逼近，天然"缓慢回基准"。 */
+  var MOOD_VALENCE_B = {'明亮':0.8,'温暖':0.5,'平稳':0,'低落':-0.7,'紧绷':-0.5};
+  var PERSONA_PAD_B = {
+    gentle:[0.45,0.25,0.35], genki:[0.6,0.65,0.5], joker:[0.5,0.55,0.45],
+    comrade:[0.4,0.5,0.6], guide:[0.35,0.3,0.7], tsundere:[0.35,0.55,0.55]
+  };
+  var CONTEXT_EXPR_B = {
+    /* 用户情绪 → 神态偏置。仍保留"对方低落/疲惫时她更柔和"的陪伴语义，
+       但不再把 angry/fear/curious 等一律压成 calm —— 那会抹掉新增神态。 */
+    'sad':'gentle', 'anxious':'worried', 'distress':'gentle', 'tired':'gentle',
+    'angry':'focused', 'neutral':'neutral', 'happy':'happy', 'excited':'excited',
+    'fear':'fear', 'curious':'curious', 'love':'love', 'proud':'proud',
+    'sleepy':'sleepy', 'gloomy':'sad', 'awkward':'awkward'
+  };
+  function composeEmotionTarget(s){
+    var dims = s.dims || {}, base = s.baseline || {}, fast = s.fast || {}, mood = s.mood || {};
+    /* ① 心境相对人格基线的偏移 → VAD；人格底色先垫底。 */
+    var pad = PERSONA_PAD_B[s.personaId] || PERSONA_PAD_B.gentle;
+    var valence = pad[0], arousal = pad[1], guardDelta = 0, curiosityDelta = 0, playfulnessDelta = 0;
+    ['warmth','playfulness','closeness','trust','guard','energy','curiosity'].forEach(function(d){
+      var delta = (Number(dims[d]) || 0) - (Number(base[d]) || 0);
+      var w = ({warmth:0.35,playfulness:0.30,closeness:0.25,trust:0.20,guard:-0.35,energy:0.20,curiosity:0.10})[d];
+      valence += delta * w;
+      if(d==='guard') guardDelta = delta;
+      else if(d==='curiosity') curiosityDelta = delta;
+      else if(d==='playfulness') playfulnessDelta = delta;
+    });
+    var aRaw = fast.arousal;
+    if(!isFinite(Number(aRaw))) aRaw = dims.energy;
+    arousal += (Number(aRaw) - 0.2) * 0.6;
+    /* ② 五档 mood 的确定性效价优先（与 Live2D expressionBlends 同源）。 */
+    var v = Number(MOOD_VALENCE_B[mood.label]);
+    if(isFinite(v)) valence = valence * 0.35 + v * 0.65;
+    valence = clamp(valence, -1, 1);
+    arousal = clamp(arousal, 0, 1);
+    /* ③ 对话背景偏置：用户低落/疲惫 → 温柔；用户平静 → 平和。 */
+    var feeling = String((s.userFeeling && s.userFeeling.label) || s.userFeeling || '');
+    var ctxName = CONTEXT_EXPR_B[feeling];
+    var fatigue = s.fatigue && s.fatigue.stage;
+    if(fatigue === 'tired' || fatigue === 'exhausted') ctxName = 'gentle';
+    /* ④ 合成目标表情：VAD 主导 + 九维细粒度标签，上下文作为轻微偏置（权重 0.25）。
+       顺序刻意把"负向+高防备→生气""负向+高唤醒→害怕"放在一般悲伤之前，
+       否则新增神态会被旧的 sad 兜底吞掉，等于没有覆盖。 */
+    var name;
+    if(valence < -0.18 && guardDelta > 0.16) name = 'tsundere';   // 负向+高防备 → 傲娇(皱眉撇嘴)而非纯怒
+    else if(valence < -0.20 && arousal > 0.58) name = 'fear';
+    else if(valence < -0.32) name = 'pout';                          // 明显低落 → 撇嘴(嘴角下垂)比 sad 更二次元
+    else if(curiosityDelta > 0.18 && arousal > 0.40) name = 'sidelong'; // 好奇+唤醒 → 偷瞄(斜视+头转)
+    else if(curiosityDelta > 0.10) name = 'curious';
+    else if(playfulnessDelta > 0.20 && valence > 0.10) name = 'smirk';  //  playful 高 → 坏笑
+    else if(playfulnessDelta > 0.12) name = 'playful';
+    else if(valence > 0.30 && arousal > 0.55) name = 'starry';      // 高兴奋 → 星星眼(虹膜放大)
+    else if(valence > 0.18) name = 'happy';
+    else if(arousal < 0.22) name = 'deadpan';                       // 低唤醒 → 无语(半睁眼)而非 sleep
+    else if(arousal < 0.38) name = 'gentle';
+    else name = 'neutral';
+    /* 2026-12-05 强度分档：同一个表情不再只有"全开/中性"两态。用 valence 绝对偏离、
+       唤醒、九维 delta 共同决定 A~E 档（0.2/0.4/0.6/0.8/1.0）。静息时落在 A 档
+       仍有轻微神态，强情绪才推到 E 档——这是"鲜活"而非"抽搐"的关键。 */
+    var dev = Math.abs(valence)*0.55 + arousal*0.25
+      + Math.min(0.3, Math.abs(guardDelta)*0.4 + Math.abs(curiosityDelta)*0.4 + Math.abs(playfulnessDelta)*0.4);
+    var intensity = clamp(0.24 + dev*0.95, 0.2, 1);
+    var target = emotionVec(name, intensity);
+    if(ctxName && ctxName !== name){
+      var cv = emotionVec(ctxName, intensity*0.8);
+      EMOTION_KEYS.forEach(function(k){ target[k] = target[k] * 0.75 + cv[k] * 0.25; });
+    }
+    return target;
+  }
+  /* 覆盖层：眨眼与限时口型叠加在表情基调之上。
+     口型规则（用户指定）：默认闭嘴；以下三种情况可张开，取最大值互不抵消——
+       ① 表情自带 mo（惊讶/兴奋等，作为基调持续）；
+       ② 控制台文字输出经 orbSpeech 解析出的 lip.beats（逐拍定时）；
+       ③ 明确的"张嘴类动作"事件（未来 C 线骨骼动作可显式调用 triggerMouth）。 */
+  var blinkUntil = 0, blinkStart = 0;
+  var mouthUntil = 0, mouthVal = 0;
+  function triggerBlink(){
+    blinkStart = performance.now();
+    blinkUntil = blinkStart + 130;
+  }
+  function triggerMouth(open, ms){
+    mouthVal = clamp(open, 0, 1);
+    mouthUntil = performance.now() + (ms || 160);
+  }
+
+  /* 心境/人格 → 微动强度：arousal 高则幅度大、呼吸快；人格外向则更活跃。 */
+  var energy = 0.5, following = false;
+  var t0 = performance.now();
+
+  /* ---- 音频驱动摇摆（混合方案）--------------------------------------------
+     两条能量来源，叠加后驱动 cam.body → 引擎身体侧倾（走 angle 保全 L.depth 视差）：
+       ① 真实音频电平：主控通过 orb.onAudioLevel(level) 推入系统播放音量 RMS（0~1）。
+          主控未接时自动降级到 ②。
+       ② 节拍网格（MEE 离线分析 / 内置默认值）：BPM 决定拍相位，每拍触发一个
+          指数衰减脉冲，强弱拍左右交替 → 自然左右摇摆；能量越高摆幅越大。
+     MEE（Music Evidence Engine）预分析出的 beat/BPM 可经 orb.onMusicBeats({bpm,beats})
+     注入，替换内置节拍网格，做到精准卡点。全部无外部依赖即可运行。 */
+  var audioSway = {
+    on: false,          // 收到任何音频/节拍信号后自动开启
+    bpm: 100,           // 默认 BPM（MEE 可覆盖）
+    lastBeatAt: -1e9,
+    pulse: 0,           // 当前拍脉冲 [-1,1]，左右交替
+    level: 0,           // 平滑后的音频电平 0~1
+    levelTarget: 0,
+    beats: null,        // MEE beat 时间点数组（秒），可选
+    beatIdx: 0,
+    startTime: 0,       // 节拍时间轴起点（performance.now ms）
+    gain: 0.75          // 摇摆整体强度（默认即有肉眼可见的律动）
+  };
+  function setSwayLevel(v){
+    var x = clamp(v, 0, 1);
+    if(x > 0.01) audioSway.on = true;
+    audioSway.levelTarget = x;
+  }
+  function setMusicBeats(info){
+    if(!info || typeof info !== 'object') return;
+    if(isFinite(info.bpm) && info.bpm > 40 && info.bpm < 240) audioSway.bpm = info.bpm;
+    if(Array.isArray(info.beats) && info.beats.length){
+      audioSway.beats = info.beats.map(Number).filter(function(x){return isFinite(x) && x>=0;});
+      audioSway.beatIdx = 0;
+      audioSway.startTime = performance.now();
+    }
+    if(isFinite(info.gain)) audioSway.gain = clamp(info.gain, 0, 1);
+    audioSway.on = true;
+  }
+  /* 每帧计算摇摆值：-1~1，正=右倾，负=左倾。
+     ★ 无音源时不再返回 0：保留低幅度「静息摇摆」凸显呼吸感。
+       人即使安静站立也有重心微转移，纯静止会显得僵。这里用与呼吸同周期（3.4s）
+       但相位错开的正弦，左右缓慢转移重心，幅度仅 0.14（约为有音源时的 1/5），
+       走 ax（angleX，保全 L.depth 视差）+ body，肉眼是"轻微活着"而非"跟着音乐摇"。 */
+  function swayValue(){
+    var now = performance.now();
+    var t = (now - t0) / 1000;
+    var idleSway = 0.14 * Math.sin(t * (2*Math.PI/3.4) + 0.9);
+    if(!audioSway.on) return idleSway;
+    /* 平滑音频电平（有真实输入时调制摆幅，无输入时给 0.55 基线） */
+    audioSway.level += (audioSway.levelTarget - audioSway.level) * 0.12;
+    var amp = 0.35 + 0.65 * (audioSway.level > 0.01 ? audioSway.level : 0.55);
+    /* 节拍触发：优先 MEE beat 时间轴，否则按 BPM 均匀网格 */
+    var beatHit = false, strong = false;
+    if(audioSway.beats && audioSway.beatIdx < audioSway.beats.length){
+      var el = (now - audioSway.startTime) / 1000;
+      while(audioSway.beatIdx < audioSway.beats.length && audioSway.beats[audioSway.beatIdx] <= el){
+        audioSway.beatIdx++; beatHit = true;
+        strong = ((audioSway.beatIdx - 1) % 4 === 0);
+      }
+    } else {
+      var period = 60000 / audioSway.bpm;
+      var idx = Math.floor((now - audioSway.startTime) / period);
+      if(idx > audioSway.beatCount){
+        audioSway.beatCount = idx;
+        beatHit = true;
+        strong = (idx % 4 === 0);
+      }
+    }
+    if(beatHit){
+      /* 强弱拍左右交替：强拍向左、弱拍向右，形成 1-2-3-4 摇摆 */
+      audioSway.pulse = (strong ? -1 : 1) * (strong ? 1.0 : 0.7);
+      audioSway.lastBeatAt = now;
+    }
+    /* 指数衰减，约 0.4s 回到中线；叠加静息摇摆，音乐停了也不僵住。 */
+    var dtSince = (now - audioSway.lastBeatAt) / 1000;
+    var decay = Math.exp(-dtSince * 5.5);
+    var driven = audioSway.pulse * decay * amp * audioSway.gain;
+    return clamp(driven + idleSway, -1, 1);
+  }
+  audioSway.beatCount = 0;
+  /* 外部音频电平输入（可选）：主控/面板在播放音乐时推 RMS。 */
+  if(typeof orb.onAudioLevel === 'function') orb.onAudioLevel(setSwayLevel);
+  /* MEE 节拍网格输入（可选）：预分析 JSON 的 bpm + beats 时间点。 */
+  if(typeof orb.onMusicBeats === 'function') orb.onMusicBeats(setMusicBeats);
+  function buildFrame(){
+    var now = performance.now();
+    var t = (now - t0) / 1000;
+    /* 表情缓慢回基准：每帧向有效目标（限时 override 或心境基准）指数逼近。 */
+    stepEmotion(now);
+    /* ① 导演层微动：优先用 orbImprov（已验证的 Perlin 呼吸/扫视/不对称），
+          模块缺失时退化为内置正弦，保证桌宠永不僵住。 */
+    var mic = null;
+    if(IMP && typeof IMP.microLayer === 'function'){
+      mic = IMP.microLayer(t, {micro:1, weight:0.7, energy:energy, following:following});
+    }
+    /* microLayer 的 ParamAngleX/Z 实测已是 ±0.3 量级（Perlin 归一化输出），
+       不能再除以 RANGES 的 ±30，否则转头幅度趋近于零。 */
+    var angX = mic ? mic.ParamAngleX : 0.22 * Math.sin(t * 0.61);
+    var angZ = mic ? mic.ParamAngleZ : 0.18 * Math.sin(t * 0.43 + 1.7);
+    var eyeX = mic ? mic.ParamEyeBallX : 0.10 * Math.sin(t * 0.9);
+    var eyeY = mic ? mic.ParamEyeBallY : 0.06 * Math.cos(t * 1.1);
+    var breath = mic ? mic.ParamBreath : Math.sin(t * 1.4);
+    /* 呼吸波：camLive 时引擎自带 idle/呼吸被禁用（app.js:1222），必须由导演层
+       输出可见的呼吸。用 3.4s 周期正弦（与引擎 e.breath 同周期，避免打架），
+       走 ay（angleY，俯仰）→ 引擎按 L.depth 产生分层视差，立体感同步呼吸。
+       幅度 0.10：日常转角 ±6° 内，可信不穿帮（报告 10 的 ±14~20° 上限）。 */
+    var breathWave = Math.sin(t * (2 * Math.PI / 3.4));
+    /* 音频摇摆值每帧只算一次，同时注入 ax（转头，幅度大且走 L.depth 视差）
+       和 body（身体侧倾）——body 单通道仅约 1.6° 肉眼难辨，叠加 angleX 才可见。 */
+    var sway = swayValue();
+    /* LLM 现场动作（若有）叠加在基调上；优先级低于眨眼/口型，高于微动。 */
+    var motion = motionFrame(now);
+    /* bust / 发丝音乐调制（不碰引擎视差公式）：
+       胸腔起伏走 ay —— app.js 的 bustTgt = breath*3 - angleY*6 + body*4，
+       所以 ay 的小幅节拍调制会直接变成可见的胸廓起伏；发丝滞后走 az，
+       引擎物理弹簧会把角度差自然放大成前发/后发延迟摆动。 */
+    var beatEnergy = audioSway.on
+      ? clamp(audioSway.level + Math.abs(audioSway.pulse) * Math.exp(-(now - audioSway.lastBeatAt) / 1000 * 6) * audioSway.gain, 0, 1)
+      : 0;
+    var bustMod = breathWave * 0.035 + beatEnergy * 0.045;
+    var hairLag = 0.10 * Math.sin(t * (2*Math.PI/3.4) - 0.42) + sway * 0.14;
+    /* ② 基调 + 微动叠加，裁剪到引擎区间。 */
+    var eL = clamp(moodEmotion.eL + (motion.eL || 0) + breath * 0.04, 0, 1);
+    var eR = clamp(moodEmotion.eR + (motion.eR || 0) + breath * 0.04, 0, 1);
+    /* ③ 限时覆盖：眨眼 / 口型。 */
+    if(now < blinkUntil){
+      var p = (now - blinkStart) / (blinkUntil - blinkStart);
+      var lid = p < 0.45 ? (1 - p/0.45) : ((p-0.45)/0.55);
+      eL = eR = clamp(0.06 + (1-0.06)*lid, 0, 1);
+    }
+    /* 表情基调 mo 与文字 beats 限时口型取最大值：任一需要张嘴即张开，互不抵消。
+       ★ 关键修正：orb_character_expr.psd 的 mouth_open / mouth_close 图层语义与引擎相反。
+       引擎 fade 公式（app.js:1079-1080）在 e.mouthOpen 高时显示 fade='mouthOpen' 层，
+       但该 PSD 的 mouth_open 素材实际画的是「闭嘴微笑」；e.mouthOpen 低时显示的
+       mouth_close 素材实际是「张嘴」。实测 scan_mo_0=张嘴 / scan_mo_1=闭嘴微笑。
+       故导演层内部 mo 用直觉语义（0=闭嘴 1=张嘴），推给引擎时反转 (1-mo)：
+       默认 0 → 引擎 1 → 闭嘴微笑，精确对齐基准帧；文字 beats open=0.8 → 引擎 0.2 → 张嘴。 */
+    var open = Math.max(moodEmotion.mo, motion.mo || 0, now < mouthUntil ? mouthVal : 0);
+    var mo = clamp(1 - open, 0, 1);
+    /* 鼠标视线跟随：gaze 与程序化扫视 eyeX/eyeY 叠加，鼠标优先。
+       引擎 RT.tracking 要求 ax/ay/az/eL/eR/mo/ex/ey 全部为数字。 */
+    return {
+      live: true,
+      /* 头部微动系数上调（0.55→0.9 / 0.5→0.8）让"活着"肉眼可见；
+         眼神带微转 gaze.x*0.2 实现"眼神先到、头微跟"，走 angle 自动放大视差。 */
+      /* 2026-12-04 实测放开：agent 动作 B 线上限由 ±1 提到 ±2.2。
+         debugPose 扫描（40 层真实 PSD）显示 angleX B=2 时头颈错位 23.8px、
+         补底层仍连续；B=3.2 达 35.3px 逼近断层。取 2.2 留安全余量。
+         基础微动/视差仍夹在 ±1，只有 agent DSL 通道可越界，避免日常待机穿模。 */
+      ax: clamp(moodEmotion.ax + clamp(motion.ax || 0, -2.2, 2.2) + angX*0.9 + gaze.x*0.2 + sway*0.5, -2.2, 2.2),
+      /* 呼吸主通道：3.4s 慢起伏，头随胸廓微俯仰，是"呼吸感"的主要来源；
+         bustMod 把音乐能量叠进同一通道，胸腔起伏随拍而动。 */
+      ay: clamp(moodEmotion.ay + clamp(motion.ay || 0, -2.2, 2.2) + breathWave*0.10 + breath*0.03 + bustMod, -2.2, 2.2),
+      /* az = 头微转 + 发丝滞后；head_turn_* 的 blineDirect 也走这里，视差同步。 */
+      az: clamp(clamp(moodEmotion.az + (motion.az || 0), -2.2, 2.2) + angZ*0.8 + hairLag, -2.2, 2.2),
+      /* 摇摆 → 身体侧倾，走引擎 cam.body。有音源=节拍脉冲，无音源=静息呼吸律动。
+         引擎 camLive 分支会把它与 cam.ax*0.25 叠加；body 走 deform() 全局变换，
+         与 L.depth 视差同帧叠加，立体感不丢。 */
+      /* body 是整体位移，实测断层增长最慢（B=2 时头颈差仅 4.25px），可放到 2.4。 */
+      /* 2026-12-05 神态→躯体微耦合：嘴角歪斜(mAng)以 0.08 小系数带一点身体侧倾，
+         坏笑/撇嘴时身体跟着微侧，是"整张脸+身体一起活"的关键。mAng=0 时严格为 0。 */
+      body: clamp(sway + moodEmotion.mAng*0.08 + clamp(motion.body || 0, -2.4, 2.4), -2.4, 2.4),
+      /* 2026-12-05 手臂/手部能力已从当前 2.5D 模型切除：
+         手臂是 PSD 原画整块贴片、无分段关节，任何旋转/位移都会拉出重影。
+         此处不再透传 armYL/armYR/armLSwing/armRSwing/shL/elL/wrL/shR/elR/wrR，
+         引擎侧 camLive 读到 undefined 一律按 0 处理，静置帧严格不变。
+         表情/头部/身体/心境/发丝/裙摆/挂件物理/口型全部保留。
+         重新接入方式见 anime25d/handshapes/ARM_HAND_INTEGRATION.md。 */
+      ex: clamp(moodEmotion.ex + (motion.ex || 0) + eyeX + gaze.x, -1, 1),
+      ey: clamp(moodEmotion.ey + (motion.ey || 0) + eyeY + gaze.y, -1, 1),
+      eL: eL, eR: eR, mo: mo,
+      br: clamp(moodEmotion.br + (motion.br || 0), -1, 1), mf: clamp(moodEmotion.mf + (motion.mf || 0), -1, 1), mic: 0,
+      /* 2026-12-05 精细神态：嘴角歪斜 / 双眉角 / 虹膜缩放。引擎原生支持，此前导演层未输出。 */
+      mAng: clamp(moodEmotion.mAng + (motion.mAng || 0), -1, 1),
+      bAL: clamp(moodEmotion.bAL + (motion.bAL || 0), -1, 1),
+      bAR: clamp(moodEmotion.bAR + (motion.bAR || 0), -1, 1),
+      isc: clamp(moodEmotion.isc, 0.6, 1.5)
+    };
+  }
+  function pushFace(){
+    var now = performance.now();
+    stepGaze();
+    stepGesture(now);
+    face.postMessage({type:'face', cam:buildFrame(), at:Date.now()});
+  }
+  /* 40ms 心跳：维持 camLive（引擎阈值 1200ms），持续输出神态。 */
+  var hb = setInterval(pushFace, 40);
+  /* 自然眨眼：1.8–6s 随机，约 1/5 双眨。 */
+  (function scheduleBlink(){
+    setTimeout(function(){ triggerBlink(); if(Math.random()<0.2) setTimeout(triggerBlink, 220); scheduleBlink(); },
+      1800 + Math.random()*4200);
+  })();
+  /* FACS 自发微表情：2026-12-05 频率收敛 4~9s → 9~18s（概率 0.55→0.42）。
+     微表情的价值在于"偶尔泄漏"才显得真实；几秒一次会让脸一直抽动。
+     与主表情/心境完全解耦，到期自动回基准。 */
+  (function scheduleMicro(){
+    setTimeout(function(){
+      if(FACS && !microExpr && Math.random()<0.42){
+        /* 2026-12-05：池扩到含全部已落地神态。七类基础情绪只占一半权重，
+           其余是二次元青年女性常用表情（撇嘴/偷瞄/星星眼/坏笑/傲娇等），
+           这样它们不靠对话显式触发也能偶尔"漏"出来，桌宠不再只有基准脸。 */
+        var pool=[
+          'happy','sad','angry','fear','surprise','disgust','contempt',
+          'pout','sidelong','starry','smirk','lipbite','deadpan','tsundere','sly','teary',
+          'squintlaugh','puff','dumbfound','wry','coquette','fierce','upset','daze','patient','headtilt',
+          'wink','eyeroll','stare','browraise','pucker','tongueout','lipspress','grin','gasp',
+          'blush','bashful','flustered','panic','timid','hideface','bliss','giggle','sweet',
+          'smitten','lovestruck','puzzled','questioning','realization','pensive','brooding',
+          'helpless','dejected','resentful','aloof','haughty','scornful','composed','relaxed',
+          'eager','airheaded','yawn','sobb','facepalm','perfunctory',
+          'microsmile','microbrow','microfrown','microlip','microglance','microsurprise'
+        ];
+        fireMicro(pool[Math.floor(Math.random()*pool.length)], 0.28+Math.random()*0.16, 220+Math.random()*150);
+      }
+      scheduleMicro();
+    }, 9000 + Math.random()*9000);
+  })();
+
+  /* character-expression: {expression, gesture, lip:{beats}, via} */
+  if(typeof orb.onCharacterExpression === 'function'){
+    orb.onCharacterExpression(function(ev){
+      if(!ev) return;
+      /* 对话表情作为限时覆盖：hold 到期后平滑回落到心境基准，不永久锁死。
+         修复（2026-12-05）：OrbSpeech.compose 对不少文本（如「让我想想」「好的收到」）
+         只给 emotion=think/calm 而 expression=null；旧代码只传 expression 直接 return，
+         于是这类对话表情永远不变。这里用 emotion 兜底，两者都经 FACS/别名表解析。 */
+      /* 对话触发：先推主表情，再叠一记 FACS 微表情（低强度、200~400ms），
+         让回复开头有一瞬真实情绪泄漏（业界 micro-expression 成熟做法）。 */
+      var exprName = ev.expression || ev.emotion;
+      pushExpression(exprName, ev.expressionHoldMs);
+      if(exprName) fireMicro(exprName, 0.42, 300);
+      /* 通道 A：LLM 随回复写出的动作 DSL，与表情/口型同时到达。 */
+      if(ev.motionDsl) playMotionDsl(ev.motionDsl);
+      /* 对话伴随动作（零 token，2026-12-03 接上）：
+         主进程 OrbSpeech.compose() 已从回复正文用 8 条正则解析出 gesture，
+         但 B 线页此前只用了 expression+lip，gesture 被丢弃（调研报告12 断点2）。
+         这里把 gesture 映射到 orb.prims.json 的现成原语，走同一 DSL 执行器。
+         与"交互/自主 agent 决策"并存：本条只对有正文的对话生效，零额外 token。 */
+      else if(ev.gesture){
+        /* 幅度 2026-12-05 上调：原 0.4~0.6 在 2.5D PSD 上肉眼几乎看不出（用户反馈
+           「对话不触发动作」）。原语系数经 sampleDslFrame 后仍落在实测安全区
+           （angleX/Z ≤2.2、body ≤2.4），这里提到 0.75~1.0 让对话表演可见但不越界。 */
+        /* 2026-12-05：手臂/手部原语已切除，greet 从 arm_r_wave 改为头部动作 tilt，
+           保证「对话→动作」链路仍在，且不触发任何手臂重影。 */
+        var GMAP={
+          curious_tilt:['tilt',0.85], happy_bounce:['bounce',0.95],
+          comfort_nod:['nod',0.80], think_look:['look_up',0.75],
+          greet:['tilt_double',0.85], tired_sigh:['sigh',0.78],
+          shy_glance:['look_down',0.72]
+        };
+        var gm=GMAP[ev.gesture];
+        if(gm) playMotionDsl({intent:'对话动作:'+ev.gesture,dur:1.4,
+          parts:[[gm[0],gm[1],0,1.2]]});
+      }
+      /* 口型：beats 按时间线逐拍驱动（40ms 心跳会平滑过渡），不再只取峰值。
+         修复（2026-12-03）：orbSpeech.buildLip() 产出的 beats 结构是
+         [{o:0~1, ms:该拍毫秒}, ...] —— 时间戳是**相对累加的 ms 偏移**，
+         不是绝对时刻。原代码读 b.open/b.at/b.dur（另一套字段），
+         open 恒为 0、at 恒 NaN → 嘴从未被文字驱动（用户反馈"口型没生效"的根因）。
+         现按真实结构用累计 ms 调度，并保留对旧结构 open/at/dur 的兼容。 */
+      var beats = ev.lip && ev.lip.beats;
+      if(Array.isArray(beats) && beats.length){
+        var acc = 0;
+        beats.forEach(function(b){
+          var open, at, dur;
+          if(b && typeof b==='object' && b.o!==undefined){
+            /* 新结构：{o, ms} —— o 是开合度，ms 是该拍时长，at 由累加得出。 */
+            open = Number(b.o);
+            at = acc;
+            dur = isFinite(Number(b.ms)) ? Number(b.ms) : 130;
+            acc += dur;
+          }else{
+            /* 旧结构兼容：{open, at, dur} 或裸数字。 */
+            open = (b && typeof b==='object') ? (b.open!==undefined?b.open:(b.mo!==undefined?b.mo:0)) : (typeof b==='number'?b:0);
+            at = (b && typeof b==='object' && b.at!==undefined) ? Number(b.at) : NaN;
+            dur = (b && typeof b==='object' && b.dur!==undefined) ? Number(b.dur) : 130;
+          }
+          if(isFinite(at) && at>0) setTimeout(function(){ triggerMouth(open, dur); }, at);
+          else if(open>0) triggerMouth(open, dur);
+        });
+      }
+    });
+  }
+  /* pet-affect：九维心境 + 人格基线 + 对话背景 → 实时表情基准。
+     2026-12-04 改为缓慢回基准：不再硬锁表情；每次快照重算 emotionTarget，
+     由 stepEmotion 每帧平滑逼近。显式表情（对话/agent）只作为限时 override。 */
+  if(typeof orb.onPetAffect === 'function'){
+    orb.onPetAffect(function(s){
+      if(!s || typeof s!=='object') return;
+      var fast = s.fast || {}, dims = s.dims || {};
+      var aRaw = fast.arousal;
+      if(!isFinite(Number(aRaw))) aRaw = dims.energy;
+      var a = Number(aRaw);
+      if(!isFinite(a)) a = 0.5;
+      energy = clamp(0.5 + a*0.4, 0.15, 1);
+      /* 表情基调交给合成器（心境+性格+背景），并保留 2s 平滑过渡。 */
+      emotionTarget = composeEmotionTarget(s);
+    });
+  }
+  /* pet-micro：触摸直连微表情（2026-12-05）。主进程按白名单部位+手势推一记低强度神态，
+     不经过 agent 决策，保证每次触摸都肉眼可见。zone → 表情的映射复用 GESTURE_MICRO 的
+     肌肉语义，但按部位微调：头发/脸偏害羞，手/衣服偏惊喜，物件偏好奇。 */
+  if(typeof orb.onPetMicro === 'function'){
+    orb.onPetMicro(function(m){
+      if(!m || !m.zone || typeof fireMicro !== 'function') return;
+      var z = String(m.zone), gesture = String(m.gesture || 'tap');
+      var head = /^(eye_|mouth$|forehead$|cheek_|chin$|face$|headwear$|front_hair$|back_hair_)/.test(z);
+      var acc = /^(bag$|plush$|bead$|bottomwear_[123]$)/.test(z);
+      var map = gesture === 'stroke'
+        ? (head ? 'bliss' : acc ? 'curious' : 'giggle')
+        : gesture === 'flick' ? 'panic'
+        : head ? 'blush' : acc ? 'puzzled' : 'smirk';
+      fireMicro(map, 0.3, 300);
+    });
+  }
+  /* 验收/调试探针：只读当前导演层帧，不暴露任何写心境接口。 */
+  window.__orbBline = Object.assign(window.__orbBline || {}, {
+    getFrame: buildFrame,
+    playMotionDsl: playMotionDsl,
+    hitZone: hitZone,
+    getMotionState: function(){ return {active: !!activeMotion, last: lastMotionDsl}; },
+    getPrimCount: function(){ return IMP && IMP.getLLMContext ? IMP.getLLMContext().prims.length : 0; },
+    getStatus: function(){ return window.__orbBline && window.__orbBline.getState
+      ? window.__orbBline.getState() : {kind:null, shown:false}; },
+    /* FACS 表情探针（2026-12-05）：验收对话/微表情是否真的改变神态。 */
+    getEmotionState: function(){ return {
+      facsLoaded: !!FACS,
+      auCount: FACS ? FACS.AU_IDS.length : 0,
+      current: Object.assign({}, moodEmotion),
+      target: Object.assign({}, emotionTarget),
+      override: emotionOverride ? Object.assign({}, emotionOverride) : null,
+      micro: microExpr ? {intensity:microExpr.intensity, active:true} : null,
+      lastGesture: typeof lastGesture !== 'undefined' ? lastGesture : ''
+    }; },
+  });
+  /* 首帧立即推一次，确保引擎 OBS 跟踪链路被激活。 */
+  setTimeout(pushFace, 300);
+})();
+</script>
+<!-- 状态气泡：放在主脚本之后同步加载，确保 orb 探针与 DOM 节点都已就绪；
+     内部用 Object.assign 合入 __orbBline，不覆盖上面定义的探针字段。 -->
+<script src="status-bubble.js"></script>
+</body>
+</html>

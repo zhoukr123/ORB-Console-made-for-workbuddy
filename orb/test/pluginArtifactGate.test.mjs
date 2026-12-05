@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import {
   ARTIFACT_ORIGINS,
   ACCEPTANCE_SECTIONS,
+  CANDIDATE_STATUS,
   GATE_CODES,
   createArtifactGate,
 } from "../pluginArtifactGate.mjs";
@@ -382,4 +383,36 @@ test("11. 返回对象不泄漏内部可变引用", async () => {
   a.receipt.id = "hacked";
   const b = await g.accept(art, {});
   assert.equal(b.receipt.id, art.id);
+});
+
+test("12. candidate_ready：外部生成物只有具名候选态，人工确认后才 adopted", async () => {
+  const g = createArtifactGate({ runner: () => true, epochProvider: () => 7 });
+
+  const v = g.validate(generated());
+  assert.equal(v.ok, true);
+  assert.equal(v.candidateState, CANDIDATE_STATUS.READY);
+  assert.equal(v.executable, false);
+  assert.equal(v.adoptedBy, "");
+
+  const pending = await g.accept(generated(), {});
+  assert.equal(pending.ok, true, "验收通过只代表候选就绪，不代表可执行");
+  assert.equal(pending.candidateState, CANDIDATE_STATUS.READY);
+  assert.equal(pending.executable, false);
+  assert.equal(pending.receipt.candidateState, CANDIDATE_STATUS.READY);
+  assert.equal(pending.receipt.executable, false);
+
+  const adopted = await g.accept(generated(), { candidateApprovedBy: "user:test" });
+  assert.equal(adopted.ok, true);
+  assert.equal(adopted.candidateState, CANDIDATE_STATUS.ADOPTED);
+  assert.equal(adopted.executable, true);
+  assert.equal(adopted.receipt.adoptedBy, "user:test");
+
+  const builtinResult = g.validate(builtin());
+  assert.equal(builtinResult.candidateState, CANDIDATE_STATUS.NONE);
+  assert.equal(builtinResult.executable, true);
+
+  const imported = { ...generated(), origin: { kind: ARTIFACT_ORIGINS.IMPORTED, sourceHash: "sha256:abcd" } };
+  delete imported.epoch;
+  assert.equal(g.validate(imported).candidateState, CANDIDATE_STATUS.READY);
+  assert.ok(Object.values(GATE_CODES).includes("candidate-not-adopted"));
 });

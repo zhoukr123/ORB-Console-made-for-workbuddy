@@ -24,7 +24,7 @@ const { isBuiltin } = require('node:module');
 const ROOT = process.env.ORB_ROOT ? path.resolve(process.env.ORB_ROOT) : path.resolve(__dirname, '..');
 const APP = path.join(ROOT, 'orb', 'desktop');
 const ELECTRON = path.join(APP, 'node_modules', 'electron', 'dist');
-const VERSION = '1.5.0';
+const VERSION = '1.6.0';
 /* 输出目录带时间戳：不删旧构建。早先这里是 fs.rmSync(OUT) 一把清空，
    但批量删除会触发安全保护（3789 个文件远超阈值）而被拦截。
    版本化目录反而更好——每次构建都是可回溯的产物，旧的由用户自行清理。 */
@@ -50,7 +50,35 @@ const APP_FILES = [
      一个 classic script + 一张样式表，都是 panel.html 用同源相对路径加载的，
      不在 bridge.mjs 的 import 图里，闭包算不到，只能靠这里登记。 */
   'companionMode.js', 'companionMode.css',
+  /* 附件读取的可解释化（2026-11-16）：panel.html 用 <script src="attachRead.js"> 在
+     companionMode.js 之前加载，UMD 挂到 window.OrbAttachRead。不在 bridge.mjs 的
+     import 图里，闭包算不到 —— 漏登记 = 发布版附件块退回「读不到内容」且不给原因。 */
+  'attachRead.js',
+  /* 附件批量有界并发（2026-11-23）：panel.html 用 <script src="attachParallel.js"> 在
+     companionMode.js 之前加载，UMD 挂到 window.OrbAttachParallel。助理态 ensureProbed
+     与伙伴态 companionAttachBlock 共用这一档上限；不在 bridge import 图里，闭包算不到，
+     漏登记 = 便携版两态都退回逐个 IPC 串行等待。 */
+  'attachParallel.js',
+  /* 本地路径直读的抽取 + 全文块拼装（2026-11-20）：panel.html 用 <script src> 加载的
+     UMD 纯逻辑，助理态 send() 与伙伴态 companionMode.js 共用。不在 bridge import 图里，
+     漏登记 = 便携版两态都读不到贴进来的本地路径。 */
+  'attachDirect.js',
+  /* 摄像头画中画合成（2026-11-26）：panel.html 用 <script src="camOverlay.js"> 加载的
+     UMD 纯逻辑（画中画几何 + 是否合成判定），成片真叠加摄像头用。不在 bridge import
+     图里，漏登记 = 便携版开了开关也不叠加，却又宣称"已叠加"。 */
+  'camOverlay.js',
   'subtitle.html', 'toolbar.html', 'voice.js',
+  /* 桌宠直渲（2026-11-21）：pet.html 是独立透明置顶窗，用 Cubism Web 运行库
+     （用户 Live2D 包自带的 PIXI + core + framework，随 ORB 一起带）渲染角色包模型。
+     漏拷 = 便携版点「桌面显示」白屏，开发态正常、最难发现。 */
+  'pet.html',
+  'live2d/polyfill.min.js', 'live2d/pixi.min.js',
+  'live2d/live2dcubismcore.min.js', 'live2d/live2dcubismframework.js',
+  'live2d/live2dcubismpixi.js', 'live2d/orbInteraction.js', 'live2d/orbImprov.js',
+  'live2d/orbSpeech.js',
+  /* Cubism 再分发许可（2026-12-05 补）：core/framework 随包分发就必须带上许可与
+     可再分发文件清单；漏了不是功能坏，是合规缺口。 */
+  'live2d/LIVE2D_CORE_LICENSE.md', 'live2d/LIVE2D_CORE_RedistributableFiles.txt',
   /* 录屏链路（2026-10-21 新增）：storage.js / mp4finalize.js 被 main.js 引用，
      recbar.html + recbar-preload.js 是悬浮控制条（main.js 用 __dirname 定位）。
      漏一个 = 发布版录屏/存储/悬浮条静默失效，而开发态完全正常、测不出来。 */
@@ -61,10 +89,17 @@ const APP_FILES = [
   /* 桌面模糊背景（2026-10-22 新增）：glassbg.js 被 main.js require，
      漏打包 = 发布版毛玻璃退化成"锐利透出桌面"（开发态完全正常、测不出来）。 */
   'glassbg.js',
+  /* 屏幕捕获串行闸门（2026-11-21）：main.js 顶层 require、glassbg.js 也 require，
+     漏打包 = 发布版一进伙伴态就 MODULE_NOT_FOUND，主进程直接起不来。 */
+  'captureGate.js',
   /* 框选取词（2026-10-28 新增）：pick.html + pick-preload.js 是取词覆盖层
      （main.js 用 __dirname 定位）。漏打包 = 发布版「取词」一点就报通道不可用，
      而开发态完全正常、测不出来。 */
   'pick.html', 'pick-preload.js',
+  /* 字符级涂抹选择（2026-11-15）：pick.html 用 <script src="charLayer.js"> 加载的
+     纯逻辑层，不在 bridge.mjs 的 import 图里，闭包算不到；uia-chars.ps1 是可选的
+     UIA 字符级精框脚本，main.js 按 __dirname 找。漏一个 = 发布版字层静默失效。 */
+  'charLayer.js', 'uia-chars.ps1',
   /* 录屏区域选择（2026-10-31 新增）：region.html + region-preload.js 是
      「自定义录制区域」的全屏覆盖层（main.js 用 __dirname 定位）。
      漏打包 = 发布版点「自定义…」报"选区覆盖层加载失败"，其余预设档位看着
@@ -128,7 +163,10 @@ const APP_FILES = [
                       %APPDATA%\ORB 控制台 与 %LOCALAPPDATA%\ORBConsole 两处安装痕迹；
                       脚本内部会先把自己复制到 %TEMP% 再重开，否则删到自身所在目录
                       会把自己删中断。勿在脚本里 taskkill 通配的 electron.exe。 */
-const EXTRA_FILES = ['使用说明.md', '卸载 ORB 控制台.cmd'];
+/* 更新说明面向用户、体积小（约 10KB），与「使用说明.md」同口径随包：
+   包根一份供直接查看，resources/extras/ 一份供将来需要种子到数据目录时使用。
+   历史版本说明留在仓库 docs/ 下，不进发布包，避免包体随版本线性膨胀。 */
+const EXTRA_FILES = ['使用说明.md', 'docs/更新说明-v1.6.0.md', '卸载 ORB 控制台.cmd'];
 const CONFIG_FILES = ['approvals.json', 'danger-tools.json'];
 
 /* ⚠️ 原生模块与桥的动态依赖：漏一个，打包版就有对应功能是坏的。
@@ -162,6 +200,9 @@ const BRIDGE_LOCAL = [
   'epoch.mjs', 'cmdGuard.mjs', 'stateWriters.mjs', 'mdEscape.mjs',
   /* 阶段一 B · 交付层后端 */
   'outputProfile.mjs', 'exporter.mjs', 'logBus.mjs', 'artifactStore.mjs',
+  /* 凭据脱敏单一真源（2026-12-05）：logBus / searchOrchestrator / actionKinds /
+     bridge 四处生产 import，便携版漏拷会在桥启动时 ERR_MODULE_NOT_FOUND。 */
+  'credentialGovernance.mjs',
   /* 阶段一 C · 尺子与前置隔离 */
   'span.mjs', 'observeRouter.mjs', 'textGate.mjs', 'fastPath.mjs', 'perfBaseline.mjs',
   /* 阶段一 D · 归档与体验 */
@@ -186,6 +227,9 @@ const BRIDGE_LOCAL = [
   'appIntent.mjs', 'batchA.mjs', 'searchL4.mjs',
   /* 报告B 批次C（2026-11-06）：可插拔凭据来源 + 结果回填编排 + 多 provider 适配器。 */
   'searchCredentials.mjs', 'searchOrchestrator.mjs', 'searchProviderAdapters.mjs',
+  /* 开窗原语（2026-11-16 起 bridge 也静态 import）：所有「打开一个页面」的动作
+     都要先过它的协议闸。此前只有主进程用，桥不引，所以没登记。 */
+  'searchUrl.mjs',
   /* 方案 A1/B（2026-11-06 末）：确定性锚定解析纯模块，bridge.mjs 顶层静态 import。
      把抗迁移锚定从 OCR/Windows API 里抽出来，成为可单测的纯逻辑层。 */
   'anchorResolver.mjs',
@@ -266,19 +310,105 @@ const BRIDGE_LOCAL = [
   'interoception.mjs', 'screenEvidence.mjs', 'temporalGap.mjs', 'moodCongruence.mjs',
   'emotionRegulation.mjs', 'mindWander.mjs', 'consolidationGate.mjs', 'interruptRecovery.mjs',
   'openThreads.mjs', 'characterPack.mjs', 'characterStore.mjs',
+  /* 2026-11-21：本地帧总线（外部 host 实时推 VRM / Live2D 帧）。
+     由 desktop/main.js 动态 import，便携版必须一起带上，否则 MODULE_NOT_FOUND。 */
+  'frameStream.mjs',
+  /* 2026-11-21：宿主窗口捕获的纯逻辑（desktop/main.js 动态 import，便携版需带上）。 */
+  'hostCapture.mjs',
+  /* 2026-11-21：零依赖色键（依赖已有 pngjs，闭包自动带）+ VMC/OSC 反向参数通道。
+     两个都由 desktop/main.js 动态 import，漏登记便携版会 MODULE_NOT_FOUND。 */
+  'chromaKey.mjs', 'vmcOsc.mjs',
+  /* 2026-11-21：桌宠直渲的本地静态服务（desktop/main.js 动态 import）。
+     漏登记 = 便携版点「桌面显示」时 MODULE_NOT_FOUND。 */
+  'live2dServer.mjs',
   'ltrr.mjs', 'semanticRecall.mjs', 'memoryView.mjs',
   /* 真实感收口（2026-11-11 晚）：四个模块全部由 bridge.mjs 顶层静态 import。
      personaDraft.mjs 再静态 import companionPersona.mjs / chatGrounding.mjs（均已登记）。
      漏登记 = 便携版桥启动时 ERR_MODULE_NOT_FOUND，开发态永远看不出来。 */
-  'confabulationGuard.mjs', 'relationalMetrics.mjs',
+  'confabulationGuard.mjs', 'voiceGuard.mjs', 'adviceTiming.mjs', 'relationalMetrics.mjs',
+  /* 回复完整性终检（2026-11-22）：bridge.mjs 顶层静态 import，拦内部段复述 /
+     话题卡照念。漏登记 = 便携版桥启动即 ERR_MODULE_NOT_FOUND。 */
+  'replyIntegrityGuard.mjs',
+  /* 台词形态终检（2026-12-05）：bridge.mjs 顶层静态 import，拦动作描写 / 接地措辞
+     被当台词说。漏登记 = 便携版桥启动即 ERR_MODULE_NOT_FOUND。 */
+  'speechShapeGuard.mjs',
   'lifeTraces.mjs', 'personaDraft.mjs',
+  /* 退化重复熔断（2026-11-19）：内容级检测尾部片段重复，桥侧流式/非流式共用。 */
+  'repetitionGuard.mjs',
+  /* 上下文分层（2026-11-20）：bridge.mjs 顶层 import，漏登记 = 便携版桥起不来。 */
+  'contextStore.mjs',
   /* 观察层（2026-11-11 晚）：屏幕 / 剪贴板「变化检测」，零依赖，无子进程。 */
   'screenAware.mjs',
   /* 「看见了什么」的描述环形 + 预算闸门（2026-11-11 夜）：只存文字，不碰像素。 */
   'screenPercept.mjs',
+  /* 会话内所见台账（2026-11-22）：bridge.mjs 顶层静态 import，漏登记便携版桥起不来。 */
+  'episodicLog.mjs',
   'screenCadence.mjs',
   /* 表达策略层（2026-11-11 夜）：情绪决定「这句话做什么」，纯确定性查表。 */
   'companionStrategy.mjs',
+  /* 位置槽位（2026-11-16）：bridge.mjs 顶层静态 import，决定「缺城市时问一句」。
+     voiceVariation 已于同日撤下：语气与句式交给模型自决，不再外挂表达计划。 */
+  'locationSlot.mjs',
+  /* 动作 kind 单一真源（2026-11-16）：bridge.mjs 顶层静态 import。
+     别名归一 / 必需参数校验 / 能力自述 / 执行回执都从这里派生，
+     漏登记 = 便携版桥启动时直接 ERR_MODULE_NOT_FOUND。 */
+  'actionKinds.mjs',
+  /* 实时检索判定（2026-11-16）：bridge.mjs 顶层静态 import。
+     「这句话值不值得去外面查一下」的纯逻辑，零网络。 */
+  'liveLookup.mjs',
+  /* Agent 自决检索协议（2026-11-16）：bridge.mjs 顶层静态 import。
+     <<ORB_FETCH:查询词>> 标记的解析 / 流式闸门 / 资料回填，零网络零副作用。 */
+  'agentLookup.mjs',
+  /* 确定性检索判定器（2026-11-20）：bridge.mjs 顶层静态 import。
+     独立小请求的 JSON 结论解析 + 判定器 system，零网络零副作用。
+     漏登记 = 便携版桥启动即 ERR_MODULE_NOT_FOUND。 */
+  'lookupJudge.mjs',
+  /* 多步网上冲浪（2026-11-30）：bridge.mjs 顶层静态 import。
+     surfLoop=会话记账/去重/预算/终稿，surfStep=下一步判定（read 只给候选序号）。
+     两者纯逻辑零网络零副作用。漏登记 = 便携版桥启动即 ERR_MODULE_NOT_FOUND。 */
+  'surfLoop.mjs',
+  'surfStep.mjs',
+  /* 承诺回灌状态机（2026-11-23）：bridge.mjs 顶层静态 import。
+     「我这就去查」→ 后台真查 → ready → 主动开口回报，纯逻辑零网络。 */
+  'lookupFollowup.mjs',
+  /* 主动开口「可自决检索」开关（2026-11-23）：bridge.mjs 顶层静态 import。
+     默认关、fail-closed、原子写一个布尔小文件。漏登记 = 便携版桥启动即 ERR_MODULE_NOT_FOUND。 */
+  'proactiveLookupPref.mjs',
+  /* 只读网页正文抓取（2026-11-19）：bridge.mjs 顶层静态 import，伙伴态贴链接读正文用。
+     SSRF 防护 + 有界 fetch + 正文提取，零写盘。漏登记 = 便携版桥启动即 ERR_MODULE_NOT_FOUND。 */
+  'webFetch.mjs',
+  /* 网页正文抓取的浏览器扩展兜底（2026-11-22）：bridge.mjs 顶层静态 import。
+     只读 dom.get_page_text 取渲染后正文。漏登记 = 便携版桥启动即 ERR_MODULE_NOT_FOUND。 */
+  'browserReadFallback.mjs',
+  /* 网页读取失败 → 授权开页 → 自动重读的待读登记（2026-11-23）：bridge 顶层静态 import。
+     纯内存 one-shot。漏登记 = 便携版桥启动即 ERR_MODULE_NOT_FOUND。 */
+  'webReadRetry.mjs',
+  /* 网上冲浪要点：萃取 + 内存台账（2026-11-23）：bridge 顶层静态 import。
+     漏登记 = 便携版桥启动即 ERR_MODULE_NOT_FOUND。 */
+  'webNoteHarvest.mjs',
+  'webNoteStore.mjs',
+  /* 分层写回决策器（2026-12-01）：bridge 顶层静态 import，草稿消费与自动提炼共用。 */
+  'memoryWriteRouter.mjs',
+  /* 理解视图 + 确定性纠错（2026-12-01）：bridge 顶层静态 import，纯判定不写盘。 */
+  'understandingView.mjs',
+  'memoryCorrection.mjs',
+  /* 跨轮去 AI 味观察（2026-11-30）：bridge.mjs 顶层静态 import，便携版必须带上。 */
+  'crossTurnNudge.mjs',
+  /* 只读本地文件全文读取（2026-11-20）：bridge.mjs 顶层静态 import。
+     路径闸门 + 有界读 + 二进制拒绝。漏登记 = 便携版桥启动即 ERR_MODULE_NOT_FOUND。 */
+  'fileRead.mjs',
+  /* 智谱 BigModel v4 的 JWT 鉴权适配（2026-11-20）：bridge.mjs 顶层静态 import。
+     v4 端点要 Bearer JWT，原始 id.secret 会 401/1000（读图假失败的根因）。
+     漏登记 = 便携版桥启动即 ERR_MODULE_NOT_FOUND。 */
+  'zhipuAuth.mjs',
+  /* 开场问候多样性（2026-11-16）：bridge.mjs 与 expressionMap.mjs 都静态 import。
+     候选项内建在这里，M5 只做白名单校验 —— 换词不换纪律。 */
+  'greetingVariety.mjs',
+  /* 人格化心境基线（2026-11-16）：bridge.mjs 与测试都静态 import。
+     漏登记 = 便携版桥启动即 ERR_MODULE_NOT_FOUND。 */
+  'personaAffect.mjs',
+  /* 劝睡额度（2026-11-16）：一晚一次、问时间额外放行。 */
+  'sleepNudge.mjs',
   /* 人格专属记忆（2026-11-11 夜）：soul / rules / topic 三层归人格私有，其余共享。 */
   'personaMemory.mjs',
   /* 认知层四件（2026-11-13）：全部由 bridge.mjs 顶层静态 import。
@@ -289,6 +419,63 @@ const BRIDGE_LOCAL = [
   'pluginHooks.mjs', 'companionPlugins.mjs', 'desktopAgent.mjs', 'ecosystemReplay.mjs',
   /* 确定性绘图 → PNG（2026-11-11 晚）：只依赖 node:zlib，无子进程、无外部资源。 */
   'pngDraw.mjs',
+  /* 图表 op 展开（2026-11-16）：pngDraw.mjs 静态 import，把图表展开成原子绘制 op。 */
+  'chartOps.mjs',
+  /* 话题素材池（2026-11-15）：bridge.mjs 顶层静态 import，主动开口的「要说的那件事」
+     由它提供。漏登记 = 便携版桥启动即 ERR_MODULE_NOT_FOUND，面板全线已断开，
+     而开发态因为源码就在旁边完全看不出来。由 packManifest.test.mjs 反推锁定。 */
+  'lifeTopics.mjs',
+  /* 记忆层优化（2026-11-15）：四个模块已由 bridge.mjs 顶层静态 import，
+     但此前漏登记进 BRIDGE_LOCAL —— 便携版桥进程会直接 ERR_MODULE_NOT_FOUND。
+     由 check-pack-closure 反推锁定，别再让「开发态正常、发布版起不来」重演。 */
+  'memoryWriteGate.mjs', 'memoryTrust.mjs', 'memoryAuthority.mjs', 'ruleCompliance.mjs',
+  /* 记忆自动分层（2026-11-16）：bridge.mjs 与 lifeTraces.mjs 都静态 import。 */
+  'memoryLayering.mjs',
+  /* 屏幕三层断点诊断（2026-11-16）：bridge.mjs 顶层静态 import，纯逻辑零 IO。
+     漏登记 = 便携版桥进程 ERR_MODULE_NOT_FOUND，而开发态完全正常。 */
+  'screenLayers.mjs',
+  /* 模型选择真源（2026-11-16）：bridge.mjs 顶层 `import * as companionEngine`。
+     同样纯逻辑零 IO，同样漏登记就只炸便携版。 */
+  'companionEngine.mjs',
+  /* 后台任务模型通道（2026-11-17）：bridge.mjs 顶层静态 import；
+     显式选档绕过 daemon 的判定与任务回执字段都在这里，漏登记 = 便携版桥起不来。 */
+  'backgroundEngine.mjs',
+  /* 三段判定与 stop 回执（2026-11-17）：bridge.mjs 顶层静态 import，纯逻辑零 IO；
+     漏登记 = 便携版桥进程直接 ERR_MODULE_NOT_FOUND。 */
+  'executionVerdict.mjs',
+  /* P2 受限语义前置 + descriptor 书脊（2026-11-17）：bridge.mjs 顶层静态 import。
+     两者都是纯逻辑；漏登记 = 便携版桥进程 ERR_MODULE_NOT_FOUND。 */
+  'semanticPrecheck.mjs', 'descriptorSpec.mjs',
+  /* 查询词外传审计（2026-11-17）：bridge.mjs 顶层静态 import，
+     纯逻辑零 IO；漏登记 = 便携版桥进程 ERR_MODULE_NOT_FOUND。 */
+  'outboundAudit.mjs',
+  /* 检索结果内容抽检（2026-11-17）：bridge.mjs 顶层静态 import，纯逻辑零 IO。 */
+  'contentQuality.mjs',
+  /* 绘图双通道判定（2026-11-17）：bridge.mjs 顶层静态 import，纯逻辑零 IO；
+     默认关闭 + 协议闸 + 诚实契约 + 文字分离，漏登记 = 便携版桥起不来。 */
+  'imageGen.mjs',
+  /* 记忆生命周期四件（2026-11-15）：bridge.mjs 顶层静态 import；
+     groundingReinject.mjs 还间接 import chatGrounding.mjs（已登记）。 */
+  'sessionHandoff.mjs', 'dreamPeakGuard.mjs',
+  'groundingReinject.mjs', 'taskReflection.mjs',
+  /* 动作卡双通道授权（2026-11-15）：bridge.mjs 顶层静态 import。 */
+  'actionTicket.mjs',
+  /* 首轮静态快照：不跑关键词命中，保住 system 前缀的 KV cache。 */
+  'recallCadence.mjs',
+  /* 2026-11-15 全量落地：视频证据纪律 + 成本硬条件 + Super-agent 社区实践机制。
+     七个模块全是 bridge.mjs 顶层静态 import；漏登记 = 便携版桥启动即
+     ERR_MODULE_NOT_FOUND（开发态永远看不出来）。由 packManifest.test.mjs 反推锁定。 */
+  'evidencePipeline.mjs', 'audioGate.mjs', 'measureManifest.mjs', 'watchPosition.mjs',
+  'budgetGuard.mjs', 'sourceContract.mjs', 'runtimeBoundary.mjs',
+  /* V-07 只读 descriptor 登记：bridge.mjs 顶层静态 import。
+     另有两个模块被 desktop/vidx.js 以动态 import("../x.mjs") 引用，
+     开发态与打包态的相对路径一致（resources/app/ → resources/），
+     check-pack-closure 只扫静态 import 扫不到它们，故在此显式登记。 */
+  'videoPluginDescriptors.mjs',
+  /* WorkBuddy CLI 模型清单真源（2026-12-05）：bridge.mjs 顶层静态 import，
+     解析当前产品配置里的 models 作为下拉唯一真源（Step5 等新模型、剔除已下线项）。
+     漏登记 = 便携版桥启动即 ERR_MODULE_NOT_FOUND，开发态完全正常。 */
+  'workbuddyCatalog.mjs',
 ];
 
 /* 随包释放的示例自动化（桥读 DATA_DIR/workflows，打包态 DATA_DIR 是 APPDATA，
@@ -511,6 +698,22 @@ for (const f of APP_FILES) {
   if (!fs.existsSync(src)) { console.error('✗ 缺少应用文件:', f); process.exit(1); }
   cp(src, path.join(APPDIR, f));
 }
+/* VRM 角色包配置（2026-12-05）：与 desktop/package.json 的 build.files 中
+   orb-anime25d 配置同一口径，把 orb-vrm / orb-vrm-hunyuan 的 orb.character.json
+   随程序带一份到 resources/app/.orbdata/characters/<id>/。
+   ⚠️ 只随包、不种子：发布版角色列表只读 DATA_ROOT/.orbdata/characters，
+   这份副本不会被自动激活成可点角色（模型与 3D runtime 也不在包里），
+   因此不会给发布版凭空多出两个点开即空的 VRM 选项。 */
+const VRM_CONFIG_FILES = [
+  '.orbdata/characters/orb-vrm/orb.character.json',
+  '.orbdata/characters/orb-vrm-hunyuan/orb.character.json',
+];
+for (const f of VRM_CONFIG_FILES) {
+  const src = path.join(APP, f);
+  if (!fs.existsSync(src)) { console.error('✗ 缺少 VRM 角色包配置:', f); process.exit(1); }
+  cp(src, path.join(APPDIR, f));
+}
+console.log('复制 VRM 角色包配置（随包模板，不自动激活）→ resources/app/.orbdata/characters/');
 /* 随包目录（2026-10-27 新增）：anim/ 是图标动图（7 张 GIF，约 1.8MB），
    面板的预览网格与悬浮球都按相对路径 `anim/xxx.gif` 取。
    漏打包 = 设置页那 7 个格子全是碎图 + 球永远只演静态原图，
@@ -519,7 +722,17 @@ for (const f of APP_FILES) {
    voicepack/（2026-10-31 新增）：五人格预烘焙台词音频 + index.js 索引，
    面板按相对路径 `voicepack/xxx.opus` 取。漏打包不会报错，只会**静默**回落到
    系统语音 —— 用户听到的是冷冰冰的机器嗓，还以为人格语音就这么难听。 */
-const APP_DIRS = ['anim', 'voicepack'];
+/* anime25d/（2026-12-01 新增）：随 ORB 内置的 2.5D 引擎（Anime2.5DRig，MIT）。
+   用户在「形象 · 角色包」页把自己的分层 PSD 拖进这个引擎渲染，再经本地
+   WebSocket / 写帧目录交给 ORB 显示。目录整包复制，实际约 213MB —— 其中
+   model/（约 204MB）是内置 2.5D 角色用的示例分层 PSD，main.js 的
+   pet_anime25d.html?model=model/... 会直接读它，不能按早期注释「只带引擎
+   约 1.2MB」把它排除。漏打包 = 发布版 2.5D 桌宠一开就没有底图。
+
+   anim-alt/（2026-12-05 补）：精灵表动画组的图集与静态帧（约 104MB）。
+   main.js 早就把 anim-alt/atlas/atlas.json 当内置资源读，旧清单漏登记，
+   发布版切到 sprite 档会直接得到 sprite-atlas-missing。 */
+const APP_DIRS = ['anim', 'voicepack', 'anime25d', 'anim-alt'];
 for (const d of APP_DIRS) {
   const src = path.join(APP, d);
   if (!fs.existsSync(src)) { console.error('✗ 缺少应用目录:', d); process.exit(1); }
@@ -738,6 +951,17 @@ fs.writeFileSync(path.join(OUT, '启动 ORB 控制台.cmd'), [
   '',
 ].join('\r\n'), 'utf8');
 
+/* 卸载向导（2026-11-30）：装到安装目录根，注册表 UninstallString 指向它。
+   与「设置→应用→卸载」走同一个 orb_uninstall_ex 核心，区别只是带 GUI。
+   未编译则跳过（便携版/目录版不依赖它）。 */
+const UNINST_EXE = path.join(ROOT, 'orb', 'native', 'dist', 'orb-uninstall.exe');
+if (fs.existsSync(UNINST_EXE)) {
+  cp(UNINST_EXE, path.join(OUT, '卸载 ORB 控制台.exe'));
+  console.log('随包附带卸载向导 → 卸载 ORB 控制台.exe');
+} else {
+  console.log('  （缺 orb-uninstall.exe，跳过卸载向导；先跑 build-uninstall.ps1）');
+}
+
 /* 打包态的首屏提示文件：确保 DATA_ROOT 里有使用说明（ensureBundledExtras 也会兜底） */
 console.log('校验…');
 const must = [
@@ -815,6 +1039,10 @@ const SFX_MAGIC = Buffer.from('ORBSFX1', 'ascii');
 const SFX_TRAILER = 32;
 const SFX_STUB = path.join(ROOT, 'orb', 'native', 'dist', 'orb-sfx.exe');
 const SFX_OUT = path.join(ROOT, 'dist', `${OUT_NAME}-便携版.exe`);
+/* 安装向导版（2026-11-30）：与便携版共用同一三段式布局，只是桩换成带
+   Win32 向导的 orb-setup.exe。用户装到哪里、建不建快捷方式由向导决定。 */
+const SETUP_STUB = path.join(ROOT, 'orb', 'native', 'dist', 'orb-setup.exe');
+const SETUP_OUT = path.join(ROOT, 'dist', `${OUT_NAME}-安装版.exe`);
 
 function crc32(buf) {
   let c;
@@ -869,6 +1097,46 @@ if (!fs.existsSync(SFX_STUB)) {
 }
 
 /* ------------------------------------------------------------------ *
+ * 安装向导版（2026-11-30）：4 页精简 —— 欢迎(含简介+许可摘要) → 安装设置(位置+选项) → 安装 → 完成。
+ * 与便携版并存（不是替换）：同一份 payload，桩换成 orb-setup.exe。
+ * 未编译桩时跳过、不拖垮构建 —— 与便携版同样的非致命策略。
+ * ------------------------------------------------------------------ */
+if (!fs.existsSync(SETUP_STUB)) {
+  console.log('\n⚠️  跳过安装向导版：找不到', SETUP_STUB);
+  console.log('    （先跑 orb\\native\\build-setup.ps1 编译安装向导桩）');
+  console.log('    便携版、目录版与 zip 不受影响。');
+} else {
+  console.log('\n封装安装向导版…');
+  const stub = fs.readFileSync(SETUP_STUB);
+  const payload = fs.readFileSync(zipPath);
+  const trailer = Buffer.alloc(SFX_TRAILER, 0);
+  SFX_MAGIC.copy(trailer, 0);
+  trailer.writeBigUInt64LE(BigInt(payload.length), 8);
+  trailer.writeUInt32LE(crc32(payload), 16);
+  fs.writeFileSync(SETUP_OUT, Buffer.concat([stub, payload, trailer]));
+
+  /* 与便携版同款结构校验：trailer 反推的偏移必须逐字节等于原 zip。 */
+  const packed = fs.readFileSync(SETUP_OUT);
+  const tail = packed.subarray(packed.length - SFX_TRAILER);
+  if (tail.subarray(0, 7).toString('ascii') !== 'ORBSFX1') {
+    console.error('✗ 安装版校验失败：尾部魔数不对'); process.exit(1);
+  }
+  const len = Number(tail.readBigUInt64LE(8));
+  const crc = tail.readUInt32LE(16);
+  if (len !== payload.length) {
+    console.error('✗ 安装版校验失败：trailer 长度字段', len, '≠ zip 实际', payload.length); process.exit(1);
+  }
+  const off = packed.length - SFX_TRAILER - len;
+  const slice = packed.subarray(off, off + len);
+  if (slice.length !== payload.length || crc32(slice) !== crc || !slice.equals(payload)) {
+    console.error('✗ 安装版校验失败：按 trailer 反推取出的 payload 与原 zip 不一致'); process.exit(1);
+  }
+  const mb = (fs.statSync(SETUP_OUT).size / 1048576).toFixed(1);
+  console.log(`   ✅ 安装向导版: ${SETUP_OUT}  (${mb} MB)`);
+  console.log(`      桩 ${stub.length} B + payload ${payload.length} B + trailer ${SFX_TRAILER} B`);
+}
+
+/* ------------------------------------------------------------------ *
  * S6 安装清单（签名 / 来源 / 新鲜度分列判定 + 组件哈希 + 体积评估）
  *
  * 生成时机：zip / exe 都产完之后 —— 这样 zipBytes 是真实值，且清单作为
@@ -896,6 +1164,7 @@ console.log('\n✅ 完成');
 console.log('   目录:', OUT);
 console.log('   压缩包:', zipPath);
 if (fs.existsSync(SFX_OUT)) console.log('   单文件便携版:', SFX_OUT);
+if (fs.existsSync(SETUP_OUT)) console.log('   安装向导版:', SETUP_OUT);
 if (MANIFEST_OUT && fs.existsSync(MANIFEST_OUT)) console.log('   安装清单:', MANIFEST_OUT);
 console.log('');
 console.log('   提示：本脚本故意不删旧构建（每次约 390MB）。要清理请运行');

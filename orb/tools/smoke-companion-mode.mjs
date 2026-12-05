@@ -16,6 +16,7 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { buildEcosystemPack } from "../ecosystemReplay.mjs";
+import { SESSION_GREETINGS } from "../greetingVariety.mjs";
 
 const ROOT = path.resolve(import.meta.dirname, "..");
 const PORT = 19889;
@@ -98,6 +99,9 @@ const env = {
   ORB_CM_FILE: cmFile,
   /* 观察开关的偏好文件必须指到临时目录：不能把跑冒烟时开的权限写到真实用户配置里。 */
   ORB_OBSERVE_FILE: path.join(DIR, "companion-observe.json"),
+  /* 默认授权快照同样要隔离：setDefault 会落盘，若落进仓库根，下一轮冒烟一启动
+     就带着上一轮授过的全部 token，所有「默认只读」断言都会假失败（2026-11-18 实测）。 */
+  ORB_DEFAULT_GRANTS_FILE: path.join(DIR, "companion-default-grants.json"),
   ORB_ASR_AUTOSTART: "0",
   ORB_WATCHDOG: "0",
   /* 桌面协作的 fail-closed 演练：强制报告执行器不可用。
@@ -203,6 +207,22 @@ try {
 
   const r1 = await req("GET", "/api/status");
   check("伙伴态放行只读 GET", r1.status === 200, "status=" + r1.status);
+
+  /* 开口频率档位（2026-11-22）：面板「安静 / 标准 / 及时」走 /api/ops。
+     此前 affect.status / affect.setTier 落在伙伴态写授权闸里，面板拿到 403 直接回弹，
+     用户看到的就是「点了没用」。这两条是真桥端到端锁，不是源码字符串断言。 */
+  const tier0 = await req("POST", "/api/ops", { action: "affect.status" });
+  check("伙伴态可读开口频率档位（面板初始化不回弹）",
+    tier0.status === 200 && tier0.body.ok === true && tier0.body.data && !!tier0.body.data.tier,
+    "status=" + tier0.status + " tier=" + (tier0.body.data && tier0.body.data.tier));
+  const tierSet = await req("POST", "/api/ops", { action: "affect.setTier", tier: "prompt" });
+  const tierAfter = await req("POST", "/api/ops", { action: "affect.status" });
+  check("伙伴态可切开口频率档位（纯内存偏好，不需逐项授权）",
+    tierSet.status === 200 && tierSet.body.ok === true
+    && tierAfter.body.data && tierAfter.body.data.tier === "prompt",
+    "status=" + tierSet.status + " tier=" + (tierAfter.body.data && tierAfter.body.data.tier));
+  /* 恢复标准档，避免后续断言被本次切档影响。 */
+  await req("POST", "/api/ops", { action: "affect.setTier", tier: "standard" });
 
   const w1 = await req("POST", "/api/call", { server: "windows", tool: "Snapshot", args: {} });
   check("伙伴态拒绝写请求", w1.status === 403 && w1.body.code === "companion-read-only",
@@ -333,12 +353,28 @@ try {
     proGet.status === 200 && proGet.body.mode === "observe"
     && proGet.body.emitted === 0 && proDrain.status === 200
     && proDrain.body.count === 0 && proDrain.body.items.length === 0);
-  const proWriteRO = await req("POST", "/api/companion/life/proactivity", { action: "grant" });
+  /* 只读不变量守的是**数据写**：按被测者提出的记忆条目、以及模拟状态事件。
+     这两条必须 403，与主动开口无关。
+     注意（2026-11-14 口径，2026-11-16 复核）：主动开口的 grant / mode 不再属于
+     这一类 —— 它只产出文字，不派发工具、不写盘、不外发，所以伙伴态允许开。
+     把它塞进「只读破窗」里，等于逼用户为了听一句话交出屏幕权限。 */
   const ltrrWriteRO = await req("POST", "/api/companion/life/ltrr", { action: "register", id: "x", factKey: "k" });
   const affWriteRO = await req("POST", "/api/companion/life/affect-state", { event: "user.praise" });
-  check("伙伴态拒绝全部新写入口（授权 / 探针 / 状态事件）：只读不变量未被表达面破窗",
-    proWriteRO.status === 403 && ltrrWriteRO.status === 403 && affWriteRO.status === 403
-    && proWriteRO.body.code === "companion-read-only");
+  const proWriteRO = await req("POST", "/api/companion/life/proactivity", { action: "grant" });
+  check("伙伴态拒绝数据写入口（记忆条目 / 状态事件）：只读不变量未被表达面破窗",
+    ltrrWriteRO.status === 403 && affWriteRO.status === 403
+    && ltrrWriteRO.body.code === "companion-read-only"
+    && affWriteRO.body.code === "companion-read-only",
+    "ltrr=" + ltrrWriteRO.status + "/" + ltrrWriteRO.body.code
+      + " aff=" + affWriteRO.status + "/" + affWriteRO.body.code);
+  check("主动开口不占授权额度：伙伴态只读下也能签 GRANT，但它不派发任何工具",
+    proWriteRO.status === 200 && proWriteRO.body.ok === true
+    && proWriteRO.body.grant && proWriteRO.body.grant.scope === "companion.ambient.speak"
+    && Object.values(proWriteRO.body.grant.capabilities || {}).every((v) => v === false),
+    "pro=" + proWriteRO.status + " scope=" + (proWriteRO.body.grant || {}).scope
+      + " caps=" + JSON.stringify((proWriteRO.body.grant || {}).capabilities));
+  const proGrantIds = [];
+  if (proWriteRO.body.grant && proWriteRO.body.grant.id) proGrantIds.push(proWriteRO.body.grant.id);
 
   /* 「点主动开口」的真实路径（2026-11-14 用户第二次反馈「点了没反应」）：
      面板发的就是这两条 POST —— 先签发 GRANT，再切 auto，然后 GET 回读。
@@ -355,15 +391,24 @@ try {
     && proGetBtn.body.grants.active > 0,
     "grant=" + proGrantBtn.status + " mode=" + proAutoBtn.status
       + " autoEmit=" + proGetBtn.body.autoEmit);
-  /* 清场：切回 observe → 收回 GRANT → 收回能力，回到只读。 */
+  /* 清场：切回 observe → 收回本次签出的**全部** GRANT → 收回能力，回到只读。
+     这里必须逐个收回：漏一个就是下一段「无 GRANT 时 auto 应拒绝」的假绿灯。 */
   await req("POST", "/api/companion/life/proactivity", { action: "mode", mode: "observe" });
-  await req("POST", "/api/companion/life/proactivity",
-    { action: "revoke", id: (proGrantBtn.body.grant && proGrantBtn.body.grant.id) || "" });
+  proGrantIds.push((proGrantBtn.body.grant && proGrantBtn.body.grant.id) || "");
+  for (const id of proGrantIds.filter(Boolean)) {
+    await req("POST", "/api/companion/life/proactivity", { action: "revoke", id });
+  }
   const proBackRO = await req("POST", "/api/companion/grant",
     { action: "revoke", perm: "sink:screen.observe" });
-  check("收回能力后回到只读，主动开口写入重新被拒（不是一次授权永久放开）",
+  /* 收回之后必须真的回到「observe + 零有效 GRANT」：
+     不是「再签一次会被拒」（主动开口本来就不该被授权挡），而是**旧的确实失效了**。 */
+  const proBackGet = await req("GET", "/api/companion/life/proactivity");
+  check("收回能力后回到只读：主动开口不留旧 GRANT，mode 落回 observe",
     proBackRO.status === 200 && proBackRO.body.readOnly === true
-    && (await req("POST", "/api/companion/life/proactivity", { action: "grant" })).status === 403);
+    && proBackGet.body.mode === "observe" && proBackGet.body.autoEmit === false
+    && proBackGet.body.grants.active === 0,
+    "revoke=" + proBackRO.status + " readOnly=" + proBackRO.body.readOnly
+      + " mode=" + proBackGet.body.mode + " grants=" + JSON.stringify(proBackGet.body.grants));
 
   /* ---- 数字生命：真起桥验证 M2~M6 / 情感域 / 统一准入 ---- */
   const life0 = await req("GET", "/api/companion/life");
@@ -379,8 +424,12 @@ try {
     && Array.isArray(recallEmpty.body.injected) && recallEmpty.body.injected.length === 0);
   const evOk = await req("POST", "/api/companion/life/event",
     { event: "session.greet", intent: "ambient", value: 0.95, interruption: 0, userState: "idle" });
+  /* 2026-11-16：开场问候不再恒为「在呢」—— 按时段与会话从内建候选里挑一句。
+     这里只锁「真的说了一句候选里的话」，不再锁具体哪一句（锁死了就等于锁死多样性）。 */
   check("主动表达链：M4 放行 → M5 白名单文本，零模型调用",
-    evOk.status === 200 && evOk.body.admitted === true && evOk.body.text === "在呢"
+    evOk.status === 200 && evOk.body.admitted === true
+    && typeof evOk.body.text === "string" && evOk.body.text.trim().length > 0
+    && SESSION_GREETINGS.includes(evOk.body.text)
     && evOk.body.modelCalls === 0 && evOk.body.expression.downloadAttempts === 0);
   const evFocus = await req("POST", "/api/companion/life/event",
     { event: "session.greet", value: 1, userState: "focus" });
@@ -391,6 +440,17 @@ try {
     { event: "task.done", intent: "decision-required", userState: "dnd" });
   check("decision-required 直通且不占 ambient 预算",
     evDecision.body.admitted === true && evDecision.body.decision.budgetCharged === false);
+  /* 事件接线回归（2026-11-14 主动开口改造第 1 条）：/api/companion/life/event
+     现在顺手把结构化事件登记进主动开口候选队列。它必须复用刚跑完的 M4 decision，
+     绝不能在同一次请求里再跑一遍 chain 把 ambient 预算扣两次。 */
+  const budgetBefore = (await req("GET", "/api/companion/life")).body.timing.budget.used;
+  const evLinked = await req("POST", "/api/companion/life/event",
+    { event: "task.done", intent: "ambient", value: 0.95, interruption: 0, userState: "idle" });
+  const budgetAfter = (await req("GET", "/api/companion/life")).body.timing.budget.used;
+  check("生活事件接入主动开口候选队列：复用 M4 decision，预算只扣一次",
+    evLinked.status === 200 && evLinked.body.admitted === true
+    && budgetAfter - budgetBefore === 1,
+    "budgetDelta=" + (budgetAfter - budgetBefore));
   for (const p of ["/api/companion/life/remember", "/api/companion/life/ingest", "/api/companion/life/affect"]) {
     const r = await req("POST", p, { entity: "fact.x", raw: "网页正文", action: "put", text: "私密", source: "web" });
     check("伙伴态拒绝 " + p.split("/").pop() + " 写入",
@@ -513,9 +573,9 @@ try {
   check("上游确实分 3 段延迟推送（不是一次吐完）",
     streamEvents.filter((e) => e.type === "delta").length === 3);
   const streamCall = modelCalls.filter((c) => c.body && c.body.stream === true).pop();
-  check("流式出口仍只认本机配置：stream=true / max_tokens=1600 / 注入字段不透传",
+  check("流式出口仍只认本机配置：stream=true / max_tokens=2400 / 注入字段不透传",
     !!streamCall && streamCall.url === "/v1/chat/completions"
-    && streamCall.body.max_tokens === 1600
+    && streamCall.body.max_tokens === 2400
     && !("system" in streamCall.body) && !("apiKey" in streamCall.body)
     && !("tools" in streamCall.body));
 
@@ -557,11 +617,14 @@ try {
 
   /* ---- 生命感收口写路径（仅助理态）：GRANT 授权 / 探针 / 模拟状态事件 ---- */
   /* 必须在签发之前测：没有任何有效 GRANT 时 auto 一律拒绝。 */
+  const proPreNoGrant = await req("GET", "/api/companion/life/proactivity");
   const proAutoNoGrant = await req("POST", "/api/companion/life/proactivity", { action: "mode", mode: "auto" });
   check("未签发有效 GRANT 时 auto 默认拒绝（fail-closed）",
     proAutoNoGrant.status === 400 && proAutoNoGrant.body.ok === false
     && proAutoNoGrant.body.code === "proactivity-no-grant",
-    "status=" + proAutoNoGrant.status + " code=" + proAutoNoGrant.body.code);
+    "status=" + proAutoNoGrant.status + " code=" + proAutoNoGrant.body.code
+      + " 前置 mode=" + (proPreNoGrant.body.mode)
+      + " grants=" + JSON.stringify(proPreNoGrant.body.grants));
 
   const proGrantBad = await req("POST", "/api/companion/life/proactivity",
     { action: "grant", actor: "web", capabilities: { write: true } });
@@ -666,7 +729,10 @@ try {
     gSys.includes("ZZ_EVIL_INJECT_7788") === false
     && gSys.includes("ZZ_EVIL_SYSTEM_7788") === false
     && gSys.includes("ZZ_EVIL_PROMPT_7788") === false
-    && gSys.indexOf("[记忆资料") < gSys.indexOf("[对话规则"));
+    /* 接地段现在排在**末尾**（2026-11-15 性能口径：插在中间会把前缀缓存从 96% 砍到 24%，
+       位置表达不了「事实优先」，改由 GROUNDING_LEAD 那句话来说）。位置断言跟着改成末尾。 */
+    && gSys.indexOf("[记忆资料") > gSys.indexOf("[对话规则")
+    && gSys.indexOf("[记忆资料") > gSys.indexOf("[说话方式"));
 
   /* ---- 流式通道同样带接地段，且注入字段不透传 ---- */
   const beforeStreamG = modelCalls.length;
@@ -689,7 +755,7 @@ try {
     lifeBefore.body.confabulation && lifeBefore.body.confabulation.scope === "deterministic-subset"
     && lifeBefore.body.relational && lifeBefore.body.relational.llmJudge === false
     && lifeBefore.body.traces && lifeBefore.body.traces.chainOk === true
-    && lifeBefore.body.cost && lifeBefore.body.cost.maxTokens === 1600
+    && lifeBefore.body.cost && lifeBefore.body.cost.maxTokens === 2400
     && lifeBefore.body.personaDraft && lifeBefore.body.personaDraft.runtimeInjection === false);
   check("不发声具身层：画面槽位白名单已实装，且仍零替代下载",
     lifeBefore.body.expression && Array.isArray(lifeBefore.body.expression.visualIds)
@@ -1124,9 +1190,15 @@ try {
   check("五档之外一律拒，不发明新心境",
     moodBad.status === 400 && moodBad.body.code === "affect-bad-mood");
   const moodClear = await req("POST", "/api/companion/life/affect-mood", { mood: "" });
-  check("拉回基线：九维回到 BASE，状态自己算",
+  /* 「拉回基线」= 回到**这个人格自己的**基准档位，不是某个全局默认值
+     （2026-11-16：五个人格的基准点已按人格定义分开，傲娇静止在明亮而非平稳）。
+     所以断言分两半：手调标记清掉 + 档位等于端点现算的 baselineMood。 */
+  check("拉回基线：九维回到这个人格自己的基准档位，状态自己算",
     moodClear.status === 200 && moodClear.body.mood.userSet !== true
-    && moodClear.body.mood.label === "平稳");
+    && moodClear.body.mood.label === moodClear.body.baselineMood
+    && ["平稳", "温暖", "低落", "紧绷", "明亮"].includes(moodClear.body.baselineMood),
+    "label=" + moodClear.body.mood.label + " baselineMood=" + moodClear.body.baselineMood
+      + " persona=" + moodClear.body.personaId);
 
   /* ===== 2026-11-13：会话内情绪 / 用户心情 / 疲劳 / 摄像头 / 修复 / 收益分配 ===== */
   const sessA = "smoke-conv-a", sessB = "smoke-conv-b";

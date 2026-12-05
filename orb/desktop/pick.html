@@ -1,22 +1,28 @@
 <!doctype html>
 <!--
-  框选取词（OCR）的覆盖层。两阶段：
-    ① 框选：整屏压暗，按住左键拖出矩形，松手 → 交出矩形
-    ② 确认：把抓下来的那块图铺回原处，识别到的**每一行文字**用荧光框标出来，
-          默认全选；点一下某块就去掉它（再点回来）；Enter / 「就这些」取整，
-          「重框」回到①，Esc / 「取消」放弃。
-  ⚠️ 为什么要有②：取词最常见的事故不是"没识别出来"，是**框歪了** ——
-     多框了一行菜单、少框了半句。以前只能整段重框；现在点掉不要的那几块就行。
+  框选取词（OCR）的覆盖层。四阶段（2026-11-15 字符级涂抹选择）：
+    ① rect    整屏压暗，拖出矩形 → 交出矩形（各边自动外扩，留出调整余量）
+    ② busy    主进程抓图 + OCR
+    ③ select  底图铺回原处，**每个字一个块**铺在上面；默认全选
+              · 字上按下拖动 = 涂抹（划过即选中；Alt + 拖 = 划掉）
+              · 字上单击     = 翻转这一个字（再点即取消）
+              · 空白处拖框   = 追加一块新区域，旧底图与已选中的字全部保留
+              · 行块点击     = 整行快捷开关
+              · Esc          = 撤最后一笔；没有可撤的再按一次 = 放弃
+              · Enter / 就这些 = 交付（按阅读序拼，不是点击序）
+    ④ appending 追加区域等 OCR 回包，完事回 ③
 
-  ⚠️ 这一页只负责"框出矩形"和"挑出哪几块"，不截屏、不识别、不碰文件系统：
+  ⚠️ 这一页只负责"框出范围"和"挑出哪些字"，不截屏、不识别、不碰文件系统：
      抓图与 OCR 都在主进程，它只接收结果。
-  ⚠️ 坐标是**窗口内的 CSS 像素**；主进程已经把行框换算好了，这里直接用。
+  ⚠️ 坐标是**窗口内的 CSS 像素**；主进程已经换算好了，这里直接用。
+  ⚠️ 纯逻辑（切字 / 留边 / 阅读序拼接 / 几何精修）在 charLayer.js，
+     浏览器与主进程加载的是同一份 UMD，不允许在这里另写一套。
 -->
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy"
-      content="default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+      content="default-src 'self'; style-src 'unsafe-inline'; script-src 'self' 'unsafe-inline'">
 <title>框选取词</title>
 <style>
   /* 荧光笔色：琥珀黄。深浅底上都够跳，且不与任何主题的强调色撞车 ——
@@ -29,38 +35,55 @@
     cursor: crosshair;
     user-select: none; -webkit-user-select: none;
   }
-  /* 整屏压暗：只在选区之外可见（选区靠 box-shadow 挖洞 / 确认态靠底图盖住） */
+  /* 整屏压暗：只在选区之外可见（选区靠 box-shadow 挖洞 / 挑选态靠底图盖住） */
   #dim { position: fixed; inset: 0; background: rgba(0, 0, 0, .38); }
   /* 选区：四边描线 + 向外投一圈巨大的阴影把"洞"挖出来 */
-  #rect {
+  #rect, #appendRect {
     position: fixed; display: none;
     border: 1px solid #7cc4ff;
     box-shadow: 0 0 0 9999px rgba(0, 0, 0, .38);
     pointer-events: none;
   }
+  #appendRect { border-style: dashed; border-color: #7cffb2; z-index: 3; }
   #hud, #tip {
     position: fixed; padding: 3px 7px; border-radius: 6px;
     background: rgba(12, 16, 22, .88); color: #eaf2ff;
     font-size: 12px; line-height: 1.5; white-space: nowrap;
-    pointer-events: none;
+    pointer-events: none; z-index: 10;
   }
   #hud { display: none; }
   #tip { display: block; left: 50%; top: 22px; transform: translateX(-50%); padding: 6px 14px; font-size: 13px; }
   #tip b { color: #7cc4ff; font-weight: 600; }
 
-  /* ---------- 阶段②：确认台 ---------- */
+  /* ---------- 阶段③：字符层 ---------- */
   /* 底图：抓下来的那块图，按选区位置铺回去 —— 该区域因此是"原样"的，
      其余地方仍被 #dim 压着，视觉焦点自然落在你框的那块上。 */
-  #shot {
+  #shot, .shot-extra {
     position: fixed; display: none;
     background-repeat: no-repeat; background-size: 100% 100%;
   }
+  .shot-extra { z-index: 1; display: block; }
+  /* 每字一块：容器不吃事件，span 自己吃（hover 才能变色）。
+     命中判定走 window 上的坐标计算，不给 2000 个 span 各绑一个 listener。 */
+  #chars { position: fixed; inset: 0; z-index: 2; pointer-events: none; }
+  .ch {
+    position: absolute; box-sizing: border-box; border-radius: 2px;
+    padding: 1px; background-clip: padding-box;
+    background: transparent;
+    color: transparent; white-space: pre; line-height: 1;
+    pointer-events: auto; cursor: crosshair;
+    transition: background .08s;
+  }
+  .ch:hover { background: rgba(var(--hi), .28); }        /* 滑过：淡 */
+  .ch.on { background: rgba(var(--hi), .42); }           /* 选中：实 */
+  .ch.on:hover { background: rgba(var(--hi), .62); }
   .box {
     position: fixed; box-sizing: border-box; border-radius: 2px;
     background: rgba(var(--hi), .20);
     border: 1px solid rgba(var(--hi), .95);
     cursor: pointer; pointer-events: auto;
     transition: background .12s, border-color .12s;
+    z-index: 2;
   }
   .box:hover { background: rgba(var(--hi), .42); }
   /* 未选中的块：淡下去 + 虚线边，一眼看出"这块不要" */
@@ -77,7 +100,7 @@
   /* 操作条贴屏幕底部居中：放选区下方会经常掉出屏幕外，底部最稳。 */
   #acts {
     position: fixed; left: 50%; bottom: 26px; transform: translateX(-50%);
-    display: none; align-items: center; gap: 8px;
+    display: none; align-items: center; gap: 8px; z-index: 8;
     padding: 7px 10px; border-radius: 12px;
     background: rgba(12, 16, 22, .90); box-shadow: 0 4px 18px rgba(0,0,0,.45);
     cursor: default;
@@ -92,8 +115,8 @@
   #acts button.pri:hover { background: #9ad4ff; }
   #acts button:disabled { opacity: .5; cursor: default; }
   #cnt { font-size: 12px; color: #b9bfe0; padding: 0 4px; }
-  /* 阶段②：字符级微调框 —— 用户逐字删改，或选中其中一段只提取这一段
-     （前沿截屏取词做法：先在图上框选，再在文字上「划定其中的字」定最终范围）。 */
+  /* 字符级微调框：最终结果的可编辑预览。字层点选实时同步进来；
+     用户一旦手动改过，就以这个框为准（老行为保留）。 */
   #refine {
     position: fixed; left: 50%; bottom: 74px; transform: translateX(-50%);
     display: none; width: min(760px, 92vw); max-height: 124px; resize: none;
@@ -110,47 +133,75 @@
 <body>
   <div id="dim"></div>
   <div id="rect"></div>
+  <div id="appendRect"></div>
   <div id="shot"></div>
+  <div id="chars"></div>
   <div id="peek"></div>
   <div id="hud"></div>
   <div id="tip"></div>
   <div id="acts">
     <span id="cnt"></span>
     <button id="ok" class="pri">就这些（Enter）</button>
-    <button id="again">重框</button>
+    <button id="again">全不选</button>
     <button id="cancel">取消（Esc）</button>
   </div>
   <textarea id="refine" spellcheck="false" placeholder="可在此逐字删改；选中其中一段，点「就这些」只提取选中的字"></textarea>
 
+<script src="charLayer.js"></script>
 <script>
 (function () {
   "use strict";
+  var CL = window.OrbCharLayer || null;
   var dim = document.getElementById('dim');
   var rect = document.getElementById('rect');
+  var appendRectEl = document.getElementById('appendRect');
   var hud = document.getElementById('hud');
   var tip = document.getElementById('tip');
   var shot = document.getElementById('shot');
+  var charsHost = document.getElementById('chars');
   var peek = document.getElementById('peek');
   var acts = document.getElementById('acts');
   var cnt = document.getElementById('cnt');
   var refine = document.getElementById('refine');
-  /* 字符级微调：用户在微调框里改过字后才接管最终结果；之前框的块仍作为初始内容。 */
+  /* 字符级微调：用户在微调框里改过字后才接管最终结果；之前字层仍作为初始内容。 */
   var refineTouched = false;
 
-  var phase = 'rect';          // 'rect' | 'busy' | 'confirm'
+  var phase = 'rect';          // 'rect' | 'busy' | 'select' | 'appending' | 'done'
   var dragging = false, x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+  var fullMode = false;        // 整屏态：不压暗、不铺底图、默认全不选、单击选整词
+  var rowCache = {};           // line → 整行文字，避免每次 mousemove 全量 filter
   var boxes = [];
   var boxEls = [];
+  var chars = [];
+  var charEls = [];
+  var extraShots = [];
   var lastRect = null;
+  var strokes = [];            // 每笔落笔前的 on 快照，Esc 逐笔撤销
+  var brush = null;            // { anchor, cur, erase, before, moved, x, y }
+  var appendDrag = null;
+  var renderToken = 0;
 
   function say(t) { tip.style.display = 'block'; tip.innerHTML = t; }
+  function bounds() { return { width: window.innerWidth, height: window.innerHeight }; }
 
   /* ---------------- 阶段①：框选 ---------------- */
   function toRect() {
     phase = 'rect';
+    fullMode = false;
     boxes = [];
+    chars = [];
+    strokes = [];
+    brush = null;
+    appendDrag = null;
+    dragging = false;
+    renderToken++;
     boxEls.forEach(function (el) { el.remove(); });
     boxEls = [];
+    charEls = [];
+    charsHost.textContent = '';
+    extraShots.forEach(function (el) { el.remove(); });
+    extraShots = [];
+    appendRectEl.style.display = 'none';
     shot.style.display = 'none';
     shot.style.backgroundImage = '';
     peek.style.display = 'none';
@@ -162,7 +213,19 @@
     hud.style.display = 'none';
     dim.style.display = '';
     document.body.style.cursor = 'crosshair';
-    say('拖出要识别的区域 · <b>Esc</b> 取消');
+    say('拖出一块区域识别 · 单击取一个词 · <b>Esc</b> 取消');
+  }
+
+  /* 整屏态初始画面：复用 toRect 的清场，再覆盖三处 ——
+     不压暗（字块直接叠在真实屏幕上）、不等拖框（phase=busy 等 OCR 回包）、
+     提示写明 R 可切回框选。主进程抓完图直接推 ocr-result，没有第一次框选。 */
+  function toFullscreen() {
+    toRect();
+    fullMode = true;
+    phase = 'busy';
+    dim.style.display = 'none';
+    document.body.style.cursor = 'default';
+    say('整屏识别中… · <b>R</b> 切回框选');
   }
 
   function place() {
@@ -181,9 +244,17 @@
   function commitRect() {
     var x = Math.min(x0, x1), y = Math.min(y0, y1);
     var w = Math.abs(x1 - x0), h = Math.abs(y1 - y0);
-    /* 太小的框多半是误点（点一下就松手），当成取消处理 */
-    if (w < 8 || h < 8) { finish({ kind: 'cancel' }); return; }
+    /* 太小的框 = 用户只是**点了一下**，不是拖框。
+       2026-11-15 改：原来这里当"取消"处理，等于把"点词"这条路封死了（面板那边
+       又抢着跑 UIA，导致框选永远进不来）。现在明确分成两种意图：
+         单击 → kind:'point'，交给主进程走光标点取词（UIA，零截图零 OCR）
+         拖拽 → kind:'rect'，走框选 OCR
+       Esc / 右键 / 取消按钮仍然是取消，三者语义不混。 */
+    if (w < 8 || h < 8) { finish({ kind: 'point' }); return; }
     lastRect = { x: x, y: y, width: w, height: h };
+    /* 各边外扩：#shot 只有这块图那么大，不留余量的话「就地调整范围」
+       根本没有可涂的地方，V2/V3 会变成纸面达成。 */
+    if (CL) lastRect = CL.padRect(lastRect, 24, bounds());
     phase = 'busy';
     rect.style.display = 'none';
     hud.style.display = 'none';
@@ -191,27 +262,103 @@
     if (window.orb && window.orb.pickDone) window.orb.pickDone({ kind: 'rect', rect: lastRect });
   }
 
-  /* ---------------- 阶段②：确认 ---------------- */
+  /* ---------------- 阶段③：字符层 ---------------- */
   function toConfirm(p) {
-    phase = 'confirm';
+    phase = 'select';
     document.body.style.cursor = 'default';
-    if (lastRect) {
+    fullMode = !!(p && p.fullscreen);
+    /* 主进程现在会回带 rect，用它兜底：万一 lastRect 因为热更 / 异常复位丢了，
+       底图仍然铺得回去，而不是静默少一整块画面。 */
+    var r = lastRect || (p && p.rect);
+    lastRect = r || null;
+    if (!fullMode && r) {
       shot.style.display = 'block';
-      shot.style.left = lastRect.x + 'px';
-      shot.style.top = lastRect.y + 'px';
-      shot.style.width = lastRect.width + 'px';
-      shot.style.height = lastRect.height + 'px';
+      shot.style.left = r.x + 'px';
+      shot.style.top = r.y + 'px';
+      shot.style.width = r.width + 'px';
+      shot.style.height = r.height + 'px';
       if (p && p.img) shot.style.backgroundImage = 'url(' + p.img + ')';
+    } else {
+      /* 整屏态不铺底图：字块直接叠在真实屏幕上，屏幕保持原本亮度。 */
+      shot.style.display = 'none';
+      dim.style.display = 'none';
     }
     boxes = (p && p.boxes) ? p.boxes : [];
     boxes.forEach(function (b) { b.on = true; });
+    chars = (p && p.chars) ? p.chars : [];
+    /* 框选态沿用 V1–V7 旧契约：字块的 on 由主进程下发（toCharBoxes 给 true =
+       划出的范围就是预取范围），这里不能一刀切覆盖，否则涂抹 / 撤销 / 全选开关
+       全都失真。只有整屏态强制全不选 —— 满屏两千字不能默认塞进交付框。 */
+    var defaultOn = !(p && p.defaultOn === false);
+    chars.forEach(function (c) {
+      if (fullMode) c.on = false;
+      else if (typeof c.on !== 'boolean') c.on = defaultOn;
+    });
+    rebuildRows();
     drawBoxes();
+    drawChars();
     acts.style.display = 'flex';
     refineTouched = false;
+    /* 无字层（老环境）时仍可用整行文本预填，功能不残废 */
     refine.value = boxes.filter(function (b) { return b.on; }).map(function (b) { return b.text; }).join('\n');
     refine.style.display = 'block';
-    updateCnt();
-    say('点掉不要的块 · 可逐字删改 / 选中一段只提取这一段 · <b>Enter</b> 采用 · <b>Esc</b> 取消');
+    var againBtn = document.getElementById('again');
+    var allOnNow = chars.length
+      ? chars.every(function (c) { return c.on; })
+      : boxes.every(function (b) { return b.on; });
+    if (againBtn) againBtn.textContent = allOnNow ? '全不选' : '全选';
+    syncRefine();
+    say((p && p.truncated ? '字块过多已截断 · ' : '') + (fullMode
+      ? '整屏已识别 · 字上<b>拖过即选</b> · <b>单击</b>选整词 · <b>Alt</b>+拖划掉 · '
+        + '<b>R</b> 切回框选 · <b>Esc</b> 撤一笔 / 再按放弃 · <b>Enter</b> 采用'
+      : '字上<b>拖过即选</b> · <b>单击</b>翻转 · <b>Alt</b>+拖划掉 · 空白处拖=<b>追加区域</b> · '
+        + '<b>Esc</b> 撤一笔 / 再按放弃 · <b>Enter</b> 采用'));
+  }
+
+  /* 批量插 span：一屏 2000 字一次性怼进 DOM 会卡首帧，按帧分片。
+     renderToken 保证上一轮没插完就被清理时不会把旧字块插回来。 */
+  function drawChars() {
+    renderToken++;
+    var token = renderToken;
+    charEls = [];
+    charsHost.textContent = '';
+    var i = 0;
+    function chunk() {
+      if (token !== renderToken) return;
+      var frag = document.createDocumentFragment();
+      var end = Math.min(chars.length, i + 300);
+      for (; i < end; i++) {
+        var c = chars[i];
+        var el = document.createElement('span');
+        el.className = c.on ? 'ch on' : 'ch';
+        el.textContent = c.t || '';
+        el.style.left = c.x + 'px';
+        el.style.top = c.y + 'px';
+        el.style.width = c.w + 'px';
+        el.style.height = c.h + 'px';
+        frag.appendChild(el);
+        charEls.push(el);
+      }
+      charsHost.appendChild(frag);
+      if (i < chars.length) requestAnimationFrame(chunk);
+    }
+    requestAnimationFrame(chunk);
+  }
+
+  /* 整屏实测 2137 个字块：每帧全量改 className 会卡。
+     传 ids 只重绘本笔涉及的块；不传（撤销 / 整行开关 / 全选）才全量，那些都是低频。 */
+  function paintCharStates(ids) {
+    if (!ids) {
+      for (var i = 0; i < chars.length; i++) {
+        var el = charEls[i];
+        if (el) el.className = chars[i].on ? 'ch on' : 'ch';
+      }
+      return;
+    }
+    for (var j = 0; j < ids.length; j++) {
+      var k = ids[j], e2 = charEls[k];
+      if (e2) e2.className = chars[k].on ? 'ch on' : 'ch';
+    }
   }
 
   function drawBoxes() {
@@ -229,11 +376,14 @@
           e.stopPropagation();
           boxes[idx].on = !boxes[idx].on;
           node.classList.toggle('off', !boxes[idx].on);
-          /* 用户还没手动改过微调框时，跟着块的开关同步内容；改过就不再覆盖。 */
-          if (!refineTouched) {
-            refine.value = boxes.filter(function (b) { return b.on; }).map(function (b) { return b.text; }).join('\n');
-          }
-          updateCnt();
+          /* 整行快捷开关：同步落在这一行 y 范围内的字块，别让两套状态打架。 */
+          chars.forEach(function (c) {
+            var cy = c.y + c.h / 2;
+            if (cy >= b.y && cy <= b.y + b.h) c.on = boxes[idx].on;
+          });
+          strokes.push(snapshot());
+          paintCharStates();
+          syncRefine();
         });
         node.addEventListener('mouseenter', function () {
           peek.textContent = boxes[idx].text || '';
@@ -249,6 +399,15 @@
     });
   }
 
+  /* 选中集合 → 微调框。字层是真源；用户手改过微调框就不再覆盖。 */
+  function syncRefine() {
+    if (!refineTouched) {
+      if (chars.length && CL) refine.value = CL.selectedText(chars);
+      else refine.value = boxes.filter(function (b) { return b.on; }).map(function (b) { return b.text; }).join('\n');
+    }
+    updateCnt();
+  }
+
   function updateCnt() {
     var okBtn = document.getElementById('ok');
     if (refineTouched) {
@@ -257,6 +416,10 @@
       var n = hasSel ? (e - s) : refine.value.length;
       cnt.textContent = hasSel ? ('已选 ' + n + ' 字') : ('已编辑 · ' + n + ' 字');
       if (okBtn) okBtn.disabled = (refine.value.trim() === '');
+    } else if (chars.length) {
+      var n3 = chars.filter(function (c) { return c.on; }).length;
+      cnt.textContent = '已选 ' + n3 + ' / ' + chars.length + ' 字';
+      if (okBtn) okBtn.disabled = (n3 === 0);
     } else {
       var n2 = boxes.filter(function (b) { return b.on; }).length;
       cnt.textContent = '已选 ' + n2 + ' / ' + boxes.length + ' 块';
@@ -274,41 +437,250 @@
     finish({ kind: 'text', text: t });
   }
 
+  /* ---------------- 涂抹 / 撤销 ---------------- */
+  function snapshot() { return chars.map(function (c) { return c.on ? 1 : 0; }); }
+  function restore(s) {
+    chars.forEach(function (c, i) { if (i < s.length) c.on = !!s[i]; });
+  }
+
+  /* 字块命中：给 3px 容差吃掉块间缝隙，否则字与字之间那 1px 会被判成
+     「空白」而误触发追加区域（方案里点了名的手势歧义）。 */
+  function hitChar(x, y) {
+    var best = -1, bestD = Infinity;
+    for (var i = 0; i < chars.length; i++) {
+      var c = chars[i];
+      var dx = Math.max(c.x - x, 0, x - (c.x + c.w));
+      var dy = Math.max(c.y - y, 0, y - (c.y + c.h));
+      var d = Math.sqrt(dx * dx + dy * dy);
+      if (d < bestD) { bestD = d; best = i; }
+    }
+    return bestD <= 3 ? best : -1;
+  }
+
+  /* 悬停浮窗每次 mousemove 都要读整行文字。2000 块时 filter 全量太贵，
+     字层变化后重建一次行缓存即可（mergeChars 已保证 chars 是阅读序）。 */
+  function rebuildRows() {
+    rowCache = {};
+    for (var i = 0; i < chars.length; i++) {
+      var k = chars[i].line;
+      rowCache[k] = (rowCache[k] || '') + (chars[i].t || '');
+    }
+  }
+  function rowText(c) { return rowCache[c.line] || ''; }
+
+  function showPeek(i, x, y) {
+    if (i < 0) { peek.style.display = 'none'; return; }
+    var c = chars[i];
+    peek.textContent = rowText(c);
+    peek.style.display = 'block';
+    peek.style.left = Math.max(4, Math.min(window.innerWidth - 430, x)) + 'px';
+    peek.style.top = (y > window.innerHeight / 2 ? (y - 40) : (y + c.h + 6)) + 'px';
+  }
+
+  /* 每帧先回到落笔前状态再重新应用区间 —— 拖过去又拖回来时不会留下残影。 */
+  function applyBrush() {
+    /* 只回退上一笔改过的区间，不 restore 全量：这样重绘集合也是可算的。
+       拖过去又拖回来时仍能完全复原，不留下残影。 */
+    var prev = brush.applied || [];
+    prev.forEach(function (i) { chars[i].on = !!brush.before[i]; });
+    var ids = CL ? CL.rangeIndices(brush.anchor, brush.cur, chars.length) : [];
+    ids.forEach(function (i) { chars[i].on = !brush.erase; });
+    brush.applied = ids;
+    paintCharStates(prev.concat(ids));
+    syncRefine();
+  }
+
+  function undoStroke() {
+    if (!strokes.length) return false;
+    restore(strokes.pop());
+    paintCharStates();
+    syncRefine();
+    say('已撤销上一笔 · 再按 <b>Esc</b> 放弃');
+    return true;
+  }
+
+  /* ---------------- 追加区域 ---------------- */
+  function placeAppend() {
+    var x = Math.min(appendDrag.x0, appendDrag.x1);
+    var y = Math.min(appendDrag.y0, appendDrag.y1);
+    var w = Math.abs(appendDrag.x1 - appendDrag.x0);
+    var h = Math.abs(appendDrag.y1 - appendDrag.y0);
+    appendRectEl.style.display = 'block';
+    appendRectEl.style.left = x + 'px'; appendRectEl.style.top = y + 'px';
+    appendRectEl.style.width = w + 'px'; appendRectEl.style.height = h + 'px';
+    hud.style.display = 'block';
+    hud.textContent = w + ' × ' + h;
+    hud.style.left = x + 'px';
+    hud.style.top = (y > 26 ? (y - 24) : (y + h + 6)) + 'px';
+  }
+
+  function commitAppend() {
+    var x = Math.min(appendDrag.x0, appendDrag.x1);
+    var y = Math.min(appendDrag.y0, appendDrag.y1);
+    var w = Math.abs(appendDrag.x1 - appendDrag.x0);
+    var h = Math.abs(appendDrag.y1 - appendDrag.y0);
+    appendRectEl.style.display = 'none';
+    hud.style.display = 'none';
+    appendDrag = null;
+    if (w < 8 || h < 8) { phase = 'select'; return; }   // 空白单击：什么都不做，避免误触
+    var r = { x: x, y: y, width: w, height: h };
+    if (CL) r = CL.padRect(r, 24, bounds());
+    phase = 'appending';
+    say('追加区域识别中…');
+    if (window.orb && window.orb.pickAppend) window.orb.pickAppend(r);
+    else { phase = 'select'; say('这个版本不支持追加区域 · <b>Enter</b> 采用'); }
+  }
+
+  function onAppendResult(p) {
+    if (phase !== 'appending') return;
+    phase = 'select';
+    if (!p || !p.ok) {
+      say('这块没识别出来 · 字上拖过即选 · 空白处拖可再追加 · <b>Enter</b> 采用');
+      return;
+    }
+    /* 另贴一张底图，不动原来的 #shot —— 追加区域天然可能超出原框，
+       「刷新底图」用叠加层实现，比重拍整屏、重排所有字块稳得多。 */
+    var r = p.rect;
+    if (r && p.img) {
+      var el = document.createElement('div');
+      el.className = 'shot-extra';
+      el.style.left = r.x + 'px'; el.style.top = r.y + 'px';
+      el.style.width = r.width + 'px'; el.style.height = r.height + 'px';
+      el.style.backgroundImage = 'url(' + p.img + ')';
+      document.body.insertBefore(el, charsHost);
+      extraShots.push(el);
+    }
+    var incoming = (p.chars || []).map(function (c) {
+      return { t: c.t, x: c.x, y: c.y, w: c.w, h: c.h, wi: c.wi, on: true, line: -1 };
+    });
+    chars = CL ? CL.mergeChars(chars, incoming) : chars.concat(incoming);
+    rebuildRows();
+    /* 新区域的行块也纳入整行快捷开关，别让追加进来的字只有字层能用。 */
+    (p.boxes || []).forEach(function (b) {
+      boxes.push({ text: b.text, x: b.x, y: b.y, w: b.w, h: b.h, on: true });
+    });
+    if (p.boxes && p.boxes.length) drawBoxes();
+    /* 追加后字块数量变了，旧的撤销快照长度对不上，历史作废但选中态保留。 */
+    strokes = [];
+    drawChars();
+    syncRefine();
+    say('已追加 ' + incoming.length + ' 个字块 · 继续拖过即选 · <b>Enter</b> 采用');
+  }
+
   /* ---------------- 收尾 ---------------- */
   function finish(msg) {
     if (!window.orb || !window.orb.pickDone) return;
     phase = 'done';
+    renderToken++;
     shot.style.display = 'none';
     acts.style.display = 'none';
     peek.style.display = 'none';
+    appendRectEl.style.display = 'none';
+    hud.style.display = 'none';
     boxEls.forEach(function (el) { el.remove(); });
+    charsHost.textContent = '';
+    extraShots.forEach(function (el) { el.remove(); });
     window.orb.pickDone(msg || { kind: 'cancel' });
   }
 
+  /* ---------------- 手势矩阵（按落点分流，不切模式） ---------------- */
+  function inOverlayUI(t) {
+    /* .box 是整行快捷开关，它自己的 click 已经在管了；若这里也落一笔涂抹，
+       点一次行块会「整行翻转 + 单个字再翻转」两次，状态直接打架。 */
+    if (t === refine || t === acts || (acts && acts.contains && acts.contains(t))) return true;
+    return !!(t && t.classList && t.classList.contains('box'));
+  }
+
   window.addEventListener('mousedown', function (e) {
-    if (phase !== 'rect') return;
-    if (e.button !== 0) { finish({ kind: 'cancel' }); return; }
-    dragging = true;
-    x0 = x1 = e.clientX; y0 = y1 = e.clientY;
-    place();
+    if (inOverlayUI(e.target)) return;
+    if (phase === 'rect') {
+      if (e.button !== 0) { finish({ kind: 'cancel' }); return; }
+      dragging = true;
+      x0 = x1 = e.clientX; y0 = y1 = e.clientY;
+      place();
+      return;
+    }
+    if (phase !== 'select') return;
+    if (e.button !== 0) return;
+    var i = hitChar(e.clientX, e.clientY);
+    if (i >= 0) {
+      brush = {
+        anchor: i, cur: i, erase: !!e.altKey, before: snapshot(),
+        moved: false, x: e.clientX, y: e.clientY,
+      };
+    } else if (!fullMode) {
+      /* 整屏态不做「空白处拖框追加」：全屏已铺满字块，再框一次就是用户说的二次框选。
+         追加区域只在框选态保留（快捷键 R 切回即可用）。 */
+      appendDrag = { x0: e.clientX, y0: e.clientY, x1: e.clientX, y1: e.clientY };
+      placeAppend();
+    }
   });
+
   window.addEventListener('mousemove', function (e) {
-    if (!dragging || phase !== 'rect') return;
-    x1 = e.clientX; y1 = e.clientY;
-    place();
+    if (phase === 'rect') {
+      if (!dragging) return;
+      x1 = e.clientX; y1 = e.clientY;
+      place();
+      return;
+    }
+    if (phase !== 'select') return;
+    if (appendDrag) {
+      appendDrag.x1 = e.clientX; appendDrag.y1 = e.clientY;
+      placeAppend();
+      return;
+    }
+    /* 鼠标移到操作条 / 微调框上时别把行文字浮窗压在它们上面 */
+    if (inOverlayUI(e.target)) { peek.style.display = 'none'; return; }
+    var i = hitChar(e.clientX, e.clientY);
+    if (brush) {
+      if (Math.abs(e.clientX - brush.x) > 4 || Math.abs(e.clientY - brush.y) > 4) brush.moved = true;
+      if (brush.moved && i >= 0 && i !== brush.cur) {
+        brush.cur = i;
+        applyBrush();
+      }
+    }
+    showPeek(i, e.clientX, e.clientY);
   });
+
   window.addEventListener('mouseup', function () {
-    if (!dragging || phase !== 'rect') return;
-    dragging = false;
-    commitRect();
+    if (phase === 'rect') {
+      if (!dragging) return;
+      dragging = false;
+      commitRect();
+      return;
+    }
+    if (phase !== 'select') return;
+    if (appendDrag) { commitAppend(); return; }
+    if (!brush) return;
+    if (!brush.moved) {
+      /* 框选态：单击翻转单字（V7）。整屏态：单击选/取消整个词块 ——
+         同一词块切出的多个字共享 wi，整组同翻才不会「再点一次只翻一半」。 */
+      var ids = (fullMode && CL && CL.wordIndices)
+        ? CL.wordIndices(chars, brush.anchor) : [brush.anchor];
+      var anyOn = ids.some(function (k) { return chars[k].on; });
+      ids.forEach(function (k) { chars[k].on = !anyOn; });
+      paintCharStates(ids);
+      syncRefine();
+    }
+    strokes.push(brush.before);
+    brush = null;
   });
 
   window.addEventListener('keydown', function (e) {
+    /* R = 切回旧框选模式。不关窗、不清用户已选的字，主进程再转一圈并复位成框选态。
+       微调框里按 R 是打字，不能抢。 */
+    if ((e.key === 'r' || e.key === 'R') && e.target !== refine
+        && phase === 'select' && fullMode) {
+      e.preventDefault();
+      finish({ kind: 'mode', mode: 'region' });
+      return;
+    }
     if (e.key === 'Escape') {
       e.preventDefault();
-      /* 确认台上 Esc = 放弃（重框有专门按钮，别让 Esc 身兼两义） */
+      /* 先撤最后一笔；没有可撤的才整体放弃（确认台上 Esc 身兼两义是有意的）。 */
+      if (undoStroke()) return;
       finish({ kind: 'cancel' });
-    } else if (e.key === 'Enter' && phase === 'confirm') {
+    } else if (e.key === 'Enter' && (phase === 'confirm' || phase === 'select')) {
       e.preventDefault();
       submit();
     }
@@ -327,9 +699,19 @@
   document.getElementById('cancel').addEventListener('click', function (e) { e.stopPropagation(); finish({ kind: 'cancel' }); });
   document.getElementById('again').addEventListener('click', function (e) {
     e.stopPropagation();
-    /* 回阶段①：覆盖层不关，只把确认台拆掉重来（关了再开会闪一下） */
-    if (window.orb && window.orb.pickRedo) window.orb.pickRedo();
-    toRect();
+    /* 2026-11-15：原来这里调 pickRedo + toRect()，等于把底图、范围、选中全部清空
+       从头再来 —— 正是用户说的「直接回退」。现在改成「全选 / 全不选」切换，
+       一切状态留在原地；想换地方直接在空白处拖框追加即可。 */
+    var allOn = chars.length
+      ? chars.every(function (c) { return c.on; })
+      : boxes.every(function (b) { return b.on; });
+    var target = !allOn;
+    if (chars.length) { strokes.push(snapshot()); chars.forEach(function (c) { c.on = target; }); }
+    boxes.forEach(function (b) { b.on = target; });
+    boxEls.forEach(function (el, i) { el.classList.toggle('off', !boxes[i].on); });
+    paintCharStates();
+    syncRefine();
+    e.target.textContent = target ? '全不选' : '全选';
   });
 
   /* 字符级微调：用户一改字就接管最终结果；选区变化实时刷新计数（已选 N 字）。 */
@@ -341,15 +723,20 @@
   if (window.orb && window.orb.onOcrResult) {
     window.orb.onOcrResult(function (p) { toConfirm(p); });
   }
+  if (window.orb && window.orb.onAppendResult) {
+    window.orb.onAppendResult(function (p) { onAppendResult(p); });
+  }
   /* 主进程收尾时的复位信号（覆盖层是复用窗口）。
-     没有它，上一轮停在 'busy' / 'confirm' 的页面会被下一次 show 原样端上来。 */
+     没有它，上一轮停在 'busy' / 'select' 的页面会被下一次 show 原样端上来。 */
   if (window.orb && window.orb.onReset) {
-    window.orb.onReset(function () {
+    window.orb.onReset(function (p) {
       dragging = false;
       lastRect = null;
       rect.style.display = 'none';
       hud.style.display = 'none';
-      toRect();
+      /* 主进程显式下发本轮模式：fullscreen 直接等 OCR，region 等拖框。 */
+      if (p && p.mode === 'fullscreen') toFullscreen();
+      else toRect();
     });
   }
 

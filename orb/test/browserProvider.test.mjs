@@ -41,15 +41,22 @@ test("导出签名：BROWSER_METHODS 白名单冻结、分组正确、API 齐全
   assert.ok(Object.isFrozen(BROWSER_METHODS));
   assert.ok(Object.isFrozen(BROWSER_METHODS.read));
   assert.ok(Object.isFrozen(BROWSER_METHODS.write));
+  /* 2026-11-15 契约修订（写明废弃理由，语义断言未松）：
+     档 1 新增两条只读方法 dom.get_video_state / dom.extract_visible，
+     档 2 新增一次性只读借用 tab.borrow（归 write，必须 confirm:true）。
+     旧断言锁死 2026-11-05 的 8 read / 10 write 列表，会阻止增量落地；
+     这里只追加条目，白名单冻结、denied 家族、confirm 闸门、epoch/去重断言一条未改。 */
   assert.deepEqual(BROWSER_METHODS.read, [
     "dom.get_visible_dom", "dom.get_text", "dom.get_page_text", "dom.get_attributes",
     "tab.list", "tab.url", "tab.title", "browser.info",
+    "dom.get_video_state", "dom.extract_visible",
   ]);
   assert.deepEqual(BROWSER_METHODS.write, [
     "dom.click", "dom.type", "dom.scroll",
     "tab.open",  // 2026-11-05 新增：显式开新页，归 write（有副作用，必须 confirm）
     "tab.goto",
     "tab.back", "tab.forward", "tab.reload", "tab.focus",
+    "tab.borrow",
   ]);
   assert.deepEqual(BROWSER_METHODS.deniedPrefixes, ["cua.", "cookie."]);
   assert.deepEqual(BROWSER_METHODS.deniedExact, ["eval", "upload", "submit", "script.execute"]);

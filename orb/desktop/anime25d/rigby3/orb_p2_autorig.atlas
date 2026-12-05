@@ -1,0 +1,53 @@
+orb_p2_atlas.png
+size: 6168, 6168
+filter: Linear, Linear
+bracelet_accessory
+bounds: 0, 0, 55, 45
+brow
+bounds: 1028, 0, 1024, 1024
+charm_accessory
+bounds: 2056, 0, 91, 121
+ear
+bounds: 3084, 0, 115, 36
+eye_close
+bounds: 4112, 0, 92, 34
+eye_white
+bounds: 5140, 0, 76, 23
+eyelash
+bounds: 0, 1028, 87, 19
+foot
+bounds: 1028, 1028, 118, 78
+forearm_l
+bounds: 2056, 1028, 84, 148
+forearm_r
+bounds: 3084, 1028, 93, 146
+hair_back
+bounds: 4112, 1028, 475, 558
+hair_front
+bounds: 5140, 1028, 174, 314
+hand_l
+bounds: 0, 2056, 60, 99
+hand_r
+bounds: 1028, 2056, 59, 96
+hat
+bounds: 2056, 2056, 141, 57
+head
+bounds: 3084, 2056, 106, 125
+leg
+bounds: 4112, 2056, 133, 337
+mouth_close
+bounds: 5140, 2056, 39, 31
+mouth_open
+bounds: 0, 3084, 1024, 1024
+neck
+bounds: 1028, 3084, 43, 67
+pupil
+bounds: 2056, 3084, 68, 22
+skirt
+bounds: 3084, 3084, 412, 496
+torso
+bounds: 4112, 3084, 152, 275
+upperarm_l
+bounds: 5140, 3084, 59, 133
+upperarm_r
+bounds: 0, 4112, 67, 134

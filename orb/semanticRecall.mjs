@@ -75,7 +75,7 @@ export function expandConcepts(query) {
 }
 
 /* 字段权重：结构化字段比正文更可信。这里是确定性参数，不是学出来的权重。 */
-const FIELD_W = Object.freeze({ title: 1.6, level: 0.8, text: 1.0 });
+const FIELD_W = Object.freeze({ title: 1.6, subjective: 1.2, level: 0.8, text: 1.0 });
 
 export function createSemanticRecall(opts = {}) {
   const embedFn = typeof opts.embedFn === 'function' ? opts.embedFn : null;
@@ -91,6 +91,8 @@ export function createSemanticRecall(opts = {}) {
     if (d.validTo != null && Number(d.validTo) < Number(at)) return 0;
     let w = 1;
     if (d.untrusted === true || d.trusted === false) w *= 0.35;   // 不可信资料降权，不排除（仍可召回但不抢位）
+    /* 用户明确纠错过的条目：降权不删除，避免「记错了」变成硬丢失。 */
+    if (d.disputed === true || Number(d.disputed) > 0 || d.disputedAt != null) w *= 0.25;
     return w;
   }
 
@@ -99,10 +101,12 @@ export function createSemanticRecall(opts = {}) {
     const title = String(d.title == null ? '' : d.title).toLowerCase();
     const level = String(d.level == null ? '' : d.level).toLowerCase();
     const text = String(d.text == null ? '' : d.text).toLowerCase();
+    const subjective = String(d.subjective == null ? '' : d.subjective).toLowerCase();
     let score = 0;
     for (const t of exp.expanded) {
       if (!t) continue;
       if (title.includes(t)) score += FIELD_W.title;
+      if (subjective.includes(t)) score += FIELD_W.subjective;
       if (level.includes(t)) score += FIELD_W.level;
       if (text.includes(t)) score += FIELD_W.text;
     }
@@ -163,7 +167,8 @@ export function createSemanticRecall(opts = {}) {
           method = 'concept-lexical+embedding';
           semanticEmbedding = true;
           for (const r of rows) {
-            const dv = embedFn(String(r.doc && r.doc.text || ''));
+            const dv = embedFn(String((r.doc && r.doc.subjective ? r.doc.subjective + ' ' : '')
+              + (r.doc && r.doc.text || '')));
             r.emb = Array.isArray(dv) ? cosine(qv, dv) : 0;
             r.lex += clamp01(r.emb) * 2;
             r.final = r.lex * r.tf * r.df;
@@ -184,8 +189,13 @@ export function createSemanticRecall(opts = {}) {
       ok: true,
       injected: freeze(picked.map((r) => freeze({
         id: String((r.doc && r.doc.id) || ''),
-        text: String((r.doc && r.doc.text) || '').slice(0, 400),
+        text: (() => {
+          const fact = String((r.doc && r.doc.text) || '');
+          const subject = String((r.doc && r.doc.subjective) || '');
+          return (subject ? fact + "（理解：" + subject + "）" : fact).slice(0, 400);
+        })(),
         level: String((r.doc && r.doc.level) || ''),
+        disputed: r.doc && (r.doc.disputed === true || Number(r.doc.disputed) > 0 || r.doc.disputedAt != null),
         /* score 含遗忘调制；retained 单列保持率，方便调用方解释「为什么这条排后面」。 */
         score: Number(r.final.toFixed(4)),
         retained: Number(r.df.toFixed(4)),

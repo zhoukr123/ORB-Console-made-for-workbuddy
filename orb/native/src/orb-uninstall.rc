@@ -1,0 +1,5 @@
+/* orb-uninstall.rc —— ORB 卸载向导的图标资源 */
+#include <windows.h>
+
+#define IDI_APP 100
+IDI_APP ICON "icon.ico"

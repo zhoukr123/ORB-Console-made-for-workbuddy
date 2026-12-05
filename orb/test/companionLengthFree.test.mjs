@@ -60,7 +60,12 @@ test('LN-4 token 上限是硬闸不是目标长度，且比旧版更宽', () => 
   assert.ok(chat > pro && pro >= dec, '正常对话 > 主动开口 ≥ 待决策');
   /* 所有伙伴对话调用点都必须走常量，不能再出现散落的字面量 500。 */
   assert.doesNotMatch(bridge, /maxTokens: 500/, '不应再残留写死的 500');
-  assert.match(bridge, /maxTokens: proactiveTurn \? \(proactiveDecision \? COMPANION_PROACTIVE_DECISION_TOKENS : COMPANION_PROACTIVE_MAX_TOKENS\) : COMPANION_CHAT_MAX_TOKENS/);
+  /* 2026-11-16：额度三元式抽成 replyMaxTokens（非流式）与 streamMaxTokens（流式），
+     两处定义必须仍是同一套「主动按一条口语、用户发话按整段」的口径。 */
+  assert.match(bridge, /const replyMaxTokens = proactiveTurn\s*\?\s*\(proactiveDecision \? COMPANION_PROACTIVE_DECISION_TOKENS : COMPANION_PROACTIVE_MAX_TOKENS\)\s*:\s*COMPANION_CHAT_MAX_TOKENS;/);
+  assert.match(bridge, /const streamMaxTokens = proactiveTurn\s*\?\s*\(proactiveDecision \? COMPANION_PROACTIVE_DECISION_TOKENS : COMPANION_PROACTIVE_MAX_TOKENS\)\s*:\s*COMPANION_CHAT_MAX_TOKENS;/);
+  assert.match(bridge, /maxTokens: replyMaxTokens/);
+  assert.match(bridge, /maxTokens: streamMaxTokens/);
 });
 
 test('LN-5 策略层不再用「只说一句」这类硬指令，但保留情境分寸', () => {

@@ -13,6 +13,7 @@
  *   5) 零模型调用、零外发、零权限字段；不生成叙述、不生成照片、不推断位置。
  */
 import { createHash } from 'node:crypto';
+import { evidenceId } from './memoryLayering.mjs';
 
 const freeze = (v) => Object.freeze(v);
 const sha = (s) => createHash('sha256').update(String(s)).digest('hex');
@@ -123,6 +124,10 @@ export function createLifeTraces(opts = {}) {
       title: `生活痕迹 #${e.seq} · ${e.kind}`,
       content: `${iso} 发生 ${e.kind}（来源 ${e.source}${refPart}）。这是结构化事件记录，不是回忆叙述，也不含任何内容原文。`,
       fact_key: `life-trace:${e.seq}`,
+      /* L0 证据指针（2026-11-16 分层）：锚点层每条都能回溯到痕迹账本里的那一条。
+         source_ref 用账本 seq 作稳定 id，digest 只放在快照里供对账，不进记忆正文。 */
+      source_ref: evidenceId('trace', `seq-${e.seq}`),
+      provenance: 'deterministic',
       keywords: freeze(['生活痕迹', e.kind, e.source]),
       importance: 1,
     });
@@ -156,6 +161,9 @@ export function createLifeTraces(opts = {}) {
       memoryExported: false,   /* 桥不写记忆库 */
       memoryChannel: 'renderer-ipc',
       toMemoryLevel: 'fact',
+      /* 分层：痕迹是 L0 证据，导出的行是 L1 锚点，靠 source_ref 指回本账本。 */
+      memoryTier: 'anchor',
+      evidenceSource: 'trace',
     });
   }
 

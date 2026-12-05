@@ -1,0 +1,2154 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<!-- 资源全部来自本地 services：SDK 在同源 /live2d/，模型在同源 /pack/<id>/。
+     CSP 只放行 self + data + inline（SDK 是 <script src> 同源，不算 inline）。 -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data: blob:; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; media-src 'self' data:">
+<title>ORB 桌宠</title>
+<style>
+  /* 桌宠不是"带按钮的窗口"：无边框、透明、常驻置顶，模型直接坐在桌面上。
+     平时整窗鼠标穿透（不挡工作），光标靠近时透明窗才接收事件用于交互。
+     一切管理走右键菜单 / 系统托盘，画面上没有任何按钮或卡片。 */
+  html, body { margin:0; padding:0; width:100%; height:100%; background:transparent; overflow:hidden;
+    user-select:none; -webkit-user-select:none; cursor:grab; }
+  body:active { cursor:grabbing; }
+  /* 全局窗口铺满桌面；舞台是其中 280×360 的一块，随 avatar 绝对定位移动。 */
+  #stage { position:absolute; width:280px; height:360px; left:0; top:0; }
+  #stage canvas { display:block; }
+  /* 加载失败时只在角落留一行小字，绝不弹"应用框"挡住桌面。 */
+  #hint { position:absolute; left:8px; bottom:6px; max-width:94%; display:none;
+    color:#8a4a4a; font:11px/1.5 "Microsoft YaHei","微软雅黑",sans-serif;
+    text-shadow:0 1px 3px rgba(255,255,255,.9); opacity:.85; }
+  body.error #hint { display:block; }
+  html.no-motion * { animation:none !important; transition:none !important; }
+</style>
+</head>
+<body>
+  <div id="stage"></div>
+  <div id="hint"><b id="hintTitle"></b> <span id="hintMsg"></span></div>
+
+<!-- 加载顺序与官方 demo 一致：polyfill → PIXI → core → framework → pixi 适配层 -->
+<script src="live2d/polyfill.min.js"></script>
+<script src="live2d/pixi.min.js"></script>
+<script src="live2d/live2dcubismcore.min.js"></script>
+<script src="live2d/live2dcubismframework.js"></script>
+<script src="live2d/live2dcubismpixi.js"></script>
+<!-- 纯函数表演决策：心境 × 性格 × 对话背景 → 表情混音 / 参数 / 动作偏好 -->
+<script src="live2d/orbInteraction.js"></script>
+<!-- 即兴动作合成 + 自主行为调度：没有预做的动作也能当场生成并播放 -->
+<script src="live2d/orbImprov.js"></script>
+<script src="live2d/orbSpeech.js"></script>
+<script>
+(function () {
+  'use strict';
+  const body = document.body;
+  const stage = document.getElementById('stage');
+  const hint = document.getElementById('hint');
+  const hintTitle = document.getElementById('hintTitle');
+  const hintMsg = document.getElementById('hintMsg');
+
+  const fail = (title, msg, extra) => {
+    body.classList.add('error');
+    body.classList.remove('ready');
+    if (title) hintTitle.textContent = title;
+    if (msg) hintMsg.textContent = msg + (extra ? ' · ' + extra : '');
+  };
+
+  /* 渲染库检查只在 live2d 档做：anim 档只用 <img>，不碰 Cubism / PIXI。 */
+  function ensureCubism() {
+    if (!window.PIXI || !window.Live2DCubismCore || !window.LIVE2DCUBISMPIXI || !window.LIVE2DCUBISMFRAMEWORK) {
+      fail('渲染库没加载起来', '请确认控制台安装完整（live2d/ 运行库缺失）');
+      return false;
+    }
+    /* 2020 年的 core 导出驼峰 Live2DCubismCore，2023 年的适配层引用全大写
+       LIVE2DCUBISMCORE —— 官方 demo 另有别名，这里补上同一映射。 */
+    if (!window.LIVE2DCUBISMCORE) window.LIVE2DCUBISMCORE = window.Live2DCubismCore;
+    return true;
+  }
+
+  let app = null, model = null, mask = null, motions = [];
+  let idleIndex = -1, modelBase = '', animLayer = 'motion', busy = false;
+  /* cdi3 里的绘制件顺序与 model.drawables 下标一一对应；v9 起用它做显隐兜底。 */
+  let drawableNames = null;
+  /* Live2D 的精确命中轮廓：从角色抠图预生成的低分辨率 alpha mask。
+     当前用包围盒判定，角色矩形内的空白处（头发两侧、腿间、裙摆外）也接管鼠标，
+     用户点不到后面的桌面/文档。参考桌宠前沿方案，改成只在角色实际像素上接管。 */
+  let hitMask = null;   // { w, h, data:Uint8Array }
+  let motionTimer = null, panX = 0, panY = 0, targetX = 0, targetY = 0;
+
+  /* ── v4 交互/表演状态 ─────────────────────────────────────────────
+     interactionCfg 从角色包 orb.interaction.json 读取；读不到就退回旧行为。
+     perfState 是「心境 × 性格 × 背景」的合成结果，只在状态变化时重算。 */
+  const OI = window.OrbInteraction || null;
+  const OIM = window.OrbImprov || null;
+  let interactionCfg = null, expressionDefs = {}, perfState = null;
+  let affectSnapshot = null, personaId = 'gentle';
+  let improv = null, improvCount = 0, lastAmbientCheck = 0, lastUserTouchAt = 0;
+  let pokeStreak = 0, lastPokePart = '', lastPokeAt = 0;
+  let microT0 = (typeof performance !== 'undefined' ? performance.now() : Date.now());
+  let lastImprovInfo = null;
+  let contextState = {
+    hour: new Date().getHours(), now: Date.now(), lastSpeechAt: 0, lastEventAt: 0,
+    proactivityMode: 'observe', event: '', busy: false, delayMs: 0,
+  };
+  let gazeCurX = 0, gazeCurY = 0, mouseInside = false;
+  let meshDebugHide = null;   // smoke 专用：按部件名正则隐藏，定位错位网格
+  let meshDebugOnly = null;   // smoke 专用：只显示一个部件，核对它到底画了什么
+  /* 渲染 A/B 开关：?nopatch=1 时跳过所有「运行时改写绘制件内部状态」的历史补丁
+     （关裁剪、改虹膜裁剪、alpha 覆盖闭眼层、隐藏透视副本）。正常桌宠不受影响。
+     这些补丁本来是为老模型/老渲染器打的，在新导出的干净模型上反而造成
+     网格线、虹膜错位和层间破损。 */
+  const NO_PATCH = /[?&]nopatch=1/.test(location.search);
+  /* 截图探针专用：WebGL 默认不保留绘制缓冲，canvas.toDataURL 会得到全黑。
+     只在 ?smoke=1 下打开 preserveDrawingBuffer，正常桌宠不付这个显存/性能代价。 */
+  const SMOKE = /[?&]smoke=1/.test(location.search);
+  /* 动效总开关：GIF 与 Canvas 共用这一个判据，才叫「和 Q 版一致」。
+     主进程会在桌宠窗 did-finish-load 后补推一次，避免面板先关动效、桌宠后开时
+     页面按默认 true 演出。 */
+  const motionAllowed = () => !document.documentElement.classList.contains('no-motion');
+  let expressionBlend = [], expressionHoldTimer = null;
+  let lastProactiveAt = 0, lastEnterAt = 0, lastLeaveAt = 0;
+  let nextBlinkAt = Date.now() + 3000, blinkUntil = 0;
+  let activeMotionName = '';
+  /* 全局窗口架构：窗口铺满桌面，角色只是其中一个固定尺寸的舞台。
+     stage 用角色尺寸（不随窗口放大），avatar 是舞台左上角在窗口内的坐标。 */
+  /* Q 版舞台统一规范：以 280×360 为基准比例与最大尺寸，小屏按可用高度/宽度等比收缩。
+     以前只写死 280×360，切档时若上层舞台仍保持 Live2D 的大尺寸，Q 图标会被放得巨大；
+     现在 Q 档每次加载都走同一公式，并且 resize 时重算，确保切档/换屏不跳变。 */
+  const Q_RATIO = 280 / 360, Q_MAX_H = 360;
+  function qStageSize() {
+    const vw = window.innerWidth || 700, vh = window.innerHeight || 900;
+    const h = Math.max(240, Math.min(Q_MAX_H, Math.round(vh * 0.46), Math.round(vw * 0.62)));
+    return [Math.round(h * Q_RATIO), h];
+  }
+  const Q_INIT = qStageSize();
+  let AVATAR_W = Q_INIT[0], AVATAR_H = Q_INIT[1];
+  let stageW = AVATAR_W, stageH = AVATAR_H;
+  /* 按渲染档切换舞台尺寸：必须在加载资源前调用，命中框/坐标跟着走。 */
+  function useStageSize(w, h, anchor) {
+    AVATAR_W = stageW = w; AVATAR_H = stageH = h;
+    if (stage) { stage.style.width = w + 'px'; stage.style.height = h + 'px'; }
+    /* 换舞台尺寸后默认重新贴右下角；否则沿用旧坐标会把大半个人物推出屏幕。 */
+    if (anchor !== false) {
+      avatar.x = Math.max(0, window.innerWidth - w - 24);
+      avatar.y = Math.max(0, window.innerHeight - h - 40);
+    }
+    clampAvatar();
+    placeAvatar();
+  }
+  /* Live2D 全身立绘的舞台：按桌面可用高度给足空间（人物能到 ~0.92 屏高），
+     再按立绘内容宽高比收窄，避免左右空一大片。以前这里沿用 Q 版 280×360，
+     1024 画布被压到 360 高 → 人物只有 334px，裙摆刺绣/包上印花全糊成一团。 */
+  function live2dStageSize() {
+    const vh = window.innerHeight || 900;
+    const vw = window.innerWidth || 700;
+    const RATIO = 0.64;                 // 立绘内容宽/高
+    let h = Math.round(Math.min(Math.max(vh * 0.88, 360), 1180));
+    let w = Math.round(h * RATIO);
+    const wMax = Math.round(vw * 0.92);
+    if (w > wMax) { w = wMax; h = Math.round(w / RATIO); }
+    return [w, h];
+  }
+  let avatar = { x: 0, y: 0 };
+  /* anim 档（Q 版动图）专用状态：与 Cubism 那套并存，互不干扰。 */
+  let animMode = false;
+  let animImg = null;              // 舞台里的 <img>
+  let animBase = '';               // 静态形象 URL（透明基准帧）
+  let animExpr = {};               // 表情键 → 动图 URL
+  let animIdlePool = [];
+  let animDurations = {};          // 动作键 → 自身时长(ms)，由主进程按 GIF 帧表算出
+  let animTimer = null;            // 动图播完回静态的计时器
+  let animMask = null;             // 当前图片的 alpha 轮廓掩膜（按 src 缓存）
+  let animFit = 'contain';         // Q 版图标完整装进舞台
+  const animMaskCache = new Map();
+  /* 精灵表档（2026-11-27）：与 anim / Cubism 三档并存，互不干扰。
+     资源是 anim-alt/atlas/ 的图集 + JSON 帧表 + 并集掩膜，按帧表 ms 逐帧播。 */
+  let spriteMode = false;
+  let spriteAtlas = null;          // atlas.json
+  let spriteCanv = null, spriteCtx = null;
+  let spriteSheets = new Map();    // 图集名 → HTMLImageElement
+  let spriteIdle = null;           // 静态待机帧 Image
+  let spriteMask = null;           // 并集掩膜 { w, h, data }
+  let spriteKind = '';             // 当前动作
+  let spriteIdx = 0;               // 当前帧索引
+  let spriteTimer = null;          // 逐帧定时器
+  /* 开启桌宠先演一张（与悬浮球 boot 后 900ms 播 greet 的既有行为对齐）。
+     两档都优先 greet，没有再退到 idlePool / 任意动作；播完各自回静态待机帧。
+     定时器统一放在这里，动画组切换重建页面时自然随页面销毁，不留跨档串味。 */
+  let bootGreetTimer = null;
+  let bootGreetPlayed = '';   // 首演实际播了哪张（冒烟可断言，不靠抓播放中的瞬时帧）
+  function playBootGreet() {
+    if (bootGreetTimer) { clearTimeout(bootGreetTimer); bootGreetTimer = null; }
+    bootGreetTimer = setTimeout(() => {
+      bootGreetTimer = null;
+      if (!motionAllowed()) return;
+      if (spriteMode && spriteAtlas) {
+        const pool = (spriteAtlas.idlePool && spriteAtlas.idlePool.length)
+          ? spriteAtlas.idlePool : Object.keys(spriteAtlas.actions || {});
+        const kind = pool.includes('greet') ? 'greet' : pool[0];
+        if (kind) { bootGreetPlayed = kind; spritePlay(kind); }
+      } else if (animMode) {
+        const pool = animIdlePool.length ? animIdlePool : Object.keys(animExpr);
+        const kind = pool.includes('greet') ? 'greet' : pool[0];
+        if (kind) { bootGreetPlayed = kind; animPlay(kind); }
+      }
+    }, 900);
+  }
+  function placeAvatar() {
+    const stage = document.getElementById('stage');
+    if (stage) { stage.style.left = avatar.x + 'px'; stage.style.top = avatar.y + 'px'; }
+  }
+  function clampAvatar() {
+    /* 允许角色部分探出边缘，但至少留 1/3 在可视区内，绝不拖丢。 */
+    const keepX = AVATAR_W / 3, keepY = AVATAR_H / 3;
+    avatar.x = Math.max(-AVATAR_W + keepX, Math.min(avatar.x, window.innerWidth - keepX));
+    avatar.y = Math.max(-AVATAR_H + keepY, Math.min(avatar.y, window.innerHeight - keepY));
+  }
+  /* 初始贴右下角（留边距避开任务栏）。 */
+  avatar.x = Math.max(0, window.innerWidth - AVATAR_W - 24);
+  avatar.y = Math.max(0, window.innerHeight - AVATAR_H - 40);
+  placeAvatar();
+
+  /* 参数名兼容 Cubism 2.1（ParamXxx）与 Cubism 4（ParamXxx，本包就是 2.1/3）。 */
+  function pid(names) {
+    if (!model || !model.parameters || !model.parameters.ids) return -1;
+    for (const n of names) {
+      const i = model.parameters.ids.indexOf(n);
+      if (i >= 0) return i;
+    }
+    return -1;
+  }
+  const P = {
+    angleX: () => pid(['ParamAngleX', 'PARAM_ANGLE_X']),
+    angleY: () => pid(['ParamAngleY', 'PARAM_ANGLE_Y']),
+    angleZ: () => pid(['ParamAngleZ', 'PARAM_ANGLE_Z']),
+    eyeX:  () => pid(['ParamEyeBallX', 'PARAM_EYE_BALL_X']),
+    eyeY:  () => pid(['ParamEyeBallY', 'PARAM_EYE_BALL_Y']),
+    bodyX: () => pid(['ParamBodyAngleX', 'PARAM_BODY_ANGLE_X']),
+    bodyY: () => pid(['ParamBodyAngleY', 'PARAM_BODY_ANGLE_Y']),
+    form:  () => pid(['ParamMouthForm', 'PARAM_MOUTH_FORM']),
+    open:  () => pid(['ParamMouthOpenY', 'PARAM_MOUTH_OPEN_Y']),
+  };
+
+  /* ── 参数别名：老动作/老配置引用的参数名在新模型里可能改了编号 ────
+     v6 模型把后发切成 9 缕、刘海切成 3 段，参数从 ParamHairFront2C1 变成
+     ParamHairFront10..12C1。86 个已做好的动作不能因为改名全变哑炮，
+     这里做一次"同后缀、就近编号"的别名解析。 */
+  let paramAlias = null;
+  function resolveParamId(id) {
+    if (!model || !model.parameters || !model.parameters.ids) return id;
+    const ids = model.parameters.ids;
+    if (!paramAlias) paramAlias = {};
+    if (Object.prototype.hasOwnProperty.call(paramAlias, id)) return paramAlias[id];
+    let out = id;
+    if (ids.indexOf(id) < 0) {
+      const m = /^(ParamHair(?:Front|Back))(\d+)([LCR]\d|Y)$/.exec(id);
+      if (m) {
+        let best = null, bestN = -1;
+        for (const cand of ids) {
+          const mm = new RegExp('^' + m[1] + '(\\d+)' + m[3] + '$').exec(cand);
+          if (mm && Number(mm[1]) > bestN) { best = cand; bestN = Number(mm[1]); }
+        }
+        if (best) out = best;
+      }
+    }
+    paramAlias[id] = out;
+    return out;
+  }
+
+  function setParam(fn, v) { const i = fn(); if (i >= 0) model.parameters.values[i] = clampToDef(i, v); }
+  /* 按真实参数 ID 写值：心境/表情/视线层压在 motion 之后，遵守 ownership。 */
+  function setParamById(id0, v) {
+    if (!model || !model.parameters || !model.parameters.ids) return;
+    const id = resolveParamId(id0);
+    const i = model.parameters.ids.indexOf(id);
+    if (i >= 0) model.parameters.values[i] = clampToDef(i, v);
+  }
+  function getParamById(id0) {
+    if (!model || !model.parameters || !model.parameters.ids) return 0;
+    const id = resolveParamId(id0);
+    const i = model.parameters.ids.indexOf(id);
+    return i >= 0 ? model.parameters.values[i] : 0;
+  }
+  /* ── 参数夹紧 ─────────────────────────────────────────────────────
+     Cubism Core 不会替我们夹：写 12 进去就是 12，变形器按 12 倍幅度走。
+     上一版口型/头发/身体被拉到爆就是这里缺了一道闸。
+     除了模型声明的 min/max，再叠一层"安全带宽"：PSD2Live 自动绑骨对
+     手臂、头发这类链式部件的容差比参数范围小得多，超出就脱臼。 */
+  const SAFE_BAND = {
+    ParamArmLSwing: [-0.2, 0.2], ParamArmRSwing: [-0.2, 0.2],
+    ParamBustX: [-0.6, 0.6], ParamBustY: [-0.6, 0.6],
+    ParamProportion: [-1, 1], ParamBodyLean: [-1, 1],
+  };
+  function clampToDef(i, v) {
+    const p = model.parameters;
+    let lo = -1e9, hi = 1e9;
+    if (p.minimumValues && Number.isFinite(p.minimumValues[i])) lo = p.minimumValues[i];
+    if (p.maximumValues && Number.isFinite(p.maximumValues[i])) hi = p.maximumValues[i];
+    const id = p.ids[i];
+    const band = id && SAFE_BAND[id];
+    if (band) { lo = Math.max(lo, band[0]); hi = Math.min(hi, band[1]); }
+    const n = Number(v);
+    if (!Number.isFinite(n)) return lo > -1e9 ? lo : 0;
+    return n < lo ? lo : (n > hi ? hi : n);
+  }
+
+  /* ── 每帧基线：叠加层必须"基线 + 增量"，不能"当前值 + 增量" ─────
+     以前微动作层写的是 getParamById(id) + delta，而动作层并不会每帧重写
+     这些参数 —— 等于每帧积分一次噪声，几百毫秒就顶到限幅，然后整段抖。
+     现在 tick 里 model.update 之后拍一次基线，叠加层一律基于基线算。 */
+  let paramBase = null;
+  let frameDelta = Object.create(null);   // 本帧已叠加的增量（同参数多次叠加要累加）
+  function snapshotParamBase() {
+    if (!model || !model.parameters) return;
+    const v = model.parameters.values;
+    if (!paramBase || paramBase.length !== v.length) paramBase = new Float32Array(v.length);
+    paramBase.set(v);
+    frameDelta = Object.create(null);
+  }
+  function baseOf(id0) {
+    if (!model || !model.parameters || !paramBase) return getParamById(id0);
+    const id = resolveParamId(id0);
+    const i = model.parameters.ids.indexOf(id);
+    return i >= 0 && i < paramBase.length ? paramBase[i] : getParamById(id);
+  }
+  /* 叠加写入：写的是「基线 + 本帧累计增量」。
+     不能直接写 基线+本次增量 —— 那样后写的层（微动作）会把先写的层
+     （视线带头）整段覆盖掉，表现就是"眼睛动了、头纹丝不动"。 */
+  function addParamById(id0, delta) {
+    if (!model || !model.parameters || !model.parameters.ids) return;
+    const id = resolveParamId(id0);
+    const i = model.parameters.ids.indexOf(id);
+    if (i < 0) return;
+    frameDelta[id] = (frameDelta[id] || 0) + delta;
+    model.parameters.values[i] = clampToDef(i, baseOf(id) + frameDelta[id]);
+  }
+  const nnum = (v, d) => { const n = Number(v); return Number.isFinite(n) ? n : (d || 0); };
+  const clampN = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+
+  /* 把动作按文件名/分组归类：分组名与 Name 都保留，供精确触发。 */
+  function classifyMotions(items) {
+    motions = [];
+    for (const it of items || []) {
+      /* 老动作里引用的参数名先对齐到新模型（逐缕发丝改了编号），
+         否则整条曲线会被框架静默丢弃 —— 看起来就是"动作没反应"。 */
+      const raw = it.data || it;
+      let json = raw;
+      if (raw && raw.Curves) {
+        json = Object.assign({}, raw, {
+          Curves: raw.Curves.map((c) => (c.Target === 'Parameter' && c.Id
+            ? Object.assign({}, c, { Id: resolveParamId(c.Id) }) : c)),
+        });
+      }
+      let anim = null;
+      try { anim = window.LIVE2DCUBISMFRAMEWORK.Animation.fromMotion3Json(json); }
+      catch (e) { continue; }
+      if (!anim) continue;
+      motions.push({
+        anim, file: String(it.name || ''), name: String(it.motionName || ''),
+        group: String(it.group || ''), fadeIn: nnum(it.fadeIn, 0.30),
+        fadeOut: nnum(it.fadeOut, 0.42), duration: anim.duration || 2,
+      });
+    }
+  }
+  function motionNamed(want) {
+    if (!want) return [];
+    /* 交互配置里写的是短名（wave / pat_head / gaze_curious），
+       而 model3.json 里登记的是带前缀的文件名（orb_wave）。
+       以前这里只做全等比较 —— 配置里的每一个动作名都查不到，全都落到
+       "随机挑一个"的兜底分支，于是"点了有反应但动的是别的动作"。 */
+    const name = String(want).replace(/\.motion3\.json$/, '');
+    return motions.filter((m) => {
+      const n = String(m.name || '');
+      const f = String(m.file || '');
+      return n === name || f === name || f === name + '.motion3.json'
+        || n === 'orb_' + name
+        || f === 'orb_' + name + '.motion3.json'
+        || f.endsWith('/' + name + '.motion3.json');
+    });
+  }
+  function pickMotion(kind, exactName) {
+    if (!motions.length) return null;
+    let hit = motionNamed(exactName);
+    /* 配置里的语义名优先（OrbGesture / OrbInteraction 分组），再退回旧文件名规则。 */
+    if (!hit.length && interactionCfg && interactionCfg.motionMap && interactionCfg.motionMap[kind]) {
+      for (const want of interactionCfg.motionMap[kind]) {
+        hit = motionNamed(want);
+        if (hit.length) break;
+      }
+    }
+    if (!hit.length) {
+      const rules = {
+        greet: /login|hello|greet|main_1/i, touch: /touch/i, nod: /nod|main_2/i,
+        think: /think|main_3/i, shy: /shy|effect/i, sleep: /sleep|home/i, idle: /idle/i,
+      };
+      const re = rules[kind];
+      hit = re ? motions.filter((m) => re.test(m.file) || re.test(m.name)) : [];
+    }
+    if (!hit.length) hit = motions;
+    return hit[Math.floor(Math.random() * hit.length)] || null;
+  }
+  function playMotion(kind, thenIdle, opts) {
+    if (!model || !model.animator || busy) return false;
+    const o = opts || {};
+    const m = pickMotion(kind, o.name);
+    if (!m) return false;
+    try {
+      const layer = model.animator.getLayer(animLayer);
+      /* 关键：不能先 stop()。框架的 crossfade 只在 _animation 非空时才走
+         （它会记下 goalAnimation 做插值）；stop() 把 _animation 清掉，
+         于是每次都硬切 —— 这就是"动作衔接极不流畅"的直接原因。 */
+      const same = activeMotionName && (activeMotionName === (m.name || m.file));
+      if (same && !o.force) return false;   // 同一个动作不重复重启，避免抽搐式重播
+      layer.play(m.anim, o.fade == null ? m.fadeIn : o.fade);
+      activeMotionName = m.name || m.file;
+      if (thenIdle !== false) {
+        clearTimeout(motionTimer);
+        /* 动作收尾不再"到点立刻撤"：动画曲线结束后留一段驻留，再用更长的
+           crossfade 回 idle。之前 0.42s 淡出 + 曲线刚结束就切，观感就是
+           "形变完啪地弹回原样、没有过渡"。 */
+        const hold = nnum(o.holdMs, 220);
+        const fo = Math.max(0.75, o.fadeOut == null ? m.fadeOut : o.fadeOut);
+        motionTimer = setTimeout(() => playIdle(fo),
+          Math.max(1, m.duration) * 1000 + hold);
+      }
+      return true;
+    } catch (e) { return false; }
+  }
+  function playIdle(fade) {
+    if (!model || busy) return;
+    const m = pickMotion('idle');
+    try {
+      const layer = model.animator.getLayer(animLayer);
+      /* 回 idle 同样走 crossfade（别 stop），否则动作收尾会"啪"地跳回站姿。 */
+      if (m) layer.play(m.anim, fade == null ? 0.45 : fade);
+      activeMotionName = m ? (m.name || m.file) : '';
+    } catch (e) {}
+  }
+  function isNonIdleMotion() {
+    if (!activeMotionName) return false;
+    return !/idle|model\.idle/i.test(activeMotionName);
+  }
+
+  /* 无动作的模型（如 hailunna）：交互用参数反馈 —— 转头、张嘴、点头。 */
+  let feedback = 0, feedbackKind = '';
+  /* 文本驱动口型：Agent 回复文本生成的逐字开合序列。由 onCharacterExpression
+     的 lip 字段驱动，不依赖音频。帧末写 ParamMouthOpenY（lipSync 拥有该参数时
+     覆盖心境层），序列放完自动归零。 */
+  let lipSeq = null;      // { beats:[{o,ms}], i, beatStart, startedAt }
+  function startLip(lip) {
+    if (!lip || !Array.isArray(lip.beats) || !lip.beats.length) return false;
+    lipSeq = { beats: lip.beats, i: 0, beatStart: performance.now(), startedAt: performance.now() };
+    return true;
+  }
+  function stopLip() { lipSeq = null; }
+  function lipValue(now) {
+    if (!lipSeq) return null;
+    const b = lipSeq.beats[lipSeq.i];
+    if (!b) { lipSeq = null; return null; }
+    if (now - lipSeq.beatStart >= b.ms) {
+      lipSeq.i++; lipSeq.beatStart = now;
+      if (lipSeq.i >= lipSeq.beats.length) { lipSeq = null; return null; }
+      return lipValue(now);
+    }
+    return b.o;
+  }
+  function paramFeedback(kind, opts) {
+    const o = opts || {};
+    /* 精灵表档：按帧表逐帧播一个动作，播完回静态待机帧。
+       opts.name 是部位/连戳配置指定的动作，和 Q 版一样优先采用。 */
+    if (spriteMode) {
+      const played = spritePlay(o.name || kind);
+      if (played) return;
+      const pool = (spriteAtlas && spriteAtlas.idlePool) || [];
+      if (pool.length) { spritePlay(pool[Math.floor(Math.random() * pool.length)]); }
+      return;
+    }
+    /* anim 档：切到对应动作，按自身时长播完回静态待机帧。 */
+    if (animMode) {
+      const played = animPlay(kind);
+      if (played) return;
+      /* 没有该表情就播空闲池里随机一张，别让点击毫无反应。 */
+      if (animIdlePool.length) {
+        const pick = animIdlePool[Math.floor(Math.random() * animIdlePool.length)];
+        if (animPlay(pick)) return;
+      }
+      return;
+    }
+    const played = motions.length && playMotion(kind, true, o);
+    /* 表情即使动作被 busy 挡掉也要给：用户点到了就该有神态反馈。 */
+    if (o.expression) setExpression(o.expression, o.hold);
+    if (played) return;
+    feedback = 1; feedbackKind = kind;
+  }
+
+  /* ── 表情混音：多个 exp3 按权重叠加，带渐入/定时回落，不硬切 ── */
+  function setExpression(blend, holdMs) {
+    /* 桥接层偶尔送来的不是数组（例如对象/字符串，带 length 但没有 slice.map）。
+       以前这里会在每帧回调里抛异常，直接打断 tick → 桌宠闪烁/卡住。 */
+    if (!OI || !expressionDefs || !Array.isArray(blend) || !blend.length) return;
+    expressionBlend = blend.slice(0, 3).map((x) => [expressionIdToKey(x[0]), nnum(x[1])]);
+    clearTimeout(expressionHoldTimer);
+    expressionHoldTimer = setTimeout(() => { expressionBlend = []; },
+      Math.max(400, nnum(holdMs, 2400)));
+  }
+  function expressionIdToKey(id) {
+    const e = interactionCfg && interactionCfg.expressions;
+    return (e && e[id]) || id;
+  }
+
+  /* ── 三层表演决策：只在输入状态变化时重算，避免每帧构造对象 ── */
+  function refreshPerformance() {
+    if (!OI || !interactionCfg) return;
+    try {
+      perfState = OI.compose({
+        config: interactionCfg, affect: affectSnapshot || { mood: '平稳', dims: {}, fast: {}, baseline: {} },
+        persona: personaId, context: contextState,
+      });
+    } catch (e) { perfState = null; }
+  }
+  function initImprov() {
+    if (!OIM || !interactionCfg || !interactionCfg.improv) { improv = null; return; }
+    try {
+      improv = OIM.createAutonomy(interactionCfg.improv);
+      improv.defer(6000);   // 刚打开桌宠先安静 6 秒，不要一上来就自己演
+    } catch (e) { improv = null; }
+  }
+
+  /* ── 即兴动作：现场合成 motion3 交给同一个动画层，淡入淡出与手工动作一致 ── */
+  function playImprov(recipe, now) {
+    if (!OIM || !model || !model.animator || busy || !interactionCfg) return false;
+    const cfg = interactionCfg.improv || {};
+    let out = null;
+    try {
+      out = OIM.synthesize({
+        recipe, config: cfg, persona: personaId,
+        energy: nnum(affectSnapshot && affectSnapshot.dims && affectSnapshot.dims.energy, 0.5),
+        intensity: nnum(perfState && perfState.intensity, 1),
+        seed: nnum(cfg.seed, 1) + (improvCount * 7919), serial: improvCount++,
+      });
+    } catch (e) { return false; }
+    if (!out || !out.motion3 || !out.motion3.Curves.length) return false;
+    let anim = null;
+    try { anim = window.LIVE2DCUBISMFRAMEWORK.Animation.fromMotion3Json(out.motion3); }
+    catch (e) { return false; }
+    if (!anim) return false;
+    try {
+      const layer = model.animator.getLayer(animLayer);
+      /* 即兴动作同样走 crossfade：以前 stop() + play() 是硬切，接在待机后面
+         会"抽"一下，观感就是不流畅。 */
+      layer.play(anim, 0.45);
+      activeMotionName = out.name;
+      clearTimeout(motionTimer);
+      motionTimer = setTimeout(() => playIdle(0.55), Math.max(1, out.duration) * 1000);
+      lastImprovInfo = { recipe, name: out.name, duration: out.duration, curves: out.curves, at: now };
+      return true;
+    } catch (e) { return false; }
+  }
+
+  /* 自主行为：空闲时每隔一段时间问一次"现在想做什么"，由驱力 + 效用决定。
+     quiet（用户关了主动）/ busy（正在说话）是硬闸；深夜与沉默不拦，只是幅度更小。 */
+  function maybeImprovise(now) {
+    /* Q 版动图没有 Cubism 参数层，自主即兴对它关闭；精灵表同理。 */
+    if (!improv || !perfState || !interactionCfg || animMode || spriteMode) return;
+    if (busy || !affectSnapshot || isNonIdleMotion()) return;
+    if (now - lastUserTouchAt < 3500) return;          // 刚被戳过，先让人看反应
+    if (document.visibilityState === 'hidden') return;
+    const delay = (contextState.delayMs && now - nnum(contextState.lastSpeechAt) < 9000)
+      ? contextState.delayMs : 0;
+    let dec = null;
+    try {
+      dec = improv.evaluate({
+        dims: (affectSnapshot && affectSnapshot.dims) || {},
+        fast: (affectSnapshot && affectSnapshot.fast) || {},
+        persona: personaId,
+        tags: (perfState && perfState.tags) || [],
+        mood: (affectSnapshot && affectSnapshot.mood) || '',
+        intensity: nnum(perfState && perfState.intensity, 1),
+        energy: nnum(affectSnapshot && affectSnapshot.dims && affectSnapshot.dims.energy, 0.5),
+        now, delayMs: delay,
+      });
+    } catch (e) { dec = null; }
+    if (!dec) return;
+    let played = false;
+    if (dec.kind === 'clip' && dec.motion) {
+      played = playMotion('idle', true, { name: dec.motion, fade: 0.4, fadeOut: 0.5 });
+    } else if (dec.kind === 'improv' && dec.recipe) {
+      played = playImprov(dec.recipe, now);
+    }
+    if (played) improv.notePlayed(dec.id, now);
+  }
+
+  /* 心境快照来自主进程 IPC（affectState 九维 + 快变量 + 五档 + 人格基线）。 */
+  function onAffectSnapshot(s) {
+    if (!s || !s.dims) return;
+    affectSnapshot = s;
+    personaId = String(s.personaId || personaId);
+    contextState.userFeeling = s.userFeeling || null;
+    contextState.fatigueStage = (s.fatigue && s.fatigue.stage) || '';
+    contextState.proactivityMode = String(s.proactivityMode || contextState.proactivityMode);
+    contextState.hour = new Date().getHours();
+    contextState.now = Date.now();
+    refreshPerformance();
+  }
+
+  /* ---------- anim 档：Q 版动图（<img>） ----------
+     资源经同源 /pack/<id>/ 下发（和 Live2D 同一条静态服务），页面用 <img> 显示。
+     WebP 动图浏览器原生循环，一张 = 一个动作；交互时切到对应动图，播完回静态。
+     窗口/命中/拖动/右键全部复用下面那套，只有"画面怎么来"不同。 */
+  function animUrl(id, rel) {
+    const clean = String(rel || '').replace(/^\/+/, '');
+    return '/pack/' + encodeURIComponent(id) + '/' + clean;
+  }
+  function animBackToIdle() {
+    if (!animImg) return;
+    animTimer = null;
+    animImg.src = animBase;
+  }
+  /* 播一个动作：默认按该动作自身时长播完回静态待机帧（等同 Live2D 的
+     motion 播一遍）；holdMs 显式给 0 表示停在动作帧上不回退（调试/冒烟用）。 */
+  function animPlay(kind, holdMs) {
+    if (!animImg || !motionAllowed()) return false;
+    const src = animExpr[kind];
+    if (!src) return false;
+    if (animTimer) { clearTimeout(animTimer); animTimer = null; }
+    animImg.src = src;
+    const hold = (holdMs === 0) ? 0 : (holdMs > 0 ? holdMs : (animDurations[kind] || 1600));
+    if (hold > 0) animTimer = setTimeout(animBackToIdle, hold);
+    return true;
+  }
+  async function loadAnimPack(cfg) {
+    const id = cfg.packId;
+    animMode = true;
+    /* Q 版动图按统一规范装进舞台（contain），不拉伸、不超大。 */
+    animFit = 'contain';
+    useStageSize.apply(null, qStageSize());
+    animBase = cfg.base ? animUrl(id, cfg.base) : '';
+    animExpr = {};
+    for (const [k, v] of Object.entries(cfg.expressions || {})) {
+      if (v) animExpr[k] = animUrl(id, v);
+    }
+    animIdlePool = Array.isArray(cfg.idlePool) ? cfg.idlePool : [];
+    animDurations = (cfg && cfg.durations) || {};
+    const first = animBase || Object.values(animExpr)[0];
+    if (!first) { fail('动图资源不全', '包内缺少静态图与动图'); return; }
+
+    animImg = document.createElement('img');
+    animImg.src = first;
+    animImg.style.cssText = 'position:absolute;display:block;left:50%;top:50%;'
+      + 'transform:translate(-50%,-50%);pointer-events:none;'
+      + 'max-width:100%;max-height:100%;width:auto;height:auto;';
+    animImg.addEventListener('load', () => fitAnim());
+    animImg.addEventListener('error', () => fail('动图加载失败', first));
+    stage.appendChild(animImg);
+    body.classList.add('ready');
+    body.classList.remove('error');
+    if (window.orb && window.orb.petReady) window.orb.petReady(true);
+    playBootGreet();
+  }
+  /* 图片显示框（舞台内坐标）：与 CSS 显示规则严格对应，命中框不能比画面大。 */
+  function animBounds() {
+    if (!animImg || !animImg.naturalWidth) return null;
+    const scale = animFit === 'contain'
+      ? Math.min(stageW / animImg.naturalWidth, stageH / animImg.naturalHeight)
+      : stageH / animImg.naturalHeight;
+    const w = animImg.naturalWidth * scale, h = animImg.naturalHeight * scale;
+    return { x: (stageW - w) / 2, y: (stageH - h) / 2, width: w, height: h };
+  }
+  /* 从透明底图片读 alpha，降采样成轮廓掩膜：透明发丝/裙摆缝隙不误触，
+     点在角色可见像素上才接管鼠标，语义与 Live2D mask.getBounds 一致。 */
+  function buildAnimMask(img, src) {
+    if (!img || !img.naturalWidth) return null;
+    const maxSide = 256;
+    const down = Math.min(1, maxSide / Math.max(img.naturalWidth, img.naturalHeight));
+    const w = Math.max(1, Math.round(img.naturalWidth * down));
+    const h = Math.max(1, Math.round(img.naturalHeight * down));
+    const cv = document.createElement('canvas');
+    cv.width = w; cv.height = h;
+    const ctx = cv.getContext('2d', { willReadFrequently: true });
+    if (!ctx) return null;
+    try {
+      ctx.clearRect(0, 0, w, h);
+      ctx.drawImage(img, 0, 0, w, h);
+      const px = ctx.getImageData(0, 0, w, h).data;
+      const data = new Uint8Array(w * h);
+      for (let i = 0, j = 3; i < data.length; i++, j += 4) data[i] = px[j] >= 32 ? 1 : 0;
+      return { src, w, h, data };
+    } catch (e) { return null; }
+  }
+  function ensureAnimMask(img) {
+    const key = img.currentSrc || img.src;
+    if (animMask && animMask.src === key) return;
+    if (animMaskCache.has(key)) { animMask = animMaskCache.get(key); return; }
+    const mask = buildAnimMask(img, key);
+    if (mask) { animMaskCache.set(key, mask); animMask = mask; }
+  }
+  /* lx/ly 是舞台内坐标；b 是图片显示框。掩膜失灵时退回外接矩形，绝不锁死。 */
+  function animPixelHit(b, lx, ly, pad) {
+    if (!animMask || !animMask.data) return true;
+    const relX = (lx - b.x) / b.width, relY = (ly - b.y) / b.height;
+    const padX = pad / b.width, padY = pad / b.height;
+    if (relX < -padX || relX > 1 + padX || relY < -padY || relY > 1 + padY) return false;
+    const mx = Math.round(Math.min(animMask.w - 1, Math.max(0, relX * animMask.w)));
+    const my = Math.round(Math.min(animMask.h - 1, Math.max(0, relY * animMask.h)));
+    const rx = Math.max(1, Math.round(padX * animMask.w));
+    const ry = Math.max(1, Math.round(padY * animMask.h));
+    for (let y = Math.max(0, my - ry); y <= Math.min(animMask.h - 1, my + ry); y++) {
+      for (let x = Math.max(0, mx - rx); x <= Math.min(animMask.w - 1, mx + rx); x++) {
+        if (animMask.data[y * animMask.w + x]) return true;
+      }
+    }
+    return false;
+  }
+  function fitAnim() {
+    ensureAnimMask(animImg);   // 图片尺寸/内容变了，重建 alpha 轮廓
+    refreshInteractive();
+  }
+
+  /* ---------- 精灵表档：Canvas 按帧表逐帧绘制 ----------
+     资源走与 Live2D / anim 相同的同源 /pack/<id>/，只是 renderer=sprite。
+     舞台高度由主进程给（屏宽 1/3），宽度按 cell 宽高比推算，绝不压缩身体。 */
+  const SPRITE_ASPECT = 452 / 640;   // cell 宽/高，等比缩放基准
+  const SPRITE_PACK = 'orb-sprite';  // 与主进程 SPRITE_PACK_ID 一致
+  const SPRITE_ATLAS_DIR = 'atlas';  // 图集/帧表/掩膜都在这个目录下
+  /* 精灵表只有 7 个动作，Q 版语义里还有 awake/down/idle 这些名字。
+     在这里对齐到同一套触发语义，两条渲染线的交互行为才一致。 */
+  const SPRITE_ALIAS = {
+    awake: 'greet', curious: 'think', happy: 'done', tired: 'sleep',
+    down: 'sleep', idle: 'nod', touch: 'greet',
+  };
+  function spriteActionName(kind) {
+    const k = String(kind || '');
+    return SPRITE_ALIAS[k] || k;
+  }
+  function spriteUrl(rel) {
+    return '/pack/' + SPRITE_PACK + '/' + String(rel).replace(/^\/+/, '');
+  }
+  function loadImg(url) {
+    return new Promise((resolve, reject) => {
+      const im = new Image();
+      im.onload = () => resolve(im);
+      im.onerror = () => reject(new Error('图片加载失败: ' + url));
+      im.src = url;
+    });
+  }
+  /** 精灵表显示框 = 整个舞台（Canvas 铺满，图集格子按 contain 居中绘制）。 */
+  function spriteBounds() {
+    return { x: 0, y: 0, width: stageW, height: stageH };
+  }
+  /** 把一帧（或静态帧）画到 Canvas：cell 等比 contain 居中，透明区不填色。
+   *  insets：图集 cell 之间没有 gutter，双线性缩放采样会碰到相邻格子，
+   *  把上一帧/下一帧的边缘颜色带进来 → 动画出现重影。源矩形四周各内缩 1px
+   *  （人物离左右边 70px、只在上下贴边，缩 1px 不损主体），采样就不越界。
+   *
+   *  高分屏（Windows 125%/150% 缩放）关键：canvas 内部分辨率必须是 CSS 尺寸 × DPR，
+   *  否则浏览器会把这张低分辨率位图整体放大 1.5~2 倍显示，双线性插值让每根发丝、
+   *  每条裙褶都多出一层半透明描边 —— 用户看到的就是"重影/双层人"。这里把绘制坐标
+   *  整体乘 DPR，并用 setTransform 让所有绘制都落在物理像素上，画面 1:1 清晰。
+   *  静态 idle 走同一路径，待机↔动作切换不会因清晰度不同而"跳一下"。 */
+  function spriteDrawCell(img, sx, sy, sw, sh, insets) {
+    if (!spriteCtx || !img) return;
+    const dpr = spriteCanv.__dpr || 1;
+    const cssW = spriteCanv.__cssW || spriteCanv.width;
+    const cssH = spriteCanv.__cssH || spriteCanv.height;
+    const cw = cssW * dpr, ch = cssH * dpr;   // 物理像素画布尺寸
+    spriteCtx.setTransform(1, 0, 0, 1, 0, 0);
+    spriteCtx.clearRect(0, 0, spriteCanv.width, spriteCanv.height);
+    const pad = insets ? 1 : 0;
+    const ix = sx + pad, iy = sy + pad;
+    const iw = Math.max(1, sw - pad * 2), ih = Math.max(1, sh - pad * 2);
+    const scale = Math.min(cw / (iw || cw), ch / (ih || ch));
+    /* 单帧用 floor 取整，避免半像素落在 CSS 像素边界上抖动；contain 居中同样取整。 */
+    const w = Math.floor((iw || cw) * scale), h = Math.floor((ih || ch) * scale);
+    const dx = Math.floor((cw - w) / 2), dy = Math.floor((ch - h) / 2);
+    spriteCtx.drawImage(img, ix, iy, iw, ih, dx, dy, w, h);
+  }
+  /** 静态待机帧：整图 contain 居中。 */
+  function spriteDrawIdle() {
+    if (!spriteIdle) return;
+    spriteDrawCell(spriteIdle, 0, 0, spriteIdle.naturalWidth, spriteIdle.naturalHeight);
+  }
+  /** 播一个动作：按帧表原速逐帧推进，播完回静态待机帧。
+   *  与 Q 版 GIF 对齐（2026-12-03）：
+   *   - 每帧 ms 用帧表原值，不用 Q 版更短的 durations 压缩/截断，动作完整播完。
+   *   - GIF 原生循环 → 精灵表在 hold 时长内循环帧表，整周期收尾不留半截。
+   *   - 默认 hold = 帧表播一遍的真实时长；到点立即回静态，不再拖 200ms 尾巴。
+   *   - holdMs=0 表示停在末帧不回退（冒烟用），与 animPlay 同语义。 */
+  function spritePlay(kind, holdMs) {
+    if (!spriteMode || !spriteAtlas || !motionAllowed()) return false;
+    kind = spriteActionName(kind);
+    const act = spriteAtlas.actions[kind];
+    if (!act || !act.frames.length) return false;
+    if (spriteTimer) { clearTimeout(spriteTimer); spriteTimer = null; }
+    spriteKind = kind; spriteIdx = 0;
+    const frameMs = (f) => Math.max(16, f.ms || 67);
+    const totalMs = act.frames.reduce((s, f) => s + frameMs(f), 0);
+    const hold = (holdMs === 0) ? 0 : (holdMs > 0 ? holdMs : totalMs);
+    /* 循环整周期：hold 覆盖几遍就播几遍，绝不切在半截帧上。 */
+    const loops = hold > 0 ? Math.max(1, Math.ceil(hold / totalMs)) : 1;
+    let doneLoops = 0;
+    const step = () => {
+      const f = act.frames[spriteIdx];
+      const sheet = spriteSheets.get(act.sheets[f.sheet]);
+      if (!sheet) { spriteDrawIdle(); return; }
+      const cw = spriteAtlas.cell.w, ch = spriteAtlas.cell.h;
+      const g = spriteAtlas.gutter || 0;
+      const stepW = cw + g * 2, stepH = ch + g * 2;
+      /* 按 gutter 跳过隔离带取本格：有损 WebP 的邻格渗色落在透明带里，
+         取到的 cell 边缘干净，动画无重影。 */
+      spriteDrawCell(sheet, f.col * stepW + g, f.row * stepH + g, cw, ch, false);
+      spriteIdx++;
+      if (spriteIdx >= act.frames.length) {
+        spriteIdx = 0;
+        doneLoops++;
+        if (doneLoops >= loops) {
+          spriteTimer = null;
+          if (hold > 0) { spriteDrawIdle(); spriteKind = ''; }
+          return;
+        }
+      }
+      spriteTimer = setTimeout(step, frameMs(act.frames[spriteIdx]));
+    };
+    step();
+    return true;
+  }
+  /** 并集掩膜命中：任一帧可见过的像素都算命中，避免播动作时命中框跳动。 */
+  function spritePixelHit(lx, ly, pad) {
+    if (!spriteMask || !spriteMask.data) return true;   // 掩膜没就绪 → 退回矩形，不锁死
+    const b = spriteBounds();
+    const relX = (lx - b.x) / b.width, relY = (ly - b.y) / b.height;
+    const padX = (pad || 0) / b.width, padY = (pad || 0) / b.height;
+    if (relX < -padX || relX > 1 + padX || relY < -padY || relY > 1 + padY) return false;
+    const mx = Math.round(Math.min(spriteMask.w - 1, Math.max(0, relX * spriteMask.w)));
+    const my = Math.round(Math.min(spriteMask.h - 1, Math.max(0, relY * spriteMask.h)));
+    const rx = Math.max(1, Math.round(padX * spriteMask.w));
+    const ry = Math.max(1, Math.round(padY * spriteMask.h));
+    for (let y = Math.max(0, my - ry); y <= Math.min(spriteMask.h - 1, my + ry); y++) {
+      for (let x = Math.max(0, mx - rx); x <= Math.min(spriteMask.w - 1, mx + rx); x++) {
+        if (spriteMask.data[y * spriteMask.w + x]) return true;
+      }
+    }
+    return false;
+  }
+  async function loadSpritePack(cfg) {
+    spriteMode = true;
+    const h = Math.max(360, Math.round(cfg.stageH || 640));
+    const w = Math.round(h * SPRITE_ASPECT);
+    useStageSize(w, h);
+    /* Canvas 内部分辨率 = CSS 尺寸 × DPR（与 Live2D 档 resolution:dpr 同等清晰度）。
+       CSS 尺寸交给样式 100%，位图按物理像素分配，高分屏下不再被浏览器放大插值。 */
+    spriteCanv = document.createElement('canvas');
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    spriteCanv.__dpr = dpr;
+    spriteCanv.__cssW = w;
+    spriteCanv.__cssH = h;
+    spriteCanv.width = Math.round(w * dpr);
+    spriteCanv.height = Math.round(h * dpr);
+    spriteCanv.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;pointer-events:none;';
+    spriteCtx = spriteCanv.getContext('2d');
+    if (!spriteCtx) { fail('精灵表渲染不可用', '浏览器不支持 Canvas 2D'); return; }
+    /* 缩小采样用高质量（素材 452×640 缩到屏宽 1/3 必定缩），边缘更干净。 */
+    spriteCtx.imageSmoothingEnabled = true;
+    spriteCtx.imageSmoothingQuality = 'high';
+    stage.appendChild(spriteCanv);
+
+    try {
+      const res = await fetch(spriteUrl(cfg.atlas || 'atlas/atlas.json'));
+      if (!res.ok) throw new Error('帧表 HTTP ' + res.status);
+      spriteAtlas = await res.json();
+      /* 并行加载静态帧 + 所有图集 + 掩膜，全部同源。 */
+      const sheetNames = [...new Set(Object.values(spriteAtlas.actions).flatMap(a => a.sheets))];
+      const [idle, mask, ...sheets] = await Promise.all([
+        loadImg(spriteUrl(cfg.idle || spriteAtlas.idle || 'static/pet_idle.png')),
+        loadImg(spriteUrl(SPRITE_ATLAS_DIR + '/' + (spriteAtlas.mask || 'mask.png'))),
+        ...sheetNames.map(n => loadImg(spriteUrl(SPRITE_ATLAS_DIR + '/' + n))),
+      ]);
+      spriteIdle = idle;
+      sheetNames.forEach((n, i) => spriteSheets.set(n, sheets[i]));
+      /* 掩膜是灰度 PNG（白=可见），降采样读 alpha 通道。 */
+      const mc = document.createElement('canvas');
+      mc.width = mask.naturalWidth; mc.height = mask.naturalHeight;
+      const mctx = mc.getContext('2d', { willReadFrequently: true });
+      mctx.drawImage(mask, 0, 0);
+      const px = mctx.getImageData(0, 0, mc.width, mc.height).data;
+      const data = new Uint8Array(mc.width * mc.height);
+      for (let i = 0, j = 0; i < data.length; i++, j += 4) data[i] = px[j] >= 128 ? 1 : 0;
+      spriteMask = { w: mc.width, h: mc.height, data };
+    } catch (e) {
+      fail('精灵表资源加载失败', (e && e.message) || String(e));
+      return;
+    }
+    spriteDrawIdle();
+    body.classList.add('ready');
+    body.classList.remove('error');
+    if (window.orb && window.orb.petReady) window.orb.petReady(true);
+    playBootGreet();
+  }
+
+  /* 载入模型：走同源 /pack/<id>/，model3.json 里的相对引用自动解析到同目录。 */
+  async function loadPack(cfg) {
+    const id = cfg && cfg.packId;
+    const base = (cfg && cfg.base) || '';     // 空串合法：模型平铺在包根
+    const modelJson = cfg && cfg.model;       // e.g. "hailunna_4.model3.json"
+    if (!id || !modelJson) { fail('角色包信息不全', '请用最新版 ORB 重装这个 Live2D 包'); return; }
+    const basePath = base.replace(/^\/+/, '').replace(/\/+$/, '');
+    modelBase = '/pack/' + id + '/' + (basePath ? basePath + '/' : '');
+    const url = modelBase + modelJson;
+    try {
+      hintMsg.textContent = '读取模型描述…';
+      const resp = await fetch(url, { cache: 'no-store' });
+      if (!resp.ok) throw new Error('model3.json HTTP ' + resp.status);
+      const data = await resp.json();
+      const fr = data.FileReferences || {};
+      if (!fr.Moc) throw new Error('模型缺少 FileReferences.Moc');
+      /* 读取绘制件名表：PSD2Live 生成的闭眼替代网格有时不会被 EyeOpen 正确驱动，
+         需要在帧末按眼开度显式切显隐。读不到就完全不影响旧模型。 */
+      drawableNames = null;
+      try {
+        const mocFile = typeof fr.Moc === 'string' ? fr.Moc : (fr.Moc.File || '');
+        const cj = await fetch(modelBase + String(mocFile).replace(/\.moc3$/i, '.cdi3.json'), { cache: 'no-store' });
+        if (cj.ok) {
+          const cd = await cj.json();
+          drawableNames = (cd.Drawables || []).map(d => String(d.Name || ''));
+        }
+      } catch (e) { drawableNames = null; }
+      refreshEyeCloseIdx();
+      /* 命中轮廓：模型自带 hitmask.png 则用它；加载失败一律退回包围盒，
+         绝不因为掩膜缺失而锁死桌面鼠标。 */
+      hitMask = null;
+      try {
+        const hr = await fetch(modelBase + 'hitmask.png', { cache: 'no-store' });
+        if (hr.ok) {
+          const bmp = await createImageBitmap(await hr.blob());
+          const cv = document.createElement('canvas');
+          cv.width = bmp.width; cv.height = bmp.height;
+          const cx = cv.getContext('2d'); cx.drawImage(bmp, 0, 0);
+          const px = cx.getImageData(0, 0, bmp.width, bmp.height).data;
+          const data = new Uint8Array(bmp.width * bmp.height);
+          for (let i = 0; i < data.length; i++) data[i] = px[i * 4] > 100 ? 1 : 0;
+          hitMask = { w: bmp.width, h: bmp.height, data };
+          bmp.close();
+        }
+      } catch (e) { hitMask = null; }
+      hintMsg.textContent = '加载贴图与动作…';
+
+      /* 严格照官方 demo：只把动作预加进 loader，Moc/贴图/物理由 ModelBuilder
+         自己按 model3.json 的相对路径加载（它认死资源名，手动加反而重名失败）。 */
+      const loader = PIXI.loader;
+      loader.reset();
+      PIXI.utils.destroyTextureCache();
+      let mi = 0;
+      const motionFiles = [];
+      for (const [groupName, group] of Object.entries(fr.Motions || {})) {
+        for (const m of (group || [])) {
+          const key = 'motion' + (++mi);
+          /* 不指定 xhrType：PIXI v4 按 .json 扩展名自动用 JSON loader。
+             显式给 JSON 会让 Resource 的 xhr.responseType='json'，某些 Chromium
+             版本下 onload 不触发 → 所有资源停在 pending、build 回调永不来。 */
+          loader.add(key, modelBase + m.File);
+          motionFiles.push({ key, file: m.File, group: groupName,
+            motionName: m.Name || '', fadeIn: m.FadeIn, fadeOut: m.FadeOut });
+        }
+      }
+
+      /* v4 交互配置 + 原生 exp3 表情：与模型同源读取，缺文件就退回旧行为。 */
+      interactionCfg = null; expressionDefs = {};
+      try {
+        const cr = await fetch(modelBase + 'orb.interaction.json', { cache: 'no-store' });
+        if (cr.ok) interactionCfg = await cr.json();
+      } catch (e) { interactionCfg = null; }
+      initImprov();
+      for (const ex of (fr.Expressions || [])) {
+        try {
+          const er = await fetch(modelBase + ex.File, { cache: 'no-store' });
+          if (er.ok) expressionDefs[String(ex.Name)] = await er.json();
+        } catch (e) {}
+      }
+
+      const model3 = { data, url: modelBase };
+      /* buildFromModel3Json 自己会 loader.load()（官方 setModel 流程），
+         回调在构建完成时触发 —— 不要再手动 await loader.load()。 */
+      loader.on('error', (l, err) => console.log('[pet] loader error: ' + String((err && err.message) || err)));
+      loader.on('start', () => console.log('[pet] loader START'));
+      loader.on('complete', () => console.log('[pet] loader COMPLETE'));
+      loader.on('progress', (l, r) => console.log('[pet] loader progress: ' + (r && r.name) + ' ' + Math.round(l.progress) + '%'));
+      const built = await new Promise((resolve, reject) => {
+        let done = false;
+        const timer = setTimeout(() => {
+          if (done) return;
+          done = true;
+          const states = Object.keys(loader.resources)
+            .map((k) => k + '=' + (loader.resources[k].isLoaded ? 'ok' : 'pending'))
+            .join(',');
+          console.log('[pet] build timeout, resources: ' + states);
+          reject(new Error('模型构建超时 [' + states + ']'));
+        }, 10000);
+        try {
+          new window.LIVE2DCUBISMPIXI.ModelBuilder().buildFromModel3Json(loader, model3, (m) => {
+            if (done) return;
+            done = true; clearTimeout(timer);
+            resolve(m);
+          });
+        } catch (e) { if (!done) { done = true; clearTimeout(timer); reject(e); } }
+      });
+      model = built;
+      mask = built.masks;
+      /* 虹膜裁剪只在 Canvas 渲染器下才需要解掉。WebGL 下 Cubism 原生遮罩是好的，
+         强行关掉会把虹膜从"眼裂弧形"变成整片椭圆，盖住眼白出现黑洞/黄眼。 */
+
+      /* 舞台按桌面高度铺开：立绘要够大，细节（刺绣/印花/挂件图标）才有像素可显。 */      const dims = live2dStageSize();
+      useStageSize(dims[0], dims[1]);
+
+      /* 画质：按设备像素比渲染（Windows 125%/150% 缩放时画布才是物理分辨率），
+         否则 420×852 的画布被浏览器放大 1.5~2 倍，等于整幅图做了一次双线性模糊。
+         PIXI 4.8 没有 autoDensity，必须自己把 CSS 尺寸写回去。 */
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      app = new PIXI.Application(stageW, stageH, {
+        /* antialias 关掉：透明常驻窗 + MSAA 在部分 Windows 驱动上会出现整帧闪白，
+           而模型边缘全是贴图 alpha，MSAA 本来也帮不上；清晰度靠 resolution=DPR 拿。 */
+        transparent: true, backgroundColor: 0x00000000, antialias: false, resolution: dpr,
+        preserveDrawingBuffer: SMOKE,
+      });
+      app.view.style.width = stageW + 'px';
+      app.view.style.height = stageH + 'px';
+      stage.appendChild(app.view);
+      app.stage.addChild(model);
+      app.stage.addChild(mask);
+      /* 关键：裁剪遮罩的离屏纹理默认是 0×0（核心里 create(0,0)），必须显式扩到舞台尺寸，
+         否则所有带 mask 的 drawable（虹膜 ArtMeshIrides、前发刘海、透视眉）纹理会是空附件、
+         在 GL 里报 "Attachment has zero size"，画面上整片消失。 */
+      if (mask && mask.resize) mask.resize(stageW, stageH);
+      /* 渲染器能力探测：WebGL 支持 PIXI.Filter 离屏遮罩，保留 Cubism 原生裁剪
+         （虹膜/刘海/眉毛都靠它贴合）。只有退化到 Canvas 时才关遮罩——Canvas
+         不支持 Filter，离屏纹理会残留三角网格线，但这是唯一能显示的降级路径。 */
+      const rendererType = app && app.renderer ? app.renderer.type : null;
+      const isWebGL = rendererType === 1 || !!(app && app.renderer && app.renderer.gl);
+      window.__petRenderer = isWebGL ? 'webgl' : 'canvas';
+      console.log('[pet] renderer=' + window.__petRenderer + ' type=' + rendererType);
+      if (!NO_PATCH && !isWebGL) {
+        releaseIrisClip();
+        dropBogusClips();
+        disableAllClips();
+      }
+
+      /* 动作资源：从 loader.resources 按官方 key 取回，做归类。 */
+      const motionItems = [];
+      for (const meta of motionFiles) {
+        const r = loader.resources[meta.key];
+        if (r && r.data) motionItems.push({ data: r.data, name: meta.file,
+          motionName: meta.motionName, group: meta.group,
+          fadeIn: meta.fadeIn, fadeOut: meta.fadeOut });
+      }
+      classifyMotions(motionItems);
+
+      model.animator.addLayer(animLayer, window.LIVE2DCUBISMFRAMEWORK.BuiltinAnimationBlenders.OVERRIDE, 1.0);
+      fitStage();
+      refreshPerformance();
+      /* 初始心境快照：主进程若已推送过就用它，否则主动拉一次。 */
+      if (window.orb && window.orb.petAffectSnapshot) {
+        window.orb.petAffectSnapshot().then((s) => { if (s && s.ok !== false) onAffectSnapshot(s); }).catch(() => {});
+      }
+      playIdle();
+      body.classList.add('ready');
+      body.classList.remove('error');
+      if (window.orb && window.orb.petReady) window.orb.petReady(true);
+      app.ticker.add(tick);
+    } catch (e) {
+      fail('模型加载失败', String((e && e.message) || e), '确认包内 model3.json 引用的贴图 / 动作都在');
+    }
+  }
+
+  /* PSD2Live 导出时给「前发」挂了两条对不上的裁剪对（把它裁到 eyewhite+eyelash 上），
+     结果是刘海只剩眼球那么大一块、额前一片空白。这两条丢掉，刘海才回到额前；
+     虹膜的裁剪（裁到 eyewhite）保留 —— 眨眼/眯眼时要靠它收住虹膜。
+     丢掉后对应的遮罩 sprite 必须一起关掉，否则它会被当普通贴图画出来（红色块）。 */
+  function dropBogusClips() {
+    if (NO_PATCH) return;
+    if (!model || !model.getModelMeshById) return;
+    const d = model && model._coreModel ? model._coreModel.drawables : null;
+    (drawableNames || []).forEach((name, i) => {
+      /* 按名字前缀匹配，而不是写死两个 ID：
+         v10 起前发按缕拆成 front hair a/b/c，对应的绘制件 ID 变成
+         ArtMeshFrontHair2 / ArtMeshFrontHair3，写死 ID 会漏掉两缕，
+         那一缕就会被裁成矩形空洞（头顶发丝整块消失）。 */
+      if (!/^front hair/i.test(String(name)) && !/^ArtMeshFrontHair/i.test(String(name))) return;
+      const id = d && d.ids ? String(d.ids[i]) : '';
+      const m = model.getModelMeshById(id) || model.getModelMeshById('ArtMeshFrontHair');
+      if (m && m.mask) {
+        const sp = m.mask;
+        m.mask = null;
+        sp.renderable = false;
+        sp.visible = false;
+      }
+      if (d && d.maskCounts) d.maskCounts[i] = 0;
+    });
+    /* 仍然用旧 ID 再兜一次，兼容 PIXI 内部按名建的 mesh */
+    ['ArtMeshFrontHair', 'ArtMeshFrontHair2', 'ArtMeshFrontHair3',
+     'ArtMeshFrontHair_SeeThrough', 'ArtMeshFrontHair2_SeeThrough',
+     'ArtMeshFrontHair3_SeeThrough'].forEach((id) => {
+      const m = model.getModelMeshById(id);
+      if (m && m.mask) {
+        const sp = m.mask;
+        m.mask = null;
+        sp.renderable = false;
+        sp.visible = false;
+      }
+    });
+  }
+
+  /* 桌宠偶尔会退化到 Canvas 渲染器（日志里是 "PixiJS 4.8.9 - Canvas"）。
+     Cubism 的遮罩靠 PIXI.Filter 把网格画进离屏 RenderTexture；Canvas 渲染器
+     不支持 Filter，离屏纹理里留下的是三角网格线，于是整个人被"网格"覆盖，
+     再叠加离屏纹理每帧重画就是闪烁。这个模型的虹膜/刘海裁剪我们本来就已经
+     在运行时解掉了，剩下的只是"透过刘海"副本的裁剪，干脆全部关闭。 */
+  function disableAllClips() {
+    if (NO_PATCH) return;
+    const d = model && model._coreModel ? model._coreModel.drawables : null;
+    if (d && d.maskCounts) d.maskCounts.fill(0);
+    if (model && model._meshes) {
+      model._meshes.forEach((me) => { if (me) me.mask = null; });
+    }
+    if (mask) {
+      /* 注意：不能清空 maskMeshes —— MaskSpriteContainer.update() 仍按 sprites
+         的下标访问它，清空会让渲染器收到 undefined 直接抛错、整只桌宠消失。 */
+      (mask.maskSprites || []).forEach((sp) => { sp.visible = false; sp.renderable = false; });
+    }
+  }
+
+  function fitStage() {
+    if (!model || !app) return;
+    const margin = 0.96;
+    const mw = model.width || 1000, mh = model.height || 1000;
+    const s = Math.min(stageW / mw, stageH / mh) * margin;
+    model.scale = new PIXI.Point(s, s);
+    model.position = new PIXI.Point(stageW / 2, stageH / 2);
+    /* 二次校正：画布四周有留白，按真实可见包围盒重新落位 —— 水平居中、脚踩舞台底边。
+       否则 1024 方画布里的留白会把人物顶偏/压低，放大舞台后这个偏差会被一起放大。 */
+    const b = model.getBounds();
+    if (b && b.width && b.height) {
+      model.position.x += (stageW / 2) - (b.x + b.width / 2);
+      model.position.y += (stageH - stageH * 0.012) - (b.y + b.height);
+    }
+    /* 遮罩容器保持单位变换：遮罩网格自身带着模型变换渲染进舞台坐标系的离屏纹理，
+       容器若再叠加一次 model.scale 会二次缩放导致遮罩错位。 */
+    if (mask) { mask.scale = new PIXI.Point(1, 1); mask.position = new PIXI.Point(0, 0); mask.resize(stageW, stageH); }
+    refreshInteractive();   // 模型位置/缩放变了，重算一次命中租约
+  }
+
+  /* ── 每帧：先让 Cubism 求值 motion + 物理，再写表演层参数 ──
+     这是 LumiPet 的"写入时机"在本工程的可行落地：Core 是只读共用实例，
+     motion 层是 OVERRIDE，写在它之前会被覆盖；写在 update 之后才能压住它。
+     物理会慢 1 帧吃到这些值（60fps 下不可见）。层优先级：
+       motion(骨架/手势) < 心境微表情 < exp3 表情 < 视线 < 眨眼 < 点击脉冲 < 口型(TTS)
+     */
+  let gazeX = 0, gazeY = 0, perfRefreshAt = 0;
+  function applyPostParams(now) {
+    panX += (targetX - panX) * 0.12;
+    panY += (targetY - panY) * 0.12;
+    if (!perfState) {
+      /* 没读到交互配置时保留旧行为：至少视线追随还在。 */
+      setParam(P.angleX, panX * 30 + gazeX * 26);
+      setParam(P.angleY, -(panY * 20 + gazeY * 18));
+      setParam(P.eyeX, gazeX * 0.9);
+      setParam(P.eyeY, -gazeY * 0.9);
+      setParam(P.bodyX, panX * 8);
+      return;
+    }
+    const perf = interactionCfg && interactionCfg.performance ? interactionCfg.performance
+      : ((interactionCfg && interactionCfg.mood) || {});
+    const own = perf.ownership || {};
+    const motionOwned = own.motion || [];
+    const lipOwned = own.lipSync || [];
+    const talking = !!busy;
+    const locked = talking ? lipOwned : [];
+    const moving = isNonIdleMotion();
+
+    /* ① 心境连续微表情：动作正在写同一参数时让给动作 */
+    for (const [id, v] of Object.entries(perfState.params || {})) {
+      if (locked.indexOf(id) >= 0) continue;
+      if (moving && motionOwned.indexOf(id) >= 0) continue;
+      setParamById(id, v);
+    }
+
+    /* ② exp3 表情混音：点击表情优先，否则用三层决策给出的混音（连续过渡） */
+    let blend = expressionBlend;
+    let weight = 1;
+    if (!blend.length && perfState.expressionBlend && perfState.expressionBlend.length) {
+      blend = perfState.expressionBlend.map((x) => [expressionIdToKey(x[0]), x[1]]);
+      weight = 0.85;   // 心境持续表情比主动点击表情稍弱
+    }
+    if (blend.length && OI) {
+      const mixed = OI.applyExpression(perfState.params || {}, expressionDefs, blend, weight, locked);
+      for (const [id, v] of Object.entries(mixed)) setParamById(id, v);
+    }
+
+    /* ③ 鼠标视角追随：眼球主跟随、头/身体按人格权重小幅协同；离开缓慢回正 */
+    const g = (interactionCfg && interactionCfg.gaze) || {};
+    const k = mouseInside ? nnum(g.lerp, 0.14) : nnum(g.returnLerp, 0.055);
+    gazeCurX += (gazeX - gazeCurX) * k;
+    gazeCurY += (gazeY - gazeCurY) * k;
+    const jitter = nnum(perfState.gaze && perfState.gaze.jitter) * Math.sin(now / 211);
+    /* 偏置限幅：心境层给的"看向某侧"偏置能到 ±1，会把眼球顶到眼角变成斜眼，
+       限到 ±0.3 保留情绪倾向、又不至于看起来在瞪人。 */
+    /* 偏置限到 ±0.15：眼球总行程 = eyeX*1 + bias，收到 0.55+0.15=0.7，
+       瞳孔不会滑到眼角外侧（那看着就是"斜眼/脱眶"）。 */
+    const biasX = clampN(nnum(perfState.gaze && perfState.gaze.biasX), -0.15, 0.15);
+    const biasY = clampN(nnum(perfState.gaze && perfState.gaze.biasY), -0.15, 0.15);
+    setParamById('ParamEyeBallX', clampN(gazeCurX * nnum(g.eyeX, 0.78) + biasX + jitter, -1, 1));
+    setParamById('ParamEyeBallY', clampN(-gazeCurY * nnum(g.eyeY, 0.62) + biasY, -1, 1));
+    /* 头/身协同：眼动必须带头，否则"眼睛在飘头不动"会像贴纸。
+       权重按视角大小给（近眼角小、远离时头跟得多），动作期间降到 30%。 */
+    const hw = moving ? nnum(g.headWeightDuringMotion, 0.30) : nnum(g.headWeight, 0.62);
+    const yawMax = nnum(g.maxYaw, 22);
+    const pitchMax = nnum(g.maxPitch, 14);
+    const lean = 0.62 + 0.38 * Math.min(1, Math.abs(gazeCurX) * 1.6);   // 越往边上看，头转得越多
+    addParamById('ParamAngleX', panX * 26 + gazeCurX * yawMax * hw * lean);
+    addParamById('ParamAngleY', -(panY * 18 + gazeCurY * pitchMax * hw));
+    addParamById('ParamAngleZ', gazeCurX * nnum(g.rollWeight, 3.2) * hw);
+    addParamById('ParamBodyAngleX', panX * 7 + gazeCurX * nnum(g.bodyWeight, 0.22) * 9);
+    addParamById('ParamBodyAngleZ', gazeCurX * nnum(g.bodyRollWeight, 1.6) * hw);
+
+    /* ③.5 生理微动作层：呼吸、换重心、头部漂移、发丝延迟、光标不在时的眼球微扫视。
+       动作进行中降到 28%，只提供"活着"的底噪，不与动作抢幅度。 */
+    if (OIM) {
+      const ic = (interactionCfg && interactionCfg.improv) || {};
+      const st = (ic.personaStyle || {})[personaId] || {};
+      const mc = ic.micro || {};
+      const ml = OIM.microLayer((now - microT0) / 1000, {
+        style: st, micro: nnum(st.micro, 1),
+        weight: moving ? nnum(mc.duringMotionScale, 0.28) : 1,
+        energy: nnum(affectSnapshot && affectSnapshot.dims && affectSnapshot.dims.energy, 0.5),
+        following: mouseInside,
+      });
+      for (const id of Object.keys(ml)) {
+        /* 眼球不在这一层"写"，只"叠"：视线层刚把绝对值写好了，
+           这里再用 addParamById 会以基线为原点整块盖掉视线（实测：看左边时
+           瞳孔又回中间）。改成在当前值上加微扫幅，视线才不会被抢走。 */
+        if (id === 'ParamEyeBallX' || id === 'ParamEyeBallY') {
+          setParamById(id, clampN(getParamById(id) + ml[id], -0.62, 0.62));
+          continue;
+        }
+        addParamById(id, ml[id]);
+      }
+    }
+
+    /* ④ 眨眼：节奏由人格 × 能量 × 背景决定，统一由本层控制，不与 motion 抢 */
+    const bp = (perfState.gaze && perfState.gaze.blinkMs) || [2600, 4800];
+    if (now >= nextBlinkAt) {
+      blinkUntil = now + 140;
+      nextBlinkAt = now + bp[0] + Math.random() * Math.max(200, bp[1] - bp[0]);
+    }
+    if (now < blinkUntil) {
+      setParamById('ParamEyeLOpen', 0.03);
+      setParamById('ParamEyeROpen', 0.03);
+    }
+
+    /* ⑤ 点击短反馈（脉冲）：动作层没接管时才看得到，不写被口型拥有的参数 */
+    if (feedback > 0) {
+      feedback = Math.max(0, feedback - 0.02);
+      const k = Math.sin(feedback * Math.PI);
+      if (feedbackKind === 'nod') addParamById('ParamAngleX', k * 18);
+      if (feedbackKind === 'touch') addParamById('ParamAngleZ', k * 12);
+      if (feedbackKind === 'greet' && !talking) {
+        setParamById('ParamMouthOpenY', k * 0.8); setParamById('ParamMouthForm', k * 0.6);
+      }
+      if (feedbackKind === 'think') { addParamById('ParamAngleY', -panY * 20 - k * 16); setParamById('ParamEyeBallY', k * 0.6); }
+      if (feedbackKind === 'done' && !talking) setParamById('ParamMouthForm', k * 0.8);
+      if (feedback <= 0) {
+        feedbackKind = '';
+        if (!talking) { setParamById('ParamMouthOpenY', 0); setParamById('ParamMouthForm', 0); }
+      }
+    }
+
+    /* ⑥ 时间类背景（时段/沉默）会变化，每秒重算一次决策 */
+    if (now - perfRefreshAt > 1000) {
+      perfRefreshAt = now;
+      contextState.hour = new Date().getHours();
+      contextState.now = now;
+      refreshPerformance();
+    }
+
+    /* ⑦ 眼球安全限（最后一道闸）：微动作层/动作层都可能往 ParamEyeBall 上叠，
+       叠过头瞳孔就滑到眼眶外，看起来是"斜眼/脱眶"。这里统一收到 ±0.62，
+       保证虹膜整块留在眼白里（虹膜半径 ≈ 眼白半径的 55%，0.62 还有余量）。 */
+    for (const id of ['ParamEyeBallX', 'ParamEyeBallY']) {
+      const v = getParamById(id);
+      if (Number.isFinite(v) && Math.abs(v) > 0.62) setParamById(id, clampN(v, -0.62, 0.62));
+    }
+
+    /* ⑧ 自然姿态闸：动作 JSON 里有超出声明范围的关键帧（实测 ParamAngleY 被推到
+       模型上限 30°），自发动作触发时就是"猛地抬头"。动画层直接写 model.parameters.values，
+       绕过了 addParamById 里的 clampToDef，所以必须在帧末统一收一次。 */
+    const POSE_BAND = {
+      ParamAngleX: 26, ParamAngleY: 18, ParamAngleZ: 14,
+      ParamBodyAngleX: 14, ParamBodyAngleY: 10, ParamBodyAngleZ: 10,
+      ParamHeadYaw: 26, ParamNeckAngleX: 14,
+    };
+    for (const id in POSE_BAND) {
+      const v = getParamById(id);
+      if (Number.isFinite(v) && Math.abs(v) > POSE_BAND[id]) {
+        setParamById(id, clampN(v, -POSE_BAND[id], POSE_BAND[id]));
+      }
+    }
+
+    /* ⑧'' 文本驱动口型：Agent 回复文本生成的逐字开合。优先级低于冒烟参数钉，
+       高于心境层；占用 lipOwned 的嘴参数，说话时心境不会把嘴型拉回默认。 */
+    {
+      const lv = lipValue(now);
+      if (lv !== null) {
+        setParamById('ParamMouthOpenY', clampN(lv, 0, 1));
+        setParamById('ParamMouthForm', clampN(0.2 + lv * 0.5, 0, 1));
+      }
+    }
+
+    /* ⑧' 冒烟测试用的参数钉：验证闭眼/表情时，帧末把值钉死，避免被动作层或
+       眨眼调度覆盖，截图才拍得到目标姿态。只在 ?smoke=1 下可由探针设置。 */
+    if (smokePin) {
+      for (const id in smokePin) setParamById(id, smokePin[id]);
+    }
+
+    /* ⑨ 眨眼实装：PSD2Live 只给出 eye close 替代网格，不把它挂到 ParamEyeOpen 上
+       （实测 EyeOpen=0 时眼睛仍然睁着）。这里直接按眼开度驱动该网格的 alpha：
+       闭眼贴图本来就画在眼白/睫毛之上，盖住即可，不必隐藏原眼——
+       隐藏会因为脸层在眼窝处是空的而露出背景。 */
+    if (window.__petRenderer !== 'webgl') applyEyeClosure();
+    if (model && model._meshes) {
+      for (let i = 0; i < model._meshes.length; i++) {
+        const me = model._meshes[i];
+        if (me && me._dbgAlpha !== undefined) me.alpha = me._dbgAlpha;
+      }
+    }
+  }
+
+  /* cdi3 里 Drawables 的顺序 = model._meshes 的下标，加载时已存进 drawableNames。 */
+  /* PSD2Live 把虹膜裁在眼白网格里（ArtMeshIridesR 的裁剪遮罩 = ArtMeshEyewhiteR）。
+     它同时给了眼白一套四轴形变网格，被降维近似后，静止姿态下眼白遮罩已经盖不住
+     虹膜，于是眼睛变成一片白——实测去掉这条裁剪，虹膜立刻正常。虹膜本身就在眼白
+     范围里，去掉裁剪不会露到眼眶外，代价只是眼球位移大时会稍微越界（已由视线限位
+     控制在 ±0.45）。只对带裁剪的虹膜做，不影响其它遮罩。 */
+  function releaseIrisClip() {
+    if (NO_PATCH) return;
+    try {
+      const cm = model && model._coreModel;
+      if (!cm || !cm.drawables || !cm.drawables.maskCounts) return;
+      const d = cm.drawables;
+      d.ids.forEach((id, i) => {
+        const n = String((drawableNames && drawableNames[i]) || '');
+        if (/iri/i.test(n) || /iri/i.test(String(id))) d.maskCounts[i] = 0;
+      });
+    } catch (e) { /* 老模型没有遮罩表就算了 */ }
+  }
+
+  let smokePin = null;
+  let eyeCloseIdx = null;
+  let seeThroughIdx = null;
+  let headwearIdx = null;
+  /* headwear 层里画着基准帧的蓝色眼睛/眼罩造型，隐藏会露出底下的闭眼美术，
+     所以默认保持可见。仅保留调试开关以备将来做无眼罩表情。 */
+  let hideHeadwear = false;
+  function refreshEyeCloseIdx() {
+    /* PSD2Live 会自动生成一组「（透过刘海）」透视副本（前发 3 缕 + 眉/睫毛/闭眼），
+       它们的裁剪在 disableAllClips() 里被清成 0，于是整片贴在最上层（order 27~36）。
+       这些副本的顶点绑定和本体不是同一套：本体随角度/摆臂参数形变时副本不跟，
+       一动就撕开露出背景 —— 用户看到的"身体破碎/手和裙子错位"主因就在这里。
+       实验（test_seethrough.cjs）确认隐藏这 8 张后脸部/发丝立刻干净、重影消失。
+       本模型的刘海是不透明的，本来就不需要透视副本，整组永久性关掉。 */
+    seeThroughIdx = [];
+    if (drawableNames) {
+      drawableNames.forEach((n, i) => {
+        if (/透过刘海|SeeThrough/i.test(String(n))) seeThroughIdx.push(i);
+      });
+    }
+    eyeCloseIdx = [];
+    headwearIdx = [];
+    if (!drawableNames) return;
+    drawableNames.forEach((n, i) => {
+      /* 只驱动本体那两张；『（透过刘海）』是 PSD2Live 的透视副本，
+        一起打开会在刘海上多贴一块眼皮。 */
+      if (/^eye close/i.test(String(n)) && !/透过刘海/.test(String(n))) eyeCloseIdx.push(i);
+      if (/^headwear/i.test(String(n)) && !/透过刘海/.test(String(n))) headwearIdx.push(i);
+    });
+  }
+
+  function applyEyeClosure() {
+    if (NO_PATCH) return;
+    if (!model || !model._meshes) return;
+    /* 这个模型的眼睛绑定只有"全开(0.85)"和"全闭(0)"两个关键形是对的：
+       实测 EyeOpen=1.0 会把虹膜推出眼裂（眼睛变一片白），0.64 会把眼白压成一条。
+       所以把眼开合二值化，中间值一律吸到两端，闭合那一端由闭眼贴图承担。 */
+    const OPEN = 0.85;
+    for (const pid of ['ParamEyeLOpen', 'ParamEyeROpen']) {
+      const v = getParamById(pid);
+      const val = Number.isFinite(v) ? v : OPEN;
+      setParamById(pid, val < 0.55 ? 0 : OPEN);
+    }
+    /* 眼形装饰（微笑眼/眯眼）来自人格情绪，但这些形变会整体压小眼裂，
+       叠加到 0.3 以上眼睛就变成一条缝，跟原画的圆眼差太多。收到很小的一段，
+       既保留情绪，又不破坏"还原原画"。 */
+    const EYE_SHAPE_MAX = { ParamEyeLSmile: 0.16, ParamEyeRSmile: 0.16,
+      ParamEyeLSquint: 0.09, ParamEyeRSquint: 0.09 };
+    for (const id in EYE_SHAPE_MAX) {
+      const v = getParamById(id);
+      if (!Number.isFinite(v)) continue;
+      if (v > EYE_SHAPE_MAX[id]) setParamById(id, EYE_SHAPE_MAX[id]);
+      else if (v < 0) setParamById(id, 0);
+    }
+    if (!eyeCloseIdx || !eyeCloseIdx.length) return;
+    /* 贴图 alpha 跟随本侧是否闭合，左右分开驱动，wink 时只闭一只 */
+    for (const i of eyeCloseIdx) {
+      const me = model._meshes[i];
+      if (!me) continue;
+      const n = String((drawableNames && drawableNames[i]) || '');
+      const pid = /-l$/.test(n) ? 'ParamEyeLOpen' : 'ParamEyeROpen';
+      const closed = getParamById(pid) < 0.5;
+      me.alpha = closed ? 1 : 0;
+      me.visible = closed;
+    }
+  }
+
+  function tick() {
+    if (!model) return;
+    const now = Date.now();
+    if (mask && mask.update) mask.update(app.renderer);
+    if (model.update) model.update(app.ticker.deltaTime || 1);
+    /* 动作层刚写完这一帧的值 —— 立刻拍基线，后面所有叠加层都以它为原点，
+       避免"当前值 + 增量"每帧积分成漂移/抽搐。 */
+    snapshotParamBase();
+    applyPostParams(now);
+    /* 自主行为每 600ms 问一次，真正的间隔由调度器冷却/每分钟上限控制。 */
+    /* 帧末永久关闭透视副本：model.update() 每帧用 core opacities/visible 覆写，
+       所以必须在这里写，否则关掉一帧又被打开。 */
+    if (seeThroughIdx && !NO_PATCH && window.__petRenderer === 'canvas') {
+      for (const i of seeThroughIdx) {
+        const me = model._meshes && model._meshes[i];
+        if (!me) continue;
+        me.alpha = 0;
+        me.visible = false;
+        const d = model._coreModel && model._coreModel.drawables;
+        if (d && d.opacities) d.opacities[i] = 0;
+      }
+    }
+    /* 隐藏 VR 眼罩，露出基准帧的睁眼形象。 */
+    if (hideHeadwear && headwearIdx) {
+      for (const i of headwearIdx) {
+        const me = model._meshes && model._meshes[i];
+        if (!me) continue;
+        me.alpha = 0;
+        me.visible = false;
+        const d = model._coreModel && model._coreModel.drawables;
+        if (d && d.opacities) d.opacities[i] = 0;
+      }
+    }
+    /* 仅供 ?smoke=1 的部件归因截图：帧末按正则隐藏网格，定位错位部件。 */
+    if (meshDebugHide && model._meshes) {
+      const rx = new RegExp(meshDebugHide, 'i');
+      for (const me of model._meshes) {
+        if (me && rx.test(me.name || '')) { me.alpha = 0; me.visible = false; }
+      }
+    }
+    if (meshDebugOnly && model._meshes) {
+      for (const me of model._meshes) {
+        if (me && me.name !== meshDebugOnly) { me.alpha = 0; me.visible = false; }
+      }
+    }
+
+    if (now - lastAmbientCheck > 600) {
+      lastAmbientCheck = now;
+      maybeImprovise(now);
+    }
+  }
+
+  /* ---------- 鼠标命中：页面判定 + 租约（Coopanion mouse-lease 同款）----------
+     全局窗口默认整窗穿透。主进程 15ms 把光标窗口坐标发来（forward 在 Windows 不可靠），
+     这里判断它是否落在角色可见包围盒内，命中就向主进程续租接管鼠标。
+     停报（页面卡死）1.5s 后主进程自动穿透，绝不锁死桌面。 */
+  let lastHit = false;
+  function modelBounds() {
+    if (spriteMode) return spriteBounds();   // 精灵表档：整个舞台（按比例铺满）
+    if (animMode) return animBounds();   // anim 档：<img> 实际显示框
+    if (!model || !app) return null;
+    let b;
+    try { b = model.getBounds(); } catch { return null; }
+    if (!b || !b.width || !b.height) return null;
+    return b;   // 舞台内局部坐标
+  }
+  /* wx,wy = 窗口内光标坐标；转换成舞台内坐标后与模型可见框比对。
+     平衡点：包围盒做快速排除（便宜），框内再用 alpha 轮廓精确判定 ——
+     只在角色真实像素（含 2~3px 容差）上接管鼠标，头发之间的空白、腿间、
+     裙摆外侧都能点到后面的桌面/文档。前沿桌宠（Live2DViewerEX / Coopanion）
+     都是这个思路：轮廓命中 + 小容差，既好点又不挡桌面。 */
+  function pointHitsAvatar(wx, wy) {
+    const b = modelBounds();
+    if (!b) return false;
+    const lx = wx - avatar.x, ly = wy - avatar.y;
+    const pad = 8;
+    if (spriteMode) return spritePixelHit(lx, ly, pad);
+    if (animMode) return animPixelHit(b, lx, ly, pad);
+    /* 快速排除：包围盒外一律不接管 */
+    if (lx < b.x - pad || lx > b.x + b.width + pad ||
+        ly < b.y - pad || ly > b.y + b.height + pad) return false;
+    /* 框内查 alpha 轮廓。hitmask 按模型可见框生成，直接归一化到 [0,1]。 */
+    if (!hitMask || !hitMask.data) return true;   // 掩膜缺失退回包围盒，绝不锁死
+    const relX = (lx - b.x) / b.width, relY = (ly - b.y) / b.height;
+    const mx = Math.round(Math.min(hitMask.w - 1, Math.max(0, relX * hitMask.w)));
+    const my = Math.round(Math.min(hitMask.h - 1, Math.max(0, relY * hitMask.h)));
+    /* 2px 容差：边缘好点，又不会把周边空白吃掉 */
+    const rx = Math.max(1, Math.round(2 / b.width * hitMask.w));
+    const ry = Math.max(1, Math.round(2 / b.height * hitMask.h));
+    for (let y = Math.max(0, my - ry); y <= Math.min(hitMask.h - 1, my + ry); y++) {
+      for (let x = Math.max(0, mx - rx); x <= Math.min(hitMask.w - 1, mx + rx); x++) {
+        if (hitMask.data[y * hitMask.w + x]) return true;
+      }
+    }
+    return false;
+  }
+  /* v4：把点击位置解析成语义部位（头/眼/嘴/脸颊/手/腿/脚/包…）。 */
+  function pointPartAt(wx, wy) {
+    if (animMode || !OI || !interactionCfg || !interactionCfg.hitAreas) return null;
+    const b = modelBounds();
+    if (!b) return null;
+    return OI.resolvePart(b, wx - avatar.x, wy - avatar.y, interactionCfg.hitAreas);
+  }
+  let lastInteractiveAt = 0;
+  const PET_LEASE_KEEPALIVE_MS = 500;   // < 主进程 PET_LEASE_MS(1500)，留足两轮余量
+  function reportInteractive(hit) {
+    const now = Date.now();
+    /* 命中态必须周期性续租。主进程 1.5s 没收到 pet-interactive(true) 就把整窗设回
+       穿透；原来只在 hit 翻转时发一次，光标停在角色上不动超过 1.5s 后窗口就穿透了，
+       接着的点击/拖动/右键全部落到桌面 —— 表现就是"鼠标交互逻辑没生效"。
+       命中态每 500ms 补一次心跳；离开态仍只报一次，不制造 IPC 洪泛。 */
+    if (hit === lastHit && (!hit || now - lastInteractiveAt < PET_LEASE_KEEPALIVE_MS)) return;
+    lastHit = hit;
+    lastInteractiveAt = now;
+    if (window.orb && window.orb.petInteractive) window.orb.petInteractive(hit);
+  }
+  function refreshInteractive() {
+    if (lastCursor && Number.isFinite(lastCursor.x)) reportInteractive(pointHitsAvatar(lastCursor.x, lastCursor.y));
+  }
+  let lastCursor = null;
+
+  /* 视线跟随：把窗口内光标换算到舞台内，再映射到 -1..1。 */
+  function setGazeFromPoint(wx, wy) {
+    const lx = wx - avatar.x, ly = wy - avatar.y;
+    gazeX = Math.max(-1, Math.min(1, (lx / stageW) * 2 - 1));
+    gazeY = Math.max(-1, Math.min(1, (ly / stageH) * 2 - 1));
+  }
+  /* 光标进入/离开角色：用轻量动作做"注意到你 / 目送你"，带冷却与硬闸。 */
+  function gazeTransition(entering, now) {
+    if (!interactionCfg || !interactionCfg.gaze || !perfState) return;
+    if (!perfState.motion || !perfState.motion.allowProactive) return;
+    const g = interactionCfg.gaze;
+    const key = entering ? 'enter' : 'leave';
+    const name = g[key + 'Motion'];
+    const last = entering ? lastEnterAt : lastLeaveAt;
+    if (!name || now - last < nnum(g[key + 'CooldownMs'], 5000) || isNonIdleMotion()) return;
+    if (entering) lastEnterAt = now; else lastLeaveAt = now;
+    playMotion('idle', true, { name, fade: 0.25 });
+  }
+  if (window.orb && window.orb.onPetCursor) {
+    window.orb.onPetCursor((p) => {
+      lastCursor = p;
+      if (p && Number.isFinite(p.x)) {
+        setGazeFromPoint(p.x, p.y);
+        const hit = pointHitsAvatar(p.x, p.y);
+        if (!animMode && !spriteMode) {
+          if (hit !== mouseInside) gazeTransition(hit, Date.now());
+          mouseInside = !!hit;
+        }
+        /* 拖拽时主进程已强制接管，这里仍持续续租，松手后才平滑交还。 */
+        if (!dragActive) reportInteractive(hit);
+        else reportInteractive(true);
+      } else {
+        gazeX = 0; gazeY = 0;
+        if (!animMode && !spriteMode && mouseInside) gazeTransition(false, Date.now());
+        mouseInside = false;
+        reportInteractive(false);   // 光标离开窗口 → 视线回正 + 交还鼠标
+      }
+    });
+  }
+  /* 左键单击模型 = 摸头 + 调起控制面板（2026-11-22，取代悬停触发）。
+     拖动后的 click 由 suppressClick 拦掉，右键走 contextmenu，角色外照样穿透。 */
+  let suppressClick = false;
+  body.addEventListener('click', (e) => {
+    if (suppressClick) { suppressClick = false; return; }
+    /* 全局窗口接管态也可能收到角色外的点击：非角色处一律不响应。 */
+    if (!pointHitsAvatar(e.clientX, e.clientY)) return;
+    const nowMs = Date.now();
+    lastUserTouchAt = nowMs;   // 刚被戳过：自主行为让位，先播反应
+    const part = pointPartAt(e.clientX, e.clientY);
+
+    /* 连续戳同一处：不再重复同一个反应，改成"她自己的"不耐烦/躲开。
+       阈值、候选动作、表情都按人格配在 orb.interaction.json 里。 */
+    const sr = (interactionCfg && interactionCfg.improv && interactionCfg.improv.streak) || {};
+    if (part && part === lastPokePart && nowMs - lastPokeAt < nnum(sr.windowMs, 6000)) pokeStreak++;
+    else pokeStreak = 1;
+    lastPokePart = part || ''; lastPokeAt = nowMs;
+    if (part && pokeStreak >= nnum(sr.count, 4)) {
+      pokeStreak = 0;
+      const pool = ((sr.byPersona || {})[personaId]) || [];
+      const nm = pool[Math.floor(Math.random() * pool.length)];
+      const ex = ((sr.expression || {})[personaId]) || 'shy';
+      paramFeedback('touch', {
+        name: nm || undefined, expression: expressionIdToKey(ex), hold: nnum(sr.hold, 2200),
+      });
+      return;
+    }
+
+    const actions = (interactionCfg && interactionCfg.partActions) || {};
+    const action = (part && actions[part]) || actions.fallback || {};
+    paramFeedback('touch', {
+      name: action.motion, expression: action.expression, hold: action.hold,
+    });
+    /* 复用悬浮球同一个 panel-open 入口，不新增 IPC。 */
+    if (window.orb && window.orb.openPanel) window.orb.openPanel();
+  });
+
+  /* 右键角色 = 控制台悬浮球同款菜单（打开面板 / 退出 Orb 等）。
+     用户 2026-11-30 说的「右键调出控制台控制面板」就是这个菜单——
+     它和右键控制台图标弹的是同一份，不是简单 openPanel。
+     只在角色身上拦；角色外右键不 preventDefault，照样穿透给下层窗口。 */
+  body.addEventListener('contextmenu', (e) => {
+    if (!pointHitsAvatar(e.clientX, e.clientY)) return;
+    e.preventDefault();
+    reportInteractive(true);   // 菜单弹起期间续租，避免瞬间被判成穿透
+    if (window.orb && window.orb.petContext) {
+      window.orb.petContext({ x: e.clientX, y: e.clientY });
+    }
+  });
+
+  /* ---------- 伙伴形态交互信号（复用悬浮球那一整套） ----------
+     这些 IPC 事件球也在收，桌宠只是同一个"形象"的另一种呈现：
+     busy=思考、recv=收到任务点头、gesture=指定手势、expression=情绪表情、
+     motion=动效开关、panel-state=面板开关。 */
+  function onEvent(name, fn) {
+    if (window.orb && typeof window.orb[name] === 'function') {
+      window.orb[name]((v) => { try { fn(v); } catch (e) {} });
+    }
+  }
+  /* 手势 ID → 反馈类型：手势与表情两条路径共用一份映射，避免改一处漏一处。 */
+  const EXPR_MAP = { nod:'nod', greet:'greet', shy:'shy', sleep:'sleep', think:'think', done:'done', loading:'think', idle:'idle' };
+  function mapExpr(id) { return EXPR_MAP[String(id || '')] || 'touch'; }
+  let busyStartedAt = 0;
+  onEvent('onBusy', (v) => {
+    const was = busy;
+    busy = !!v;
+    contextState.busy = busy;
+    if (busy) {
+      busyStartedAt = Date.now();
+      paramFeedback('think');
+    } else {
+      /* 把这次思考/回复耗时演成微动作：短=抬眼好奇，中=思考，长=叹气。 */
+      const delay = busyStartedAt ? Date.now() - busyStartedAt : 0;
+      contextState.delayMs = delay;
+      contextState.lastSpeechAt = Date.now();
+      refreshPerformance();
+      const dm = perfState && perfState.motion && perfState.motion.delayMotion;
+      if (dm) paramFeedback('idle', { name: dm, hold: 0 });
+      else paramFeedback('done');
+      busyStartedAt = 0;
+    }
+    refreshPerformance();
+  });
+  onEvent('onRecv', () => {
+    contextState.lastEventAt = Date.now();
+    paramFeedback('nod');
+  });
+  onEvent('onGesture', (id) => {
+    contextState.event = String(id || '');
+    contextState.lastEventAt = Date.now();
+    refreshPerformance();
+    paramFeedback(mapExpr(id));
+  });
+  /* 语义动作 → motionMap 的键。orbSpeech 只产出语义名，不碰具体动作文件；
+     具体动作由 orb.interaction.json 的 motionMap 决定，和点击/自决层共用一套。 */
+  const GESTURE_MOTION = {
+    curious_tilt: 'awake', happy_bounce: 'done', comfort_nod: 'nod',
+    think_look: 'think', greet: 'greet', tired_sigh: 'down', shy_glance: 'shy',
+  };
+  let speechGestureTimer = 0;
+  function playSpeechGesture(g) {
+    const kind = GESTURE_MOTION[String(g || '')];
+    if (!kind) return;
+    /* 回复刚落定时 busy 可能还没翻回 false；等一拍再播，别让语义动作被吞掉。 */
+    if (busy) {
+      clearTimeout(speechGestureTimer);
+      speechGestureTimer = setTimeout(() => { speechGestureTimer = 0; paramFeedback(kind); }, 500);
+    } else {
+      clearTimeout(speechGestureTimer);
+      paramFeedback(kind);
+    }
+  }
+  onEvent('onCharacterExpression', (s) => {
+    if (!s) return;
+    const p = (typeof s === 'string') ? { expression: s } : s;
+    const id = String(p.expression || '');
+    contextState.event = id || String(p.emotion || 'text');
+    contextState.lastEventAt = Date.now();
+    refreshPerformance();
+    if (p.via === 'text') {
+      /* 文本驱动：表情走混音层，动作走语义映射，口型走逐字序列；
+         不调用 paramFeedback 的通用 expression 分支，避免再叠一个 touch 动作。 */
+      stopLip();
+      if (p.lip && Array.isArray(p.lip.beats) && p.lip.beats.length) startLip(p.lip);
+      if (id) setExpression([[expressionIdToKey(id), 0.95]], 2600);
+      if (p.gesture) playSpeechGesture(p.gesture);
+      return;
+    }
+    if (!id) return;
+    paramFeedback(mapExpr(id), { expression: expressionIdToKey(id), hold: 2400 });
+  });
+  /* 心境快照（主进程从 bridge 拉 affectState 后推过来）。 */
+  onEvent('onPetAffect', (s) => onAffectSnapshot(s));
+  onEvent('onMotion', (on) => document.documentElement.classList.toggle('no-motion', !on));
+  onEvent('onPanelState', (open) => { targetX = open ? -0.12 : 0; });
+
+  /* 全局窗口尺寸变化（显示器插拔/分辨率调整）：Q 档重算统一舞台尺寸；
+     Live2D / sprite 档保持加载时尺寸，只需把角色钳回可视区。 */
+  window.addEventListener('resize', () => {
+    if (animMode && animImg) {
+      const dims = qStageSize();
+      if (dims[0] !== stageW || dims[1] !== stageH) {
+        useStageSize(dims[0], dims[1], false);
+        fitAnim();
+      }
+    }
+    clampAvatar();
+    placeAvatar();
+    refreshInteractive();
+  });
+
+  /* 关掉窗 = 回到默认形象。右键角色弹控制台同款菜单；面板「桌面显示」按钮也是开关。 */
+  if (window.orb && window.orb.petClose) {
+    window.addEventListener('keydown', (e) => { if (e.key === 'Escape') window.orb.petClose(); });
+  }
+
+  /* ---------- 拖拽：只在角色身上按下才启动，改页面内坐标 ----------
+     全局窗口铺满桌面，默认整窗穿透；仅当光标命中角色可见区才接管鼠标。
+     pointerdown 必须再校验一次命中——否则接管态下点桌面别处会误启动拖动。
+     拖动只改 avatar（页面内坐标），窗口永不移动，彻底无 DPI 跳飞问题。 */
+  let dragActive = false, dragRAF = 0;
+  let lastClient = { x: 0, y: 0 }, dragStartClient = { x: 0, y: 0 };
+  let dragOffset = { x: 0, y: 0 };
+  let pendingAvatar = null;
+  function flushDrag() {
+    dragRAF = 0;
+    if (!dragActive || !pendingAvatar) return;
+    /* 只改页面内角色坐标 + 舞台 DOM 位置；窗口永不移动，无 DPI/跳飞问题。 */
+    avatar.x = pendingAvatar.x; avatar.y = pendingAvatar.y;
+    clampAvatar();
+    placeAvatar();
+    pendingAvatar = null;
+    refreshInteractive();
+  }
+  function endDrag(e) {
+    if (!dragActive) return;
+    dragActive = false;
+    if (dragRAF) { cancelAnimationFrame(dragRAF); dragRAF = 0; }
+    if (e && Number.isFinite(e.pointerId)) {
+      try { body.releasePointerCapture(e.pointerId); } catch {}
+    }
+    window.orb.petMove({ phase: 'end' });   // 结束强制接管，交还租约判定
+    /* 位移超过 4px 视为拖动，抑制随后 click 的摸头反馈。 */
+    if (Math.abs(lastClient.x - dragStartClient.x) > 4 ||
+        Math.abs(lastClient.y - dragStartClient.y) > 4) suppressClick = true;
+    /* 松手后按光标当前位置重新判一次命中，交还穿透由租约循环接管。 */
+    reportInteractive(pointHitsAvatar(lastClient.x, lastClient.y));
+  }
+  body.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    /* 核心门槛：只有点在角色可见区才接管/拖动。点桌面其它位置一律不碰，
+       并立即把鼠标租约交还，让点击落到下层应用窗口。 */
+    if (!pointHitsAvatar(e.clientX, e.clientY)) {
+      reportInteractive(false);
+      return;   // 不 setPointerCapture、不 preventDefault、不记忆拖动
+    }
+    try { body.setPointerCapture(e.pointerId); } catch {}
+    dragActive = true;
+    lastClient = dragStartClient = { x: e.clientX, y: e.clientY };
+    /* 抓取偏移 = 光标 - 舞台原点，拖动时保持光标在角色上的相对位置。 */
+    dragOffset = { x: e.clientX - avatar.x, y: e.clientY - avatar.y };
+    window.orb.petMove({ phase: 'begin' });
+    reportInteractive(true);
+    e.preventDefault();
+  });
+  window.addEventListener('pointermove', (e) => {
+    lastClient = { x: e.clientX, y: e.clientY };
+    setGazeFromPoint(e.clientX, e.clientY);
+    if (dragActive) {
+      pendingAvatar = { x: e.clientX - dragOffset.x, y: e.clientY - dragOffset.y };
+      if (!dragRAF) dragRAF = requestAnimationFrame(flushDrag);
+    }
+  });
+  window.addEventListener('pointerup', endDrag);
+  window.addEventListener('pointercancel', endDrag);
+  window.addEventListener('blur', () => endDrag());
+
+  /* 向主进程报到，拿当前激活的角色包配置。 */
+  async function boot() {
+    if (!window.orb || !window.orb.petConfig) { fail('接口不可用', '请用最新版 ORB 控制台'); return; }
+    try {
+      const cfg = await window.orb.petConfig();
+      if (!cfg || !cfg.ok || !cfg.packId) {
+        fail('还没选桌面形象', '到「设置 › 个性 › 角色包」装一个 Live2D 包', '当前用的是内置 Q 版形象');
+        return;
+      }
+      if (cfg.renderer === 'sprite') {
+        await loadSpritePack(cfg);   // 精灵表逐帧，无需 Cubism
+      } else if (cfg.renderer === 'anim') {
+        await loadAnimPack(cfg);   // Q 版动图，无需 Cubism
+      } else {
+        if (!ensureCubism()) return;
+        await loadPack(cfg);       // Live2D 模型
+      }
+    } catch (e) { fail('启动失败', String((e && e.message) || e)); }
+  }
+  /* 冒烟测试专用探针：只在 ?smoke=1 时挂，正常桌宠不暴露任何调试接口。 */
+  if (/[?&]smoke=1/.test(location.search)) {
+    window.__petSmoke = {
+      hitStage: (lx, ly) => {
+        if (spriteMode) return spritePixelHit(lx, ly, 8);
+        if (animMode) return animPixelHit(animBounds(), lx, ly, 8);
+        /* Live2D 档也走真实轮廓判定，拖动冒烟才能按可见像素找按下点。 */
+        return pointHitsAvatar(avatar.x + lx, avatar.y + ly);
+      },
+      maskInfo: () => (animMask ? { w: animMask.w, h: animMask.h, src: animMask.src } : null),
+      /* 精灵表探针：模式/舞台/帧表/命中/播放状态，供无 GUI 冒烟验证。 */
+      sprite: () => ({
+        mode: spriteMode, stageW, stageH,
+        actions: spriteAtlas ? Object.fromEntries(Object.entries(spriteAtlas.actions).map(([k, a]) => [k, a.frames.length])) : null,
+        frameMs: spriteAtlas && spriteAtlas.actions && spriteAtlas.actions.greet ? spriteAtlas.actions.greet.frames[0].ms : 0,
+        sheetCount: spriteSheets.size,
+        mask: spriteMask ? { w: spriteMask.w, h: spriteMask.h } : null,
+        kind: spriteKind, idx: spriteIdx,
+      }),
+      spritePlay: (kind) => spritePlay(kind, 0),
+      /* 开启首演 / 动效开关探针：确认两档共用同一套播放判据。 */
+      boot: () => ({
+        played: bootGreetPlayed,
+        pending: !!bootGreetTimer,
+        motionAllowed: motionAllowed(),
+        noMotion: document.documentElement.classList.contains('no-motion'),
+        animPool: animIdlePool.slice(),
+        spritePool: (spriteAtlas && spriteAtlas.idlePool || []).slice(),
+      }),
+      /* 走真实情景入口（paramFeedback），验证精灵表和 Q 版共用触发链。 */
+      spriteFeedback: (kind, opts) => paramFeedback(kind, opts),
+      spriteAtlasInfo: () => spriteAtlas ? {
+        idle: spriteAtlas.idle, align: spriteAtlas.align,
+        idlePool: spriteAtlas.idlePool,
+      } : null,
+      spriteHit: (lx, ly) => spritePixelHit(lx, ly, 0),
+      spriteBounds: () => (spriteMode ? spriteBounds() : null),
+      /* play 停在动作帧（hold=0）；trigger 走真实情景路径，按动作自身时长回静态。 */
+      play: (kind) => animPlay(kind, 0),
+      trigger: (kind) => animPlay(kind),
+      durations: () => Object.assign({}, animDurations),
+      src: () => (animImg ? (animImg.currentSrc || animImg.src) : ''),
+      /* v4 交互探针：部位/动作/三层决策，供无 GUI 的静态验证使用。 */
+      part: (lx, ly) => pointPartAt(avatar.x + lx, avatar.y + ly),
+      triggerPart: (part) => {
+        const a = ((interactionCfg && interactionCfg.partActions) || {})[part];
+        return a ? paramFeedback('touch', { name: a.motion, expression: a.expression, hold: a.hold }) : false;
+      },
+      affect: (s) => onAffectSnapshot(s),
+      perf: () => perfState,
+      triggerMotion: (name) => playMotion('idle', true, { name }),
+      motionList: () => motions.map((m) => ({ name: m.name, file: m.file, group: m.group, duration: m.duration })),
+      /* v5 自主行为探针：看驱力/历史/等待时间，或直接指定配方即兴一次。 */
+      improv: () => (improv ? improv.status(Date.now()) : null),
+      improvise: (recipe) => playImprov(recipe, Date.now()),
+      recipes: () => Object.keys((interactionCfg && interactionCfg.improv && interactionCfg.improv.recipes) || {}),
+      /* 参数探针：读全量参数值 / 强制写一个参数，用于排查渲染异常 */
+      params: (re) => {
+        if (!model || !model.parameters) return null;
+        const rx = re ? new RegExp(re) : null;
+        const o = {};
+        model.parameters.ids.forEach((id, i) => { if (!rx || rx.test(id)) o[id] = +(+model.parameters.values[i]).toFixed(4); });
+        return o;
+      },
+      setParam: (id, v) => { setParamById(id, v); return getParamById(id); },
+      /* 把参数钉在帧末：截图验证闭眼/表情时不被其它层覆盖 */
+      pin: (o) => { smokePin = o && typeof o === 'object' ? Object.assign({}, o) : null; return smokePin; },
+      /* 绘制件显隐探针：用于确认闭眼兜底是否真的写到 model.drawables */
+      drawableProbe: () => {
+        if (!model || !model.drawables) return null;
+        const op = model.drawables.opacities || [];
+        const out = [];
+        (drawableNames || []).forEach((n, i) => {
+          if (/eye close|eyewhite|irides|eyelash/i.test(n)) out.push({ i, n, op: +(+op[i]).toFixed(3), ma: model._meshes && model._meshes[i] ? +(+model._meshes[i].alpha).toFixed(3) : null, vis: model._meshes && model._meshes[i] ? !!model._meshes[i].visible : null, flag: model.drawables.dynamicFlags ? model.drawables.dynamicFlags[i] : null });
+        });
+        return { count: op.length, names: drawableNames ? drawableNames.length : 0, eye: out };
+      },
+      /* 渲染顺序探针：本模型的 renderOrder 会随参数变化（眨眼时眼白会翻到虹膜前面） */
+      renderOrder: (re) => {
+        if (!model || !model._coreModel) return null;
+        const d = model._coreModel.drawables, rx = new RegExp(re), o = {};
+        (drawableNames || []).forEach((n, i) => { if (rx.test(n)) o[n] = d.renderOrders[i]; });
+        return o;
+      },
+      /* 网格几何探针：看某个绘制件的顶点包围盒（判断它是不是被缩没了） */
+      meshBox: (re) => {
+        if (!model || !model._meshes) return null;
+        const rx = new RegExp(re);
+        const o = {};
+        (drawableNames || []).forEach((n, i) => {
+          if (!rx.test(n)) return;
+          const me = model._meshes[i];
+          const v = (me && me.vertices) || null;
+          if (!v || !v.length) { o[n] = null; return; }
+          let x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
+          for (let k = 0; k < v.length; k += 2) {
+            x0 = Math.min(x0, v[k]); x1 = Math.max(x1, v[k]);
+            y0 = Math.min(y0, v[k + 1]); y1 = Math.max(y1, v[k + 1]);
+          }
+          o[n] = [x0, y0, x1, y1].map(t => +t.toFixed(2));
+        });
+        return o;
+      },
+      /* 命中探针：验证 alpha 轮廓命中是否生效 */
+      hitTest: (pts) => {
+        const b = modelBounds();
+        const out = { hasMask: !!(hitMask && hitMask.data), maskSize: hitMask ? [hitMask.w, hitMask.h] : null,
+                      avatar: avatar ? [avatar.x, avatar.y] : null, bounds: b ? [b.x, b.y, b.width, b.height] : null, pts: [] };
+        for (const [x, y] of (pts || [])) out.pts.push([x, y, !!pointHitsAvatar(x, y)]);
+        return out;
+      },
+      /* 物理开关探针：PSD2Live 自动生成的 physical 规则（31 组/122 输入）互相
+         耦合，是"静止抽搐、形变破碎"的高危来源。这里可整体停用来做 A/B 对照。 */
+      togglePhysics: (on) => {
+        if (!model) return null;
+        const rig = model._physicsRig;
+        if (!rig) return 'no-rig';
+        const was = model._physicsRig;
+        model._physicsRig = on ? (model.__savedRig || rig) : null;
+        if (!on) model.__savedRig = was;
+        return { was: !!was, now: !!model._physicsRig };
+      },
+      /* 形变探针：把某参数推到 ±1，返回每个部件顶点相对静止的位移量。
+         用来查"挥手时袖子动了手没动"这类部件绑定缺失。 */
+      deformProbe: (param, val) => {
+        if (!model || !model._coreModel) return null;
+        const d = model._coreModel.drawables;
+        const snap = () => d.vertexPositions.map((v) => Array.from(v));
+        // 静止：全部参数归默认
+        const ps = model._coreModel.parameters;
+        const defs = ps.defaultValues ? Array.from(ps.defaultValues) : ps.ids.map(() => 0);
+        ps.ids.forEach((id, i) => { ps.values[i] = defs[i]; });
+        model._coreModel.update();
+        const a = snap();
+        const pi = ps.ids.indexOf(param);
+        if (pi < 0) return { error: 'no param ' + param };
+        ps.values[pi] = val;
+        model._coreModel.update();
+        const b = snap();
+        const out = {};
+        (drawableNames || []).forEach((n, i) => {
+          let max = 0, sum = 0, cnt = 0;
+          const aa = a[i] || [], bb = b[i] || [];
+          for (let k = 0; k < Math.min(aa.length, bb.length); k += 2) {
+            const dx = bb[k] - aa[k], dy = bb[k + 1] - aa[k + 1];
+            const dist = Math.hypot(dx, dy);
+            if (dist > max) max = dist; sum += dist; cnt++;
+          }
+          out[n] = [+(max).toFixed(2), +(sum / Math.max(1, cnt)).toFixed(3)];
+        });
+        return out;
+      },
+      /* 顶点结构探针：各部件网格顶点数是否统一（决定能否做整体联动形变） */
+      vertexInfo: () => {
+        if (!model || !model._coreModel || !model._meshes) return null;
+        const d = model._coreModel.drawables, out = {};
+        (drawableNames || []).forEach((n, i) => {
+          const vp = d.vertexPositions[i] || [];
+          out[n] = { v: vp.length / 2, idx: d.indices[i] ? d.indices[i].length : 0,
+                     me: model._meshes[i] && model._meshes[i].vertices ? model._meshes[i].vertices.length / 2 : 0 };
+        });
+        return out;
+      },
+      /* 临时改某类绘制件的透明度（排查"被谁盖住"用） */
+      dimDrawable: (re, a) => {
+        if (!model || !model._meshes) return null;
+        const rx = new RegExp(re), done = [];
+        (drawableNames || []).forEach((n, i) => {
+          const me = model._meshes[i];
+          if (me && rx.test(n)) { me._dbgAlpha = a; done.push(n); }
+        });
+        return done;
+      },
+      /* 临时去掉某类绘制件的裁剪遮罩，用于定位"虹膜被眼白裁掉"这类问题 */
+      maskClear: (re) => {
+        if (!model || !model._coreModel) return null;
+        const d = model._coreModel.drawables, rx = new RegExp(re);
+        const done = [];
+        d.ids.forEach((id, i) => {
+          const n = String((drawableNames || [])[i] || '');
+          if (!rx.test(n) && !rx.test(String(id))) return;
+          if (d.maskCounts) { d.maskCounts[i] = 0; done.push(n || id); }
+        });
+        return done;
+      },
+      /* 列出全部绘制件的遮罩数（定位"某层被错误裁剪出矩形空洞"用） */
+      maskAll: () => {
+        if (!model || !model._coreModel) return null;
+        const d = model._coreModel.drawables;
+        const out = [];
+        d.ids.forEach((id, i) => {
+          const n = String((drawableNames || [])[i] || '');
+          out.push({ i, n, id: String(id), mask: d.maskCounts ? d.maskCounts[i] : null,
+                     order: d.renderOrders ? d.renderOrders[i] : null });
+        });
+        return out;
+      },
+      /* 视线链探针：看光标 → gaze → 头/眼 每一跳的实际数值 */
+      gazeProbe: () => ({
+        cursor: lastCursor, inside: mouseInside,
+        gaze: [+gazeX.toFixed(3), +gazeY.toFixed(3)],
+        cur: [+gazeCurX.toFixed(3), +gazeCurY.toFixed(3)],
+        pan: [+panX.toFixed(3), +panY.toFixed(3)],
+        params: {
+          angleX: +getParamById('ParamAngleX').toFixed(2),
+          angleY: +getParamById('ParamAngleY').toFixed(2),
+          angleZ: +getParamById('ParamAngleZ').toFixed(2),
+          eyeBallX: +getParamById('ParamEyeBallX').toFixed(3),
+          bodyX: +getParamById('ParamBodyAngleX').toFixed(2),
+        },
+      }),
+      /* 参数上下限：设计新动作时确认某个参数能推多远 */
+      paramDefs: (re) => {
+        if (!model || !model.parameters) return null;
+        const rx = re ? new RegExp(re) : null;
+        const p = model.parameters, o = {};
+        p.ids.forEach((id, i) => {
+          if (rx && !rx.test(id)) return;
+          o[id] = [p.minimumValues[i], p.maximumValues[i], p.defaultValues[i]];
+        });
+        return o;
+      },
+      /* 遮罩关系 + 可见性开关：排查 drawable 被裁掉还是被盖住 */
+      maskOf: () => {
+        if (!model || !model._coreModel) return null;
+        const cm = model._coreModel, d = cm.drawables;
+        const nested = d.masks && d.masks.length && d.masks[0] && typeof d.masks[0] === 'object';
+        const o = {}; let at = 0;
+        d.ids.forEach((id, i) => {
+          const n = d.maskCounts[i] || 0;
+          if (n > 0) {
+            const idx = nested ? Array.prototype.slice.call(d.masks[i] || [])
+              : Array.prototype.slice.call(d.masks, at, at + n);
+            o[id] = idx.map((j) => d.ids[j] || ('#' + j));
+          }
+          at += n;
+        });
+        return { shape: nested ? 'nested' : 'flat', total: d.masks ? d.masks.length : 0, map: o };
+      },
+      setVisible: (id, v) => {
+        if (!model || !model._meshes) return false;
+        const m = model.getModelMeshById ? model.getModelMeshById(id) : null;
+        if (!m) return false;
+        m.visible = !!v; return true;
+      },
+      dropMask: (id) => {
+        if (!model || !model._meshes) return false;
+        const m = model.getModelMeshById ? model.getModelMeshById(id) : null;
+        if (!m) return false;
+        m.mask = null; return true;
+      },
+      ambient: (now) => { lastAmbientCheck = 0; maybeImprovise(now || Date.now()); return lastImprovInfo; },
+      /* 布局探针：舞台/画布分辨率/模型变换/可见包围盒，用来核对"画质与大小"到底卡在哪一层 */
+      layout: () => {
+        const d = model && model._coreModel && model._coreModel.drawables;
+        let content = null;
+        if (d && d.vertexPositions) {
+          let x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
+          d.ids.forEach((id, i) => {
+            const vs = d.vertexPositions[i] || [];
+            for (let k = 0; k < vs.length; k += 2) {
+              const x = vs[k], y = vs[k + 1];
+              if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+              if (x < x0) x0 = x; if (x > x1) x1 = x;
+              if (y < y0) y0 = y; if (y > y1) y1 = y;
+            }
+          });
+          content = x0 < 1e9 ? [Math.round(x0), Math.round(y0), Math.round(x1), Math.round(y1)] : null;
+        }
+        const b = modelBounds();
+        return {
+          stage: [stageW, stageH],
+          dpr: window.devicePixelRatio || 1,
+      canvas: app ? [app.renderer.width, app.renderer.height, app.renderer.resolution] : null,
+      /* 无 GUI 环境下的 WebGL 抓屏兜底：同一 tick 内强制重绘后立刻读回。 */
+      grab: () => {
+        if (!app || !app.view || !app.view.toDataURL) return null;
+        try { app.renderer.render(app.stage); return app.view.toDataURL('image/png'); }
+        catch (e) { return null; }
+      },
+      /* Pixi 离屏提取：WebGL 表面不可抓取时最后的截图通道。 */
+      grab2: () => {
+        if (!app || !app.renderer || !app.renderer.extract) return null;
+        try {
+          const c = app.renderer.extract.canvas(app.stage);
+          return c && c.toDataURL ? c.toDataURL('image/png') : null;
+        } catch (e) { return null; }
+      },
+      model: model ? [Math.round(model.width), Math.round(model.height),
+            +(+model.scale.x).toFixed(4), Math.round(model.position.x), Math.round(model.position.y)] : null,
+          bounds: b ? [Math.round(b.x), Math.round(b.y), Math.round(b.width), Math.round(b.height)] : null,
+          content,
+        };
+      },
+      debugHide: (re) => { meshDebugHide = re || null; return meshDebugHide; },
+      debugOnly: (name) => { meshDebugHide = null; meshDebugOnly = name || null; return meshDebugOnly; },
+      setHeadwear: (v) => { hideHeadwear = v !== false; return hideHeadwear; },
+      /* 模型内部结构探针：排查贴图页、绘制顺序、遮罩、部件不透明度 */
+      modelInfo: (re) => {
+        if (!model || !model._coreModel) return null;
+        const cm = model._coreModel, d = cm.drawables, p = cm.parts;
+        const rx = re ? new RegExp(re, 'i') : null;
+        const keep = (id) => !rx || rx.test(id);
+        const v0 = d.vertexPositions && d.vertexPositions[0];
+        return {
+          textures: (model.textures || []).map((t) => ({ valid: !!t.valid, w: t.width, h: t.height })),
+          debugV0: v0 ? { type: Object.prototype.toString.call(v0), len: v0.length,
+            sample: Array.from(v0).slice(0, 8), keys: Object.keys(v0).slice(0, 8) } : null,
+          drawables: d.ids.map((id, i) => ({
+            id, order: d.renderOrders ? d.renderOrders[i] : null,
+            tex: d.textureIndices ? d.textureIndices[i] : null,
+            masks: d.maskCounts ? d.maskCounts[i] : null,
+            op: d.opacities ? d.opacities[i] : null,
+            uv: (() => {
+              const me = model && model._meshes && model._meshes[i];
+              const uv = me && me.uvs ? me.uvs : null;
+              if (!uv || !uv.length) return null;
+              let u0 = 1e9, v0 = 1e9, u1 = -1e9, v1 = -1e9;
+              for (let k = 0; k < uv.length; k += 2) {
+                if (!Number.isFinite(uv[k]) || !Number.isFinite(uv[k + 1])) continue;
+                if (uv[k] < u0) u0 = uv[k]; if (uv[k] > u1) u1 = uv[k];
+                if (uv[k + 1] < v0) v0 = uv[k + 1]; if (uv[k + 1] > v1) v1 = uv[k + 1];
+              }
+              return [+u0.toFixed(3), +v0.toFixed(3), +u1.toFixed(3), +v1.toFixed(3)];
+            })(),
+            vtx: (() => {
+              /* 顶点包围盒：本框架 vertexPositions 是「每个 drawable 一个 Float32Array」，
+                 不是所有部件连排的大数组；早期探针按大数组读，全是 NaN。 */
+              const vs = d.vertexPositions[i] || [];
+              let x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
+              for (let k = 0; k < vs.length; k += 2) {
+                const x = vs[k], y = vs[k + 1];
+                if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+                if (x < x0) x0 = x; if (x > x1) x1 = x;
+                if (y < y0) y0 = y; if (y > y1) y1 = y;
+              }
+              return x0 < 1e9 ? [+x0.toFixed(3), +y0.toFixed(3), +x1.toFixed(3), +y1.toFixed(3)] : null;
+            })(),
+          })).filter((x) => keep(x.id)),
+          parts: p.ids.map((id, i) => ({ id, op: p.opacities[i] })).filter((x) => keep(x.id)),
+        };
+      },
+    };
+  }
+  boot();
+})();
+</script>
+</body>
+</html>

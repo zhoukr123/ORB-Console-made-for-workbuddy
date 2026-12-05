@@ -160,8 +160,17 @@ export function ingestPlugin(input = {}, ctx = {}) {
   }
 
   const push = (res, fidelity) => {
-    if (res && res.ok && res.manifest) plugins.push({ manifest: res.manifest, fidelity });
-    else if (res && !res.ok) warnings.push(res.error || res.reason || "adapt-failed");
+    if (res && res.ok && res.manifest) {
+      /* 人工确认随清单传到真实闸门：确认前 generated / imported 只到 candidate_ready，
+         host.register 会拒绝把它注册成可执行能力。 */
+      const manifest = {
+        ...res.manifest,
+        candidateApprovedBy: String(
+          res.manifest.candidateApprovedBy || ctx.candidateApprovedBy || ctx.approvedBy || "",
+        ),
+      };
+      plugins.push({ manifest, fidelity });
+    } else if (res && !res.ok) warnings.push(res.error || res.reason || "adapt-failed");
   };
 
   // 1) 生成物（DeepSeekHarness 三段式）——可执行
@@ -243,6 +252,9 @@ export function dryRunManifest(gate, input = {}, ctx = {}) {
       ok: Boolean(v && v.ok),
       code: (v && v.code) || "",
       reasons: (v && v.reasons) || [],
+      candidateState: (v && v.candidateState) || "",
+      executable: Boolean(v && v.executable),
+      adoptedBy: (v && v.adoptedBy) || "",
     };
   });
   return {

@@ -1,0 +1,265 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>ORB VRM 桌宠</title>
+<style>
+  html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: transparent; }
+  body { -webkit-user-select: none; user-select: none; }
+  #avatar { position: absolute; left: 0; top: 0; width: 340px; height: 450px; cursor: default; will-change: transform; }
+  #stage { width: 100%; height: 100%; display: block; }
+  #status { position: absolute; left: 8px; top: 8px; color: #fff; font: 12px sans-serif; text-shadow: 0 1px 3px #000; display: none; }
+  body.debug #status { display: block; }
+</style>
+<script type="importmap">
+{
+  "imports": {
+    "three": "/vrm/three.module.js",
+    "three/addons/": "/vrm/addons/",
+    "@pixiv/three-vrm": "/vrm/three-vrm.module.js"
+  }
+}
+</script>
+</head>
+<body>
+<div id="avatar"><canvas id="stage"></canvas></div>
+<div id="status">loading…</div>
+<script type="module">
+import * as THREE from 'three';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { VRMLoaderPlugin, VRMUtils } from '@pixiv/three-vrm';
+
+const $ = (s) => document.querySelector(s);
+const status = (t) => { $('#status').textContent = t; console.log('[vrm-pet]', t); };
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const lerp = (a, b, t) => a + (b - a) * t;
+
+const avatar = $('#avatar');
+const canvas = $('#stage');
+const SIZE_W = 340, SIZE_H = 450;
+const state = {
+  x: Math.round(innerWidth * 0.62), y: Math.round(innerHeight * 0.32),
+  dragging: false, dragStart: null, hit: false, vrm: null,
+  cursor: null, gazeTarget: new THREE.Vector3(0, 0.62, 1.6),
+};
+
+function place() {
+  state.x = clamp(state.x, -SIZE_W * 0.15, innerWidth - SIZE_W * 0.85);
+  state.y = clamp(state.y, 0, Math.max(0, innerHeight - SIZE_H * 0.55));
+  avatar.style.transform = `translate(${state.x.toFixed(1)}px, ${state.y.toFixed(1)}px)`;
+}
+place();
+
+/* ---------- three-vrm ---------- */
+const renderer = new THREE.WebGLRenderer({ canvas, alpha: true, antialias: true, preserveDrawingBuffer: false });
+renderer.setPixelRatio(1);
+renderer.setClearColor(0x000000, 0);
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.setSize(SIZE_W, SIZE_H, false);
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(30, SIZE_W / SIZE_H, 0.01, 100);
+camera.position.set(0, 0.60, 2.35);
+camera.lookAt(0, 0.585, 0);
+scene.add(new THREE.HemisphereLight(0xffffff, 0x8899aa, 2.1));
+const key = new THREE.DirectionalLight(0xffffff, 1.4);
+key.position.set(1, 2, 2);
+scene.add(key);
+const fill = new THREE.DirectionalLight(0xcfe0ff, 0.5);
+fill.position.set(-1, 1, 1);
+scene.add(fill);
+
+const raycaster = new THREE.Raycaster();
+const ndc = new THREE.Vector2();
+
+/* ---------- 射线命中：真实几何，不用画布像素 ---------- */
+function screenToNdc(px, py) {
+  const r = canvas.getBoundingClientRect();
+  ndc.set(((px - r.left) / r.width) * 2 - 1, -((py - r.top) / r.height) * 2 + 1);
+  return ndc.x >= -1 && ndc.x <= 1 && ndc.y >= -1 && ndc.y <= 1;
+}
+function hitTest(px, py) {
+  if (!state.vrm || !screenToNdc(px, py)) return false;
+  raycaster.setFromCamera(ndc, camera);
+  const hits = raycaster.intersectObject(state.vrm.scene, true);
+  return !!(hits && hits.length);
+}
+function reportInteractive(hit) {
+  if (hit === state.hit) return;
+  state.hit = hit;
+  if (window.orb && window.orb.petInteractive) window.orb.petInteractive(hit);
+}
+
+/* ---------- 表情：VRM preset ---------- */
+let exprLock = 0;   // 当前临时表情到期时间
+function setExpr(name, value) {
+  const mgr = state.vrm && state.vrm.expressionManager;
+  if (!mgr) return;
+  try { mgr.setValue(name, value); } catch (e) {}
+}
+function clearExpr() {
+  const mgr = state.vrm && state.vrm.expressionManager;
+  if (!mgr) return;
+  const names = ['happy','angry','sad','surprised','aa','oh','ee','blink','blinkLeft','blinkRight'];
+  for (const n of names) { try { mgr.setValue(n, 0); } catch (e) {} }
+}
+const EXPR_MAP = {
+  joy:'happy', happy:'happy', smile:'happy', love:'happy',
+  angry:'angry', mad:'angry', sad:'sad', surprise:'surprised', surprised:'surprised',
+  blink:'blink', neutral:'',
+};
+function playExpr(name, holdMs = 2200) {
+  clearExpr();
+  const k = EXPR_MAP[String(name || '').toLowerCase()];
+  if (k) setExpr(k, 1);
+  exprLock = performance.now() + holdMs;
+}
+
+function onEvent(name, fn) {
+  if (window.orb && typeof window.orb[name] === 'function') {
+    window.orb[name]((v) => { try { fn(v); } catch (e) { console.warn('[vrm-pet]', name, e); } });
+  }
+}
+
+function load() {
+  // .moc3 后缀：live2dServer 旧白名单已放行；VRM 本质是 GLB 二进制，加载器按魔数识别
+  const url = '/vrm/orb_vrm_low3.moc3';
+  const loader = new GLTFLoader();
+  loader.register((parser) => new VRMLoaderPlugin(parser));
+  loader.load(url,
+    (gltf) => {
+      const vrm = gltf.userData.vrm;
+      VRMUtils.removeUnnecessaryVertices(gltf.scene);
+      VRMUtils.combineSkeletons(gltf.scene);
+      VRMUtils.rotateVRM0(vrm);
+      scene.add(vrm.scene);
+      state.vrm = vrm;
+      window.__vrmPet.vrm = vrm;
+      status('VRM ready');
+      if (window.orb && window.orb.petReady) window.orb.petReady(true);
+    },
+    (p) => status('loading ' + Math.round(p.loaded / Math.max(p.total, 1) * 100) + '%'),
+    (e) => { status('load failed: ' + (e?.message || e)); if (window.orb && window.orb.petReady) window.orb.petReady(false); }
+  );
+}
+
+/* ---------- 桥接事件 ---------- */
+onEvent('onCharacterExpression', (s) => {
+  const id = typeof s === 'string' ? s : (s && (s.expression || s.emotion));
+  if (!id) return;
+  // 口型优先：文本驱动的 aa/oh/ee 走短时间
+  if (/^(aa|ah|oh|oo|ee|ii)$/i.test(id)) { clearExpr(); setExpr(id.toLowerCase() === 'oo' ? 'oh' : id.toLowerCase(), 0.9); exprLock = performance.now() + 300; }
+  else playExpr(id, 2400);
+});
+onEvent('onPetCursor', (p) => {
+  if (!p || !Number.isFinite(p.x)) {
+    state.cursor = null;
+    reportInteractive(false);
+    return;
+  }
+  state.cursor = p;
+  if (!state.dragging) reportInteractive(hitTest(p.x, p.y));
+  else reportInteractive(true);
+  // 视线目标：光标射线落在角色前方 1.6m 平面上的点
+  if (screenToNdc(p.x, p.y)) {
+    raycaster.setFromCamera(ndc, camera);
+    raycaster.ray.at(1.6, state.gazeTarget);
+  } else {
+    state.gazeTarget.set(0, 0.62, 1.6);
+  }
+});
+onEvent('onMotion', (on) => { document.documentElement.classList.toggle('no-motion', !on); });
+
+/* ---------- 鼠标：拖拽 + 点击 ---------- */
+canvas.addEventListener('pointerdown', (e) => {
+  if (!hitTest(e.clientX, e.clientY)) return;
+  state.dragging = true;
+  state.dragStart = { x: e.clientX, y: e.clientY, ox: state.x, oy: state.y, moved: 0 };
+  canvas.setPointerCapture(e.pointerId);
+  avatar.style.cursor = 'grabbing';
+  reportInteractive(true);
+});
+canvas.addEventListener('pointermove', (e) => {
+  if (!state.dragging || !state.dragStart) return;
+  const dx = e.clientX - state.dragStart.x, dy = e.clientY - state.dragStart.y;
+  state.dragStart.moved = Math.max(state.dragStart.moved, Math.abs(dx) + Math.abs(dy));
+  state.x = state.dragStart.ox + dx;
+  state.y = state.dragStart.oy + dy;
+  place();
+});
+canvas.addEventListener('pointerup', (e) => {
+  if (!state.dragging) return;
+  const moved = state.dragStart ? state.dragStart.moved : 999;
+  state.dragging = false;
+  avatar.style.cursor = 'default';
+  try { canvas.releasePointerCapture(e.pointerId); } catch {}
+  if (moved < 6) {           // 视为点击 → 摸头反应
+    playExpr('happy', 1500);
+    if (window.orb && window.orb.petOpenPanel) window.orb.petOpenPanel();
+  }
+  refreshHit();
+});
+function refreshHit() {
+  if (state.cursor && Number.isFinite(state.cursor.x)) reportInteractive(hitTest(state.cursor.x, state.cursor.y));
+  else reportInteractive(false);
+}
+window.addEventListener('resize', () => { place(); refreshHit(); });
+
+/* ---------- 动态表演循环 ---------- */
+const head = () => state.vrm && state.vrm.humanoid && state.vrm.humanoid.getRawBoneNode('head');
+let blinkAt = performance.now() + 2200, blinkUntil = 0;
+let nextGesture = performance.now() + 6000;
+let last = performance.now();
+function tick(now) {
+  requestAnimationFrame(tick);
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  if (!state.vrm) { renderer.render(scene, camera); return; }
+
+  // 弹簧骨物理 + 表情插值
+  try { state.vrm.update(dt); } catch (e) {}
+
+  // 呼吸：整体轻微上下 + 缩放
+  const breath = Math.sin(now / 1600);
+  state.vrm.scene.position.y = breath * 0.006;
+  const sc = 1 + breath * 0.004;
+  state.vrm.scene.scale.set(sc, sc, sc);
+
+  // 头部微动（自然感）
+  const h = head();
+  if (h) {
+    h.rotation.y = Math.sin(now / 3400) * 0.09;
+    h.rotation.x = Math.sin(now / 2700) * 0.045 + breath * 0.01;
+    h.rotation.z = Math.sin(now / 4100) * 0.03;
+  }
+
+  // 视线跟随
+  try {
+    if (state.vrm.lookAt) state.vrm.lookAt.lookAt(state.gazeTarget);
+  } catch (e) {}
+
+  // 眨眼
+  if (now > blinkUntil && now > blinkAt) { setExpr('blink', 1); blinkUntil = now + 130; }
+  else if (blinkUntil && now >= blinkUntil) { setExpr('blink', 0); blinkUntil = 0; blinkAt = now + 2000 + Math.random() * 2600; }
+
+  // 临时表情到期归零
+  if (exprLock && now >= exprLock) { clearExpr(); exprLock = 0; }
+
+  // 随机小动作（表情），让角色不呆板
+  if (now > nextGesture) {
+    const pool = ['happy','happy','surprised','angry','relaxed',''];
+    const g = pool[Math.floor(Math.random() * pool.length)];
+    if (g) playExpr(g, 1400 + Math.random() * 900);
+    nextGesture = now + 5500 + Math.random() * 5500;
+  }
+
+  renderer.render(scene, camera);
+}
+requestAnimationFrame(tick);
+load();
+state.hitTest = hitTest;   // 调试/自测钩子
+window.__vrmPet = state;
+</script>
+</body>
+</html>

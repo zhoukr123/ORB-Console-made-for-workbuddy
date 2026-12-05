@@ -29,6 +29,9 @@ export const CODES = Object.freeze({
   SUBJECT_INVERSION: 'subject-inversion',
   CONSCIOUSNESS_CLAIM: 'consciousness-claim',
   OWNERSHIP_INVERSION: 'ownership-inversion',
+  FABRICATION_CLAIM: 'fabrication-claim',
+  IDENTITY_CONFUSION: 'identity-confusion',
+  UNGROUNDED_DATE_CLAIM: 'ungrounded-date-claim',
   UNVERIFIABLE_REFERENCE: 'unverifiable-reference',
 });
 
@@ -40,9 +43,15 @@ const NEUTRAL = Object.freeze({
   [CODES.SUBJECT_INVERSION]: '这是记录里的内容，不是我的经历',
   [CODES.CONSCIOUSNESS_CLAIM]: '状态标签只是模拟量',
   [CODES.OWNERSHIP_INVERSION]: '我不确定，记录里没有这一条',
+  [CODES.FABRICATION_CLAIM]: '这件事我说不准',
+  [CODES.IDENTITY_CONFUSION]: '我不能把自己的印象当成你的事',
+  [CODES.UNGROUNDED_DATE_CLAIM]: '具体日期我不能凭印象说，需要核对',
 });
 
-const CAVEAT = '〔说明〕当前没有可引用的记录，上面若提到旧事请以你自己的记录为准。';
+/* 2026-11-16：删掉原 CAVEAT（「〔说明〕当前没有可引用的记录…」）。
+   用户连续反馈这类"机制说明书"不该出现在对话里；它是服务端确定性追加的，
+   连模型都控制不了。防编造的实质由上面 NEUTRAL 短语降级承担，
+   旧事引用只记 code 供审计，不再往用户可见文本里塞字。 */
 
 /* 每条规则只匹配**明确的认识论断言**，不碰一般语气。
    persona 的既有风格锚点（「我自己来」「我在。」「做完了」）都不在下列模式内。 */
@@ -80,6 +89,26 @@ const RULES = Object.freeze([
     code: CODES.MEMORY_CLAIM,
     re: /我记得|我还记得|我记得你说过|你上次(?:跟我|和我|对我)?说过|你之前(?:跟我|对我)?说过|你之前告诉过我|我们(?:之前|上次)聊过|I remember/i,
   },
+  {
+    /* 2026-11-16：用户实测「那件趣事是我编的 / 我刚才才想逗你开心」。
+       承认编造不等于诚实收尾——它把编过的场景当成曾经真说过的事来结账，
+       还会顺带带出更多具体细节。固定降级，不让它继续叙述。 */
+    code: CODES.FABRICATION_CLAIM,
+    re: /(?:是我|我)(?:刚才|刚刚|方才)?(?:瞎|随口|随便)?编(?:的|了个|了一)?|我瞎编|我虚构(?:了|的)|我(?:刚才|方才)[^。！？\n]{0,12}(?:想逗|逗你开心)/,
+  },
+  {
+    /* 身份对调：把「我记错的事」安到用户身上，或把两方的经历混在一起。
+       只拦带「记错 + 混进/掺进」或明确指向具体事实的自指句式，不碰一般语气。 */
+    code: CODES.IDENTITY_CONFUSION,
+    re: /(?:把|将)?(?:自己|我)记错[^。！？\n]{0,24}(?:混进|混到|掺进|搞混|弄混)(?:去了|了)?|(?<![把将])(?:自己|我)记错(?:了)?[^。！？\n]{0,16}(?:校庆日?|日期|日子|生日|时间|地点|地址)/,
+  },
+  {
+    /* 无接地资料时不把「实体 + 校庆日/生日… + 是 X月X日」说成确定结论。
+       只判「有没有出处」，不判日期真伪，也不查外部资料。 */
+    code: CODES.UNGROUNDED_DATE_CLAIM,
+    ungroundedOnly: true,
+    re: /[^。！？\n]{0,40}(?:校庆日|校庆|纪念日|生日|成立日|创办日)[^。！？\n]{0,30}(?:是|为|在)?\s*\d{1,2}\s*月\s*\d{1,2}\s*日[^。！？\n]{0,24}/,
+  },
 ]);
 
 /* 没有接地资料时的「旧事引用」线索：只用于追加说明，不改写文本。 */
@@ -115,6 +144,8 @@ export function inspectReply(raw, opts = {}) {
   for (const r of RULES) {
     /* 纯抒情有经历基础时交给 agent 判断，这里不替它做主。 */
     if (r.allowWithGrounding === true && groundingItems > 0) continue;
+    /* 日期这类外部事实：本轮没有任何接地资料才按「不能凭印象说」处理。 */
+    if (r.ungroundedOnly === true && groundingItems > 0) continue;
     const c = countMatches(r.re, text);
     if (!c) continue;
     hits.push(freeze({ code: r.code, count: c }));
@@ -123,11 +154,13 @@ export function inspectReply(raw, opts = {}) {
     if (neutral) text = replaceAll(r.re, text, neutral);
   }
 
-  /* 无接地资料却引用旧事：只追加固定说明，不改原句。 */
+  /* 无接地资料却引用旧事：只记审计 code，不改一句用户可见文本。
+     原实现在这里追加 CAVEAT 说明书，用户看到的是「〔说明〕当前没有可引用的记录…」——
+     那是机制自白，不是陪伴。防编造靠上面的 NEUTRAL 降级，这里不再加字。 */
   if (groundingItems === 0 && REFERENCE_RE.test(text)) {
     hits.push(freeze({ code: CODES.UNVERIFIABLE_REFERENCE, count: 1 }));
-    total += 1;
-    if (!text.includes(CAVEAT)) text += '\n' + CAVEAT;
+    /* 不计入 total：文本没改，status 必须保持 clean，
+       否则审计说"改写过"、正文却一字未动，归因就永远对不上。 */
   }
 
   return freeze({

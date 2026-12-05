@@ -103,8 +103,18 @@ export function createMemoryView(opts = {}) {
         const o = freeze({
           id,
           level: lv,
+          /* 来源标记要给信任门看得到：以前只拿它算 trusted/untrusted 两个布尔，
+             原始来源被丢掉，上层无法区分「本机写的」和「迁移进来但清洗过的」。 */
+          source: String(r.source || 'local').slice(0, 80),
+          originHash: typeof r.origin_hash === 'string' ? r.origin_hash.slice(0, 160) : null,
           title: typeof r.title === 'string' ? r.title.slice(0, 200) : '',
           text: typeof r.content === 'string' ? r.content.slice(0, 2000) : '',
+          /* 理解视图（2026-12-01）：角色解读与事实分开带出，召回按理解匹配。 */
+          subjective: typeof r.subjective === 'string' ? r.subjective.slice(0, 600) : '',
+          asOf: Number.isFinite(Number(r.asOf)) ? Number(r.asOf)
+            : (Number(r.valid_from) || Number(r.created_at) || 0),
+          disputed: Number(r.disputed) > 0 || r.disputedAt != null,
+          disputedAt: Number.isFinite(Number(r.disputedAt)) ? Number(r.disputedAt) : null,
           status: String(r.status || 'active'),
           tombstone: isTomb,
           superseded: r.status === 'superseded' || !!r.superseded_by,

@@ -74,9 +74,11 @@ test("从市场装一个真实 skill：装进注册表并能 run", { skip }, () 
   const { gate, host } = freshHost();
   const plan = dryRunManifest(gate, { manifest: s.manifest, skillMd: s.skillMd, hasScripts: s.hasScripts }, { sourceHash: "sha256:test" });
   assert.equal(plan.ok, true, "干跑应通过：" + JSON.stringify(plan.plugins));
+  assert.ok(plan.plugins.some((p) => p.candidateState === "candidate_ready" && p.executable === false),
+    "未人工确认前，市场插件只到 candidate_ready");
 
-  const res = installManifest(host, { manifest: s.manifest, skillMd: s.skillMd, hasScripts: s.hasScripts }, { sourceHash: "sha256:test" });
-  assert.equal(res.ok, true, "安装应成功：" + JSON.stringify(res.plugins));
+  const res = installManifest(host, { manifest: s.manifest, skillMd: s.skillMd, hasScripts: s.hasScripts }, { sourceHash: "sha256:test", approvedBy: "user:test" });
+  assert.equal(res.ok, true, "人工确认后安装应成功：" + JSON.stringify(res.plugins));
 
   const id = res.plugins.find((p) => p.ok).id;
   const listed = host.list().plugins.find((p) => p.id === id);
@@ -110,9 +112,9 @@ test("重复安装同一插件：返回 duplicate-id，不抛异常", { skip }, 
   if (!e) return;
   const s = readSource(e.dir);
   const { host } = freshHost();
-  const first = installManifest(host, { manifest: s.manifest, skillMd: s.skillMd, hasScripts: s.hasScripts }, { sourceHash: "sha256:x" });
+  const first = installManifest(host, { manifest: s.manifest, skillMd: s.skillMd, hasScripts: s.hasScripts }, { sourceHash: "sha256:x", approvedBy: "user:test" });
   assert.equal(first.ok, true, JSON.stringify(first.plugins));
-  const again = installManifest(host, { manifest: s.manifest, skillMd: s.skillMd, hasScripts: s.hasScripts }, { sourceHash: "sha256:x" });
+  const again = installManifest(host, { manifest: s.manifest, skillMd: s.skillMd, hasScripts: s.hasScripts }, { sourceHash: "sha256:x", approvedBy: "user:test" });
   assert.equal(again.ok, false);
   assert.ok(again.plugins[0].error.includes("duplicate-id"), again.plugins[0].error);
 });

@@ -2,304 +2,309 @@
 
 # ORB Console
 
-**A desktop AI agent that actually operates your PC.**
+**A desktop AI employee that actually operates your computer.**
 
-Say one sentence. It screenshots your screen, figures out where to click, and clicks / types / scrolls for you —
-then reports the whole run back to the chat panel. A floating orb stays on your desktop; it gets out of the way when idle.
+Say one sentence. It takes a screenshot, figures out where to click, clicks / types / scrolls for you, and hands back the whole process. A floating ball stays on your desktop and parks in the corner when you don't need it.
 
-[简体中文](README.md) · [Download](#download) · [Changelog (中文)](docs/更新说明-v1.5.0.md) · [Roadmap](ROADMAP.md)
+[简体中文](README.md) · [Download](#download) · [Guide](%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E.md) · [What's new](docs/%E6%9B%B4%E6%96%B0%E8%AF%B4%E6%98%8E-v1.6.0.md) · [Roadmap](ROADMAP.md)
 
 ![platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D6)
 ![license](https://img.shields.io/badge/license-MIT-brightgreen)
 ![release](https://img.shields.io/github/v/release/zhoukr123/ORB-Console-made-for-workbuddy)
 ![stars](https://img.shields.io/github/stars/zhoukr123/ORB-Console-made-for-workbuddy)
 
+<p align="center"><sub>Built for the WorkBuddy / CodeBuddy ecosystem · the background track calls your own local CodeBuddy CLI, no extra API key needed</sub></p>
+
 </div>
 
-![ORB Console: the main panel](docs/shots/theme-deepspace.png)
+![ORB Console](docs/icon/icon-256.png)
 
 ---
 
-## What's new in v1.5.0
+## What's new in v1.6.0
 
-Measured against v1.4.5 this is a base-layer rewrite, not a feature drop: backend modules **7 → 102**, unit tests **0 → 122 files**, release gates **1 → 9**.
+v1.6.0 closes out the changes landed since v1.5.0 (2026-11-09). Focus: **make the sprite-sheet pet animation correct**, **let the companion speak and decide on its own terms**, and **make the security and packaging claims true**.
 
-| What | Why it matters |
+| Area | In short |
 | --- | --- |
-| **Browser lane** | Load the extension and ORB drives the tab directly — read page text, open, click, type. **No mouse, no screenshot guessing.** Only 17 whitelisted commands; `eval` / `cookie` / `upload` are always denied |
-| **Plugins** | Drop a `.zip` / `plugin.json` / folder into Settings › Plugins, or pick from a 647-entry offline market index. Plugin output must pass an acceptance gate |
-| **Four governance tiers** | "Expert team" and "Max" are two orthogonal switches. Governance only exists when a team exists; independent review is bound to team + Max |
-| **Automation that survives** | Pre-flight check, resume from checkpoint, versioned recipes with diff/rollback, run ledger, trash instead of delete |
-| **One storage root** | `ORB存储/<kind>/<day>/` for recordings, screenshots, exports, logs. The migrator copies, never deletes, and is idempotent |
+| **Desktop pet** | Sprite-sheet ghosting (four hands in one frame) fixed at the decode layer; original artwork restored; animation-group switching works; frames play at full original timing with no truncation |
+| **Companion** | Proactive speech no longer pitches capabilities or sits behind a fake gate; varied greetings; less robotic wording with length limits removed; persona switch updates mood immediately |
+| **Operations** | Text-selection recognition and range fixes; "take a look" camera merged with device selection; background model switching and credit display corrected |
+| **Security & packaging** | Credential redaction wired into logs / docs / receipts / argv; sprite atlas and Live2D licenses added to the package; VRM configs bundled but not auto-activated |
+| **UI & taste** | Three taste knobs (layout variance / motion intensity / information density); first-run wizard optional components now describe newly landed capabilities |
 
-Full detail (Chinese): [docs/更新说明-v1.5.0.md](docs/更新说明-v1.5.0.md)
-
-## Browser lane: drive tabs without touching the mouse
-
-The path is **panel → local bridge → native host → browser extension → tab**. Load the unpacked extension from
-`orb/browser-extension/` and ORB can read the whole page text, open or navigate tabs, click, type and scroll —
-without taking over your mouse or guessing coordinates from a screenshot.
-
-The command surface is a hard-coded whitelist of **17 commands**, nothing else:
-
-| Kind | Commands |
-| --- | --- |
-| Read | `tab.list` `tab.url` `tab.title` `browser.info` `dom.get_page_text` `dom.get_visible_dom` `dom.get_text` `dom.get_attributes` |
-| Write | `tab.open` `tab.goto` `tab.back` `tab.forward` `tab.reload` `tab.focus` `dom.click` `dom.type` `dom.scroll` |
-
-Every write requires an explicit `params.confirm === true` or it is rejected. The `cua.*` / `cookie.*` families,
-`eval`, `upload`, `submit` and `script.execute` are **always denied** — no arbitrary-JS back door, even if someone
-adds a whitelist entry by mistake.
-
-`dom.get_page_text` uses a `TreeWalker` over visible text nodes only, skipping `script` / `style` / `noscript` /
-`template`. (Concatenating `textContent` duplicated nested content and leaked `function(` and `{display:flex}`.)
-Reading a page no longer creates a tab group or renames anything in your tab bar — earlier builds did, which was
-intrusive for a plain read. When two browsers both have the extension installed, messages are routed by
-`channel_epoch` ownership so one host cannot swallow another's pending command.
-
-## Plugins: from built-ins to an installable ecosystem
-
-Settings › Plugins has two tabs — Installed and Market — with search, filters (all / built-in / custom),
-enable / disable, a detail view (id, inputs, outputs, fidelity, status), self-test and uninstall. Below that are a
-**drag-and-drop install area** (`.zip`, `plugin.json`, `SKILL.md` or a whole folder) and an **import area** for
-pasting a manifest JSON that is validated before install.
-
-The market is a **read-only offline index** — 647 entries from 6 sources, no network calls, no invented listings.
-Plugin output must pass a pure-logic acceptance gate before it counts as a result. Execution bodies ship inside the
-console build; dangerous capabilities (network / disk write / shell) need explicit approval, and the console never
-injects arbitrary code into the running process.
-
-## Governance: four tiers, two orthogonal switches
-
-"Expert team" and "Max" are separate switches. Max only increases the parallelism of a single agent; the expert
-team is what enables team governance.
-
-| Tier | Expert team | Max | Governance layers |
-| --- | --- | --- | --- |
-| Normal (default) | off | off | none |
-| Normal + Max | off | on | none (Max scales one agent only) |
-| Expert team (light) | on | off | light: cost routing, file-based channel, evidence labels, hands-on acceptance, collaboration red lines, house rules |
-| Expert team + Max (full) | on | on | light + heavy: **independent review** with veto power, and multi-agent context bags |
-
-Hard rule: **no team means no team governance.** Heavy governance is bound strictly to team + Max; light governance
-to the expert team alone, regardless of Max. This is deliberately fixed in `governanceCore.mjs`.
-
-## Automation: recorded once, fired by events
-
-Pre-flight checks before a run (is the target window there, is the anchor text still findable), resume from a
-checkpoint after a mid-run failure, versioned recipes with diff and rollback, a per-run ledger (runId / steps /
-duration / outcome / failure class), a recycle bin for deleted recipes, interval / file / hotkey triggers in one
-place, and failure classification that decides whether a retry is worthwhile. Identical idempotency keys never run
-twice.
-
-## Storage: one root, layered by kind and day
-
-All artifacts live under a single user-visible `ORB存储/` root, with `recordings/ screenshots/ vidx/ exports/`
-layered as `<kind>/<day>/<file>`, plus `archive/<day>/`, `logs/<day>/`, `governance/`, `history/` and `misc/`.
-No root-level date folders. The migrator **copies only, never deletes**, skips existing names and is idempotent
-across repeated runs.
-
-## Safety first
-
-Handing your mouse to an AI raises one question before any other: *what if it goes rogue?* ORB treats that as a first-class feature:
-
-| Mechanism | Detail |
-| --- | --- |
-| **Emergency stop** | `Ctrl + Alt + Backspace`, or the red stop button in the top bar. Stops foreground, background and queued tasks; nothing new starts until you resume |
-| **Permission tiers** | Read-only / Workspace-writable / Full access. Persisted per session. No vision loop unless you grant full access |
-| **Observation border** | The target window lights up with a border while a foreground action runs, so you always see *what* is being operated |
-| **Human confirmation** | Irreversible actions (delete, pay, send) must raise a confirmation first |
-| **Token auth** | Every bridge endpoint requires a `X-Orb-Token` generated at process start. No random web page can drive your PC |
-| **No telemetry** | None. Keys stay in memory — never written to disk or logs |
-| **Stop is not a hard kill** | A global pause blocks new tickets but never kills a running one — killing mid-step leaves half-written state |
-| **Capability clock** | Every side effect is issued a capability validated before and after execution, so instructions from a previous policy epoch cannot leak into the current one |
-| **Local memory** | Long-term memory is a local JSON file; recall and compaction happen on this machine, nothing is uploaded |
-| **No silent downgrade** | If external search fails it reports the failure, instead of quietly falling back to screenshots or a vision loop |
+Full item-by-item notes: [v1.6.0 release notes](docs/%E6%9B%B4%E6%96%B0%E8%AF%B4%E6%98%8E-v1.6.0.md).
 
 ---
 
-## Four execution tracks + one mode
+## Safety first: it moves your mouse, so there is an emergency stop
 
-One sentence in, ORB picks the track — or you force one manually from the selector above the input box.
+| Mechanism | What it does |
+| --- | --- |
+| **Emergency stop** | `Ctrl + Alt + Backspace` or the red top-bar button. Foreground, background and queued tasks all stop; no new tasks until resumed |
+| **Stop, don't kill** | The global pause blocks new jobs but does not hard-kill a running one — that would leave half state behind |
+| **Permission tiers** | Read-only / workspace-writable / full access, saved per session. No visual loop without full access |
+| **Capability clock** | Every side effect carries a capability checked before and after execution; stale instructions die on tier change |
+| **Observation border** | A border highlights the window being operated |
+| **Human confirmation** | Delete / pay / send and other irreversible actions require confirmation; browser writes require explicit `confirm` |
+| **Token auth** | Every bridge endpoint requires a random `X-Orb-Token`; a random web page cannot drive your computer |
+| **No credentials in logs** | One redaction policy shared by logs, generated docs and receipts; keys never go into argv |
+| **No telemetry** | No outbound telemetry; the "machine telemetry" module is a read-only one-shot snapshot |
+| **Local memory** | Long-term memory is a local JSON file; recall and compaction happen on this machine |
+
+---
+
+## Four tracks + one mode
 
 | Track | What it does | Good for |
 | --- | --- | --- |
-| **Foreground** | Drives your PC directly: click, type, hotkeys, scroll, press-and-hold, drag, screenshot | Launching apps, filling forms, tidying files |
-| **Background** | Dispatches heavy work to a local agent (headless, one-shot), results stream back | Reading a codebase, writing long documents, batch jobs |
-| **Vision** | A `screenshot → vision model → action → screenshot` loop; the model decides the next click itself | Apps with no API that you can only drive by looking |
-| **Browser** (v1.5.0) | Drives tabs through the extension: read page text, open, click, type, scroll — no mouse usage | Research, scraping page text, filling web forms |
+| **Foreground** | Clicks, typing, shortcuts, scrolling, long-press, drag, screenshots | Opening apps, filling forms, organizing files |
+| **Background** | Hands long jobs to a headless Agent; answers stream back as they grow | Reading codebases, writing long docs, batch jobs |
+| **Vision** | Screenshot → vision model → action → screenshot loop | Software with no API, where you can only look |
+| **Browser** | Drives tabs through an extension: read text, open, click, type, scroll — without touching the mouse | Research, scraping, web forms |
+| **Team mode** | You talk to the orchestrator; it splits work among workers in parallel | Work that can be split into pieces |
 
-Foreground / Background / Vision can be selected manually. Browser is chosen automatically when the task is clearly
-web-shaped (URLs, site names, "grab the text") — there is deliberately no manual "use browser" switch, because the
-signal is unambiguous. **Expert team** is a separate toggle in the top bar and is orthogonal to the tracks: you talk
-only to the dispatcher, which splits the work across workers running in parallel. It can be on while a task still
-runs on the background track.
+All four tracks are chosen automatically from what you type — "open / type / click / press" goes to the foreground track, web tasks to the browser, long jobs to the background, and image understanding to vision. No manual channel switching. The slider above the input box controls **thinking depth** (auto / fast / balanced / deep), not the channel; `Ctrl + K` is only a function finder. Team mode is a separate top-bar switch, orthogonal to the tracks.
 
-Vision coordinates use **per-mille (0–1000)** instead of pixels, so high-DPI screens don't make the model miscount;
-it can `zoom` / `reset` the viewport on its own, and falls back to a secondary model when the primary fails.
+Vision coordinates use **per-mille (0–1000)** rather than pixels; supports `zoom` / `reset` and automatic fallback to a backup model.
+
+---
+
+## Browser fast lane: read a site without touching the mouse
+
+Load `orb/browser-extension/` unpacked in your browser, and the panel talks straight to the tab: read page text, open pages, click, type, scroll.
+
+Only a hardcoded whitelist of **17 commands** is accepted (8 read, 9 write). Writes require `params.confirm === true`. The `cua.*` / `cookie.*` families and `eval` / `upload` / `submit` / `script.execute` are always rejected. Reading a page does not create a tab group or leave a trace.
+
+After changing or upgrading the extension, click "Reload" once at `chrome://extensions` — otherwise the browser keeps running the old in-memory script.
+
+---
+
+## Plugins: drop a package in
+
+`pluginHost` defines the protocol; `pluginPack` / `pluginEcosystem` unpack local packages; `pluginMarket` is a read-only offline index; `pluginArtifactGate` validates plugin output before it counts as a result. Drop in a `.zip`, `plugin.json`, `SKILL.md`, a whole folder, or paste a manifest JSON. Plugin code is in-process JS built at compile time; network / disk / shell capabilities need explicit approval.
+
+---
+
+## Governance: four tiers, two orthogonal switches
+
+| Tier | Team | Max | Governance |
+| --- | --- | --- | --- |
+| Normal (default) | off | off | none |
+| Normal + Max | off | on | none (Max only raises single-agent concurrency) |
+| Team (light) | on | off | light governance: cost routing / file channel / evidence / acceptance / collaboration rules |
+| Team + Max (full) | on | on | light + heavy governance: independent review + multi-agent context |
+
+Hard constraints live in code: no team means no team governance; Tier A is bound to team + Max, Tier B to team alone. Team mode is a task distribution mechanism, not a review switch.
+
+---
+
+## Automation: record once, then let events fire it
+
+Pre-run checks (target window and anchor text still there), resume from checkpoint, versioned recipes with diff and rollback, a run ledger from real records (never padded with zeros), a recycle bin, classified errors with limited retries, and evidence-based result judgment.
+
+---
+
+## Storage: one root, by type and day
+
+```
+ORBStorage/
+  recordings/  screenshots/  vidx/  exports/     ← artifacts: <type>/<date>/<name>
+  archive/<date>/                                 ← archived
+  logs/<date>/
+  governance/  history/  misc/
+```
+
+Recordings land in `recordings/<date>/` after an atomic same-volume rename. First launch offers to migrate existing files — copy only, never delete, idempotent.
 
 ---
 
 ## Download
 
-| Option | Size | Notes |
-| --- | --- | --- |
-| **Portable single-file `.exe`** | ~219 MB | Grab `ORB-Console-<version>-portable.exe` from [Releases](https://github.com/zhoukr123/ORB-Console-made-for-workbuddy/releases) and double-click |
-| **Portable `.zip`** | ~219 MB | Same release; unzip and run the launcher inside |
-| **Run from source** | — | Requires Node.js 22+, see below |
+| Way | Notes |
+| --- | --- |
+| **Portable single `.exe`** | From [Releases](https://github.com/zhoukr123/ORB-Console-made-for-workbuddy/releases): `ORB-Console-<version>-portable.exe`, double-click to run |
+| **Setup `.exe`** | Same release: welcome → install settings → install → done |
+| **Portable `.zip`** | Unzip and run the start script |
+| **From source** | Node.js 22+, see below |
 
-The portable build is a **self-extracting single file**: it unpacks itself to `%LOCALAPPDATA%\ORBConsole` and starts.
-No installer, no registry writes, no need for a pre-installed Node or Python (runtimes ship inside).
+The portable exe self-extracts to `%LOCALAPPDATA%\ORBConsole` and starts — no install, no registry, no preinstalled Node or Python. The package carries the Electron runtime, a bundled Python runtime, Node dependencies and an offline voice pack (360 pre-generated lines, no network needed).
 
-- Data directory: `%APPDATA%\ORB 控制台`
-- Uninstall: run `卸载 ORB 控制台.cmd` next to it
-- SmartScreen may warn on first run — choose "More info → Run anyway" (no signing certificate yet)
-- GitHub forces ASCII asset names; the Chinese names appear in each asset's description text
+- Data dir: `%APPDATA%\ORB 控制台` (artifacts under `ORBStorage/`)
+- Uninstall: run `卸载 ORB 控制台.cmd` in the same folder
+- SmartScreen on first run: choose "More info → Run anyway" (releases are not signed yet)
+- GitHub converts asset filenames to ASCII; the Chinese name appears in each asset's caption
 
-### Run from source
+### From source
 
 ```bat
-:: Requires Windows 10/11 x64 and Node.js 22+
 npm install --prefix orb
 npm install --prefix orb/desktop
-
-:: then launch
-双击 "启动 ORB 控制台.cmd"
+:: then double-click 启动 ORB 控制台.cmd
 ```
 
-### Upgrading
+### First use
 
-1. **Data is not migrated automatically.** The first launch asks whether to move it over; you can also run the
-   offline migrator first (it copies only, never deletes).
-2. **Reload the browser extension manually.** Chrome / Quark / Edge keep the old script in memory when files change
-   on disk. Without a reload you will see `method-denied`, or a behaviour you thought was fixed comes back.
-   `browser.info` reports a `BUILD` stamp — compare it with the one on disk to check you are not running a stale copy.
-3. **Plugins are an independent switch.** Not installing any changes nothing else.
-
-### Known limitations
-
-- The browser lane covers Chromium-based browsers only (Chrome, Edge, Quark, …). Firefox is not supported, and
-  cross-browser hand-off is not implemented.
-- The plugin market is a **read-only offline index**; the panel does not fetch details over the network.
-- Plugin execution bodies must be built into the console; new executable code cannot be injected at runtime.
-- Release binaries are **unsigned** — SmartScreen will warn on first run.
+1. **First-run wizard** — pops up once, checks all four channels for real and explains what is ready vs what needs your key / CLI / model import. Reopen from Settings → About.
+2. **Configure the vision model** — Settings → Vision: base URL, model name, API key. A "selftest" preset is available without a key.
+3. **Pick a permission tier** — workspace-writable for daily use.
+4. **Just talk** — e.g. `open Notepad`, `take a screenshot`.
+5. **Browser work** — load the extension, then `open example.com and save the page text as txt`.
 
 ---
 
 ## Features
 
-| Feature | Detail |
+| Feature | Notes |
 | --- | --- |
-| Floating orb | Always on top; hover to expand, click to pin, drag to reposition (remembered), drag off-screen to dock as a thin tab |
-| Conversational control | Input is auto-routed to foreground / background, or you pick |
-| Select-to-act | Select any text and a toolbar pops up (search / translate / send to agent) — no global keyboard hook |
-| Voice input | Streaming transcription from the mic button. Pluggable engine: browser Web Speech or your own Whisper endpoint |
-| Vision loop | Per-mille coordinates + active zoom + automatic model fallback |
-| Screen recording | Native MP4 output (1080p / 30fps) with a floating control bar: pause / resume / cancel / finish (v1.2.0) |
-| Screenshot | Invokes your local Snipaste for selection and annotation, archives into your storage folder (v1.2.0) |
-| Workflow recording | Record a sequence from the top bar; while recording that button turns into a red square (finish). Replay and edit it under Settings › Screenshot & Recording › Workflow (v1.3.6) |
-| Feature lookup | `Ctrl + K` now searches features only — workflows and chat history have their own homes instead of sharing one search box (v1.3.6) |
-| Workflow: when things change | Every workflow gets a goal and an "if something looks wrong" policy: keep going by coordinates / stop and report / ask the vision model once / hand a few steps to the agent. The last two only fire on steps that have an anchor and where that anchor is genuinely gone — every other step stays pure replay (v1.4.0) |
-| Smart takeover | If replay loses its target, the vision model drives a small batch of actions to get back on track. The backend decides (it re-screenshots and OCRs to check); inside loops it tells the model which round it is, so rounds are never silently skipped (v1.4.0) |
-| Loop round marker | Mark the action that runs once per round; if the UI slips, the audit log counts how many times it succeeded to infer completed rounds (v1.4.0) |
-| Repeat folding | If a recording contains near-identical segments, you get one line of explanation and a "fold into a loop" button. It never restructures your workflow on its own (v1.4.0) |
-| Inline triggers | Interval / file-change / hotkey triggers live at the bottom of each workflow's editor — enable, disable, delete in place (v1.4.0) |
-| Workflow list & audit | Replay / edit / delete are now icon buttons; delete asks you to type a confirmation. The audit log moved into Settings › Storage (v1.4.0) |
-| Five personas | Gentle Guardian / Genki Cheer / Comrade / Guide / Tsundere — each with its own lines, tone, kaomoji and voice. Pick one under Settings › Persona. Sunshine and Joker were merged in v1.4.1; old configs migrate automatically (v1.4.1) |
-| AI lines | One extra model call per task generates the whole round (three progress lines + one success + one failure), released against real progress. Progress lines only name the kind of action, never file names — facts come from the program, wording from the model. Any failure silently falls back to canned lines (v1.4.1) |
-| Custom model (can take over) | Point it at your own OpenAI-compatible endpoint (URL / model name / key / a "take over background tasks" toggle). With the toggle on, the console registers it into the CLI's model list and hands dispatches to the CLI — tool orchestration, emergency stop and auditing are all reused. The key stays on this machine and reads back masked; "Test" fires a real request (v1.4.1) |
-| Every token accounted for | The status bar shows total tokens plus the persona share (`13.1k tok (lines 680)`) and marks custom runs; the credits dialog lists input / output / lines / outcome per task, failures included. Custom-model runs spend your own quota, so they no longer trigger the "not signed in" warning (v1.4.1) |
-| Orb behaviour | Seven GIFs (done / greet / loading / nod / shy / think / goodnight), each with its own trigger; toggle all or individually. Idle for two minutes and it plays one at random (v1.4.0) |
-| Persona speech bubbles | Each spoken line now also appears as a small bubble in the chat (muted, tinted with the theme accent). It shows even with sound off — previously the lines were audio-only and never displayed (v1.4.0) |
-| Lean narration | By default it only speaks on outcomes and moods (done / fail / praised / milestones / late night / sedentary), skipping "received" and "working". Switch back to full under Settings › Persona › Voice (v1.4.0) |
-| Four themes | Deep Space / Daylight / Aurora / Custom gradient; frosted glass available on Deep Space and Custom |
+| Floating ball | Always on top; hover to expand, click to pin, drag to reposition, edge-snap to a thin tab |
+| Conversational control | Auto-routes to foreground / vision / background; web tasks go to the browser track |
+| Browser channel | 17-command whitelist, confirm-gated writes, no tab-group side effects |
+| Plugins | Installed / market tabs, search, enable / disable, self-check, uninstall, drag-and-drop install |
+| Governance | Four tiers; light and heavy governance enabled separately |
+| Team mode | Orchestrator-workers with deterministic validators; work is distributed |
+| Automation ops | Pre-check, checkpoint resume, version / rollback, run ledger, recycle bin, classified retries |
+| Storage root | `<type>/<date>/`, copy-only idempotent migration |
+| Vision loop | Per-mille coordinates, zoom, backup model fallback |
+| Selection tools | Toolbar on text selection; character-level brush selection |
+| Voice input | Streaming transcription; pluggable browser speech or local Whisper |
+| Recording | Native MP4; region presets (half screen / center / custom); floating control bar |
+| Camera inset | Circle / rounded / square shapes, multiple aspect ratios, device selection |
+| Screenshot | Calls your local Snipaste for selection and annotation; archives into the storage root |
+| Tray resident | Left-click toggles the panel, right-click menu; no taskbar / Alt+Tab footprint |
+| Workflow recording | Top-bar record button; replay / edit / AI-write in the workflow panel |
+| Command palette | `Ctrl + K` to find and run a function |
+| Settings | 11 sections: appearance / vision / voice / capture & record / automation / security / channels / storage / plugins / about / persona |
+| Smart takeover | Vision model takes a few actions to get a replay back on track; backend owns the judgment |
+| Five personas | Gentle guardian / energetic buddy / driven teammate / wise guide / playful tsundere; switching updates mood immediately |
+| Companion layer | Self-decided proactive speech, varied greetings, less robotic wording, anti-confabulation, live lookup, layered memory, safe chart rendering |
+| Taste knobs (v1.6.0) | Layout variance / motion intensity / information density, 1–10, saved locally |
+| Desktop pet (v1.6.0) | Q-version / sprite sheet / 2.5D; sprite frames at full original timing, animation-group switching works |
+| Custom model | Your own OpenAI-compatible endpoint can take over background tasks; deletable with CLI manifest cleanup |
+| Token accounting | Status bar shows total tokens and companion line items; per-task credit popup |
+| Streaming background | Answers fill into the bubble as the CLI writes |
+| Offline voice pack | 360 pre-generated opus lines bundled (~9 MB), no network or quota |
+| Two audio sources | Offline pack and generated speech are independent — keep only the offline pack to stay fully offline |
+| Seven-layer memory | soul / user / rules always injected; project / fact / lesson / topic retrieved; auto-layering and compaction |
+| Live lookup | Off by default, credentials never leak, failures never silently fall back to screenshots |
+| Four themes | Deep space / Daylight / Aurora / custom wallpaper |
+| First-run wizard | Checks four channels for real; optional-component notes cover ASR video indexing and CLI custom-model takeover; reopen from Settings → About |
 
-### Workflows: recorded once, still working after the UI moves (v1.4.0)
+### Two audio sources
 
-The hard part of replay isn't recording — it's that buttons move and dialogs appear later. Every workflow now carries a
-**goal** and an **"if something looks wrong"** policy with four choices: keep going by coordinates, stop and report,
-ask the vision model once, or hand a few steps to the agent. The last two only trigger on steps that have an anchor
-and where that anchor is genuinely missing, so nothing else gets slower.
+| Offline pack | Generated speech | Lines in the pack | Lines not in the pack |
+| --- | --- | --- | --- |
+| on | on | offline | generated |
+| on | **off** | offline | **silent** |
+| off | on | generated | generated |
+| off | off | silent | silent |
 
-Also in this release: an optional **round marker** on loops (the audit log counts how many times the marker action
-succeeded, to infer completed rounds), a **fold-into-loop suggestion** after recording (offered, never applied
-silently), and interval / file / hotkey triggers managed inline in each workflow's editor.
+The second row is the real unlock: keep only the offline pack and never contact a network. Model-improvised lines are silent but still shown as text bubbles.
 
-### Personas: five characters, and their lines (v1.4.0 / v1.4.1)
+---
 
-Personality is a **companion layer**, kept separate from what the AI answers — it never rewrites the model's reply,
-it just mutters alongside. Choose one under **Settings › Persona**: Gentle Guardian, Genki Cheer, Comrade,
-Guide or Tsundere, each with its own line library, tone, kaomoji and voice; the floating orb's seven GIFs act
-along with it.
+## Project layout
 
-Spoken lines now **show up in the chat** as a small bubble (one size smaller, muted, with a thin accent rule) —
-they work with sound off, which they never did before. **Lean narration** is on by default: one line per task at
-outcome moments (done, failed, praised) instead of "received → working → done".
+```
+orb/
+  bridge.mjs          HTTP bridge (port 19387): capability proxy, token auth, SSE
+  pack.cjs            one-shot packaging: portable dir → zip → self-extracting exe / setup exe
+  selftest.mjs        chain self-check
+  test/               unit tests
+  tools/              verification scripts
+  browser-extension/  browser extension
+  desktop/
+    main.js           Electron main process
+    panel.html / panel.css  panel view and theme tokens
+    pluginSettings.js / automation.js
+    browserHost.cjs   native messaging host
+    memory.js         seven-layer memory
+    anim/ anim-alt/   Q-version GIFs and sprite atlas (bundled)
+    live2d/ anime25d/ Live2D runtime and 2.5D engine (bundled)
+  native/
+    src/orb-input.c   native mouse primitives
+    src/orb-cap.c     native recording (DXGI desktop duplication → MP4)
+asr/                  optional local Whisper service
+```
 
-> Sunshine and Joker were merged into **Genki Cheer** in v1.4.1 — their language parameters were nearly identical,
-> so keeping them apart only produced two look-alike characters. Existing configs migrate automatically.
+---
 
-### AI lines: improvised, but not made up (v1.4.1)
+## Self-check
 
-Turn on **Settings › Persona › AI lines** (off by default) and each dispatched task costs **one extra model call**,
-which generates the whole round at once: three progress lines, one success line, one failure line. That is the
-cost of a single call, yet the entire run speaks in this persona's own words.
+```bat
+node orb\selftest.mjs
+node orb\selftest.mjs --full
+node orb\tools\verify-all.mjs
+```
 
-The division of labour is strict: **the program decides when to speak, how many lines in, and which kind of action
-is happening — the model only decides the wording.** Tool names map to generic actions (reading/searching files =
-digging through boxes, editing = picking up a pen, running commands = turning a screw; anything unrecognised stays
-silent). So it would rather say one line less than invent a filename. At most three lines, never the same tool
-twice, at least six seconds apart.
-
-Any failure (no endpoint, endpoint down, timeout, unparsable output) silently falls back to the canned lines —
-you see the old behaviour. Switch it off and no extra call happens at all.
-
-To make it faster and keep CLI credits untouched, fill in your own OpenAI-compatible endpoint under
-**Settings › Channels › Background Agent › Custom model**. With **Take over background tasks** on (the default),
-that endpoint can also do the actual work: the console registers it into the CLI's own model list
-(`~/.workbuddy/models.json`) and dispatches with `--model custom-local:<your model name>`, so reading files, running
-commands and tool orchestration stay in the CLI. Two requirements: the endpoint must support function calling, and
-the model name must match the provider's documentation exactly — the CLI sends it verbatim as the request body's
-`model`. The console only adds/removes its own entry (`vendor` = "ORB 控制台"), never writes into a file it cannot
-parse, and keeps an `.orb-bak` backup.
-
-Everything it spends is accounted for: the status bar shows total tokens with the persona share in brackets
-(`13.1k tok (lines 680)`), and the credits dialog lists input / output / lines / outcome per task — failures included.
-
-> The Persona › Memory option currently only stores your choice; reading the actual memory files is not wired up yet.
+Exit code 0 means all gates pass.
 
 ---
 
 ## Third-party components
 
-This repo ships **only its own source, docs and build scripts** — no third-party proprietary software:
+This project ships **only self-written source, docs and build scripts** — no third-party proprietary software:
 
-- **WorkBuddy / CodeBuddy Code CLI** (Tencent, proprietary) is *not* bundled. The background track calls the CLI you installed yourself.
-- Selection, screenshot and window operations come from MCP services you installed yourself.
-- The screenshot feature invokes **Snipaste** if you have it installed; ORB only detects, invokes and archives.
-- See [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
+- **WorkBuddy / CodeBuddy CLI** is Tencent proprietary software. The background track calls your own locally installed CLI; neither the repo nor the release contains it.
+- Selection / screenshot / window operations rely on MCP services you install yourself.
+- Screenshots call your locally installed **Snipaste** (closed-source freeware); ORB only detects, launches and archives.
+- Licenses and attributions: [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
 
-> "ORB" refers to the floating-orb form factor. This project is **not affiliated** with DeepSeek Orb or any other
-> same-named product, nor with Tencent WorkBuddy / CodeBuddy — it is an independent third-party project.
+The bundled 360 voice lines are **new voices generated from abstract acoustic attributes** by an open-source speech model. They do not sample or clone any real person's recording, and are not an imitation of any character or voice actor.
 
----
-
-## About the icon
-
-The app icon is a **rounded blue square with a white graphic**, the project's own visual identity:
-
-- it uses no graphic elements from any third-party product;
-- rounded squares and blue/white palettes are **generic visual language** (not protected by copyright),
-  used only to stay visually consistent with the ecosystem this project lives in;
-- source renders in [`docs/icon/`](docs/icon/) (1024 / 512 / 256 / 64).
+> ORB refers to the floating-ball form. It is unrelated to DeepSeek Orb or any same-named product, and has no affiliation with Tencent WorkBuddy / CodeBuddy. This is an independent third-party work.
 
 ---
 
-## Contributing
+## Icon and signing
 
-Issues and PRs are welcome. Please read [CONTRIBUTING.md](CONTRIBUTING.md) and the
-[Code of Conduct](CODE_OF_CONDUCT.md) first; security reports go to [SECURITY.md](SECURITY.md);
-what's next lives in [ROADMAP.md](ROADMAP.md).
+The app icon (rounded blue square with a white figure) is this project's own visual identity; no third-party product artwork is used. Source files: [`docs/icon/`](docs/icon/).
+
+Releases are **not signed yet**, so Windows shows SmartScreen. Choose "More info → Run anyway". Signing tooling is ready and will be used once a trusted code-signing certificate is available. Signing does not affect functionality.
+
+---
+
+## FAQ
+
+**Will it use my computer without me noticing?**
+No. Without full access there is no vision loop, foreground actions show an observation border, and `Ctrl + Alt + Backspace` stops everything. Browser writes require explicit confirmation.
+
+**Do I need CodeBuddy / WorkBuddy?**
+Only for the background track. Foreground, vision, browser, recording and screenshots do not depend on it.
+
+**Can I use it without a vision API key?**
+Yes. Pick the "selftest" preset to run everything except the third-party endpoint.
+
+**Does the browser channel create a tab group?**
+No. Reading a page should not leave a trace in your UI.
+
+**Can it speak offline?**
+Yes. The offline pack has 360 lines and works immediately; generated speech is optional.
+
+**Why is it sometimes silent when it "speaks"?**
+Check "② Generated speech" under Settings → Persona → Voice. Turning it off means lines outside the offline pack are silent — the text bubble is still shown.
+
+**Does memory compaction delete my data?**
+No. Merged originals are marked "archived": out of recall and budget, but kept with reasons and physically cleaned only after 90 days. Rules / preferences / persona never participate.
+
+**Why did the sprite pet have ghosting?**
+Source WebP frames were flagged to blend with the previous frame, so old limb positions accumulated. v1.6.0 decodes each frame independently and plays the full frame table at original timing.
+
+**Do Live2D / VRM models ship with the release?**
+No — models are your own data. Live2D needs an imported character pack; VRM currently has an interface and config only, with no rendering promise. Q-version, sprite sheet and 2.5D work out of the box.
+
+---
+
+## Docs
+
+| Doc | For |
+| --- | --- |
+| [使用说明.md](%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E.md) | Users: UI, operations, FAQ, env vars, uninstall |
+| [更新说明-v1.6.0.md](docs/%E6%9B%B4%E6%96%B0%E8%AF%B4%E6%98%8E-v1.6.0.md) | Users: what changed, what was fixed, upgrade notes |
+| [更新说明-v1.5.0.md](docs/%E6%9B%B4%E6%96%B0%E8%AF%B4%E6%98%8E-v1.5.0.md) | Previous release (older ones under `docs/`) |
+| [ROADMAP.md](ROADMAP.md) | Everyone: what's next |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | Contributors: how to run and submit PRs |
+| [SRC-INDEX.md](SRC-INDEX.md) | Developers: which root files are source vs runtime data |
 
 ---
 

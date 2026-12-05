@@ -28,6 +28,10 @@ export const BROWSER_METHODS = Object.freeze({
     "tab.url",
     "tab.title",
     "browser.info",
+    /* 档 1（2026-11-15）：只读视频状态 + 被动结构化抽取。
+       页面文本一律经 textGate 降格；不新增权限、不开本地端口。 */
+    "dom.get_video_state",
+    "dom.extract_visible",
   ]),
   write: Object.freeze([
     "dom.click",
@@ -42,6 +46,9 @@ export const BROWSER_METHODS = Object.freeze({
     "tab.forward",
     "tab.reload",
     "tab.focus",
+    /* 档 2：一次性只读借用。有临时状态，归 write；
+       必须 confirm:true，且桥侧要验动作票 + sink:browser.read。 */
+    "tab.borrow",
   ]),
   deniedPrefixes: Object.freeze(["cua.", "cookie."]),
   deniedExact: Object.freeze(["eval", "upload", "submit", "script.execute"]),
@@ -180,6 +187,21 @@ export function createBrowserProvider(opts = {}) {
   /* pending 里的条目带上入队时间，供 drain 清掉「归属未知、永远送不出去」的残条。 */
   function pushPending(msg) {
     pending.push({ msg, at: safeClock() });
+  }
+
+  /* 主题镜像广播（2026-11-20）：不带 channel_epoch / instance 归属，
+     drain() 会把它当「广播类，谁取都行」交给所有在线扩展宿主。扩展拿到后
+     只给 popup 换肤，不参与任何命令授权，因此不受急停 / epoch 约束。 */
+  function theme(snapshot) {
+    if (!snapshot || typeof snapshot !== "object") return { ok: false };
+    const clean = {
+      type: "theme",
+      name: typeof snapshot.name === "string" ? snapshot.name.slice(0, 8) : "t2",
+      vars: (snapshot.vars && typeof snapshot.vars === "object" && !Array.isArray(snapshot.vars))
+        ? snapshot.vars : {},
+    };
+    pushPending(clean);
+    return { ok: true, queued: 1 };
   }
 
   function okReply(commandId, result) {
@@ -581,5 +603,5 @@ export function createBrowserProvider(opts = {}) {
     return true;
   }
 
-  return { handle, closeAll, drain, stats, config, isStopped, reopen, ownTab, command };
+  return { handle, closeAll, drain, stats, config, isStopped, reopen, ownTab, command, theme };
 }

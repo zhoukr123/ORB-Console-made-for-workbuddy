@@ -1515,30 +1515,55 @@
   .pv-status { margin-top: 8px; font-size: calc(10.5px * var(--fs-scale)); color: var(--fg-soft); min-height: 15px; }
   .pv-foot { margin-top: 6px; font-size: calc(10.5px * var(--fs-scale)); color: var(--fg-muted); line-height: 1.5; }
 
-  /* ===== 路由四枚的 hover 动效 =====
-     和顶栏同一套语言：只动图形内部，按钮尺寸位置不变。 */
-  .sitem svg .spin, .sitem svg .scan, .sitem svg .pupil {
+  /* ===== 思考程度四枚的 hover 动效（2026-11-19）=====
+     取代原「路由四枚」。仍是同一套语言：只动图形内部，按钮尺寸位置不变；
+     全部用 currentColor /主题令牌，四套主题深浅底都自动适配。
+     transform-box: view-box 是必须的 —— 否则 24×24 图标里的旋转中心
+     会按 SVG 自身盒算，13px 显示时看得出来偏心。 */
+  .sitem svg .orbit, .sitem svg .spark, .sitem svg .bolt,
+  .sitem svg .beam, .sitem svg .ripple, .sitem svg .sink {
     transform-origin: 12px 12px; transform-box: view-box;
   }
-  .sitem.rauto:hover svg .spin { animation: rspin .6s var(--ease); }
-  .sitem.rback:hover svg .spin { animation: rspin90 .34s var(--ease) forwards; }
-  @keyframes rspin { from { transform: rotate(0) } to { transform: rotate(180deg) } }
-  @keyframes rspin90 { from { transform: rotate(0) } to { transform: rotate(90deg) } }
-  /* 扫描线：从屏幕顶部扫到底部再淡出 */
-  .sitem.rfront:hover svg .scan { animation: rscan .7s var(--ease); }
-  @keyframes rscan {
-    0%   { opacity: 0;  transform: translateY(0) }
-    20%  { opacity: .85; transform: translateY(0) }
-    80%  { opacity: .85; transform: translateY(9px) }
-    100% { opacity: 0;  transform: translateY(11px) }
+  /* 自动：轨道转半圈，中心星芒轻轻跳一下 */
+  .sitem.st-auto:hover svg .orbit { animation: thOrbit .65s var(--ease); }
+  .sitem.st-auto:hover svg .spark { animation: thSpark .55s var(--ease); }
+  @keyframes thOrbit { from { transform: rotate(0) } to { transform: rotate(180deg) } }
+  @keyframes thSpark {
+    0%, 100% { transform: scale(1) }
+    45%      { transform: scale(1.22) }
   }
-  /* 瞳孔：左右巡视一下，像模型在扫视屏幕 */
-  .sitem.rvision:hover svg .pupil { animation: rlook .8s var(--ease); }
-  @keyframes rlook {
-    0%   { transform: translateX(0) }
-    25%  { transform: translateX(-3.2px) }
-    60%  { transform: translateX(3.2px) }
-    100% { transform: translateX(0) }
+  /* 快速：闪电抖一下再归位 */
+  .sitem.st-fast:hover svg .bolt { animation: thBolt .45s var(--ease); }
+  @keyframes thBolt {
+    0%, 100% { transform: translate(0, 0) }
+    35%      { transform: translate(1px, -1px) }
+    70%      { transform: translate(-.8px, .6px) }
+  }
+  /* 平衡：横梁左右各摆一次 */
+  .sitem.st-balanced:hover svg .beam { animation: thBeam .75s var(--ease); }
+  @keyframes thBeam {
+    0%, 100% { transform: rotate(0) }
+    28%      { transform: rotate(-7deg) }
+    72%      { transform: rotate(7deg) }
+  }
+  /* 深度：两层波纹依次向外扩，下方箭头跟着沉一下 */
+  .sitem.st-deep:hover svg .ripple { animation: thRipple .8s var(--ease); }
+  .sitem.st-deep:hover svg .sink { animation: thSink .8s var(--ease); }
+  @keyframes thRipple {
+    0%   { transform: scale(.88); opacity: .7 }
+    55%  { transform: scale(1.06); opacity: 1 }
+    100% { transform: scale(1); opacity: 1 }
+  }
+  @keyframes thSink {
+    0%, 100% { transform: translateY(0) }
+    50%      { transform: translateY(1.6px) }
+  }
+  /* 系统「减少动态效果」与面板「关动效」两条兜底都要盖住，
+     不然用户明明关了动效，鼠标扫过滑轨还是会有东西在动。 */
+  @media (prefers-reduced-motion: reduce) {
+    .sitem.st-auto:hover svg .orbit, .sitem.st-auto:hover svg .spark,
+    .sitem.st-fast:hover svg .bolt, .sitem.st-balanced:hover svg .beam,
+    .sitem.st-deep:hover svg .ripple, .sitem.st-deep:hover svg .sink { animation: none; }
   }
 
   /* ===== 发送按钮：纸飞机向前飞出再回来 ===== */
@@ -1638,10 +1663,12 @@
   html.no-motion .gradsw:active,
   html.no-motion .sheet .row2 button:active, html.no-motion .credit:active { transform: none; }
   html.no-motion .send:hover svg .plane,
-  html.no-motion .sitem.rauto:hover svg .spin,
-  html.no-motion .sitem.rback:hover svg .spin,
-  html.no-motion .sitem.rfront:hover svg .scan,
-  html.no-motion .sitem.rvision:hover svg .pupil { animation: none; }
+  html.no-motion .sitem.st-auto:hover svg .orbit,
+  html.no-motion .sitem.st-auto:hover svg .spark,
+  html.no-motion .sitem.st-fast:hover svg .bolt,
+  html.no-motion .sitem.st-balanced:hover svg .beam,
+  html.no-motion .sitem.st-deep:hover svg .ripple,
+  html.no-motion .sitem.st-deep:hover svg .sink { animation: none; }
 
   /* 快捷键表 */
   .kbdlist { display: flex; flex-direction: column; gap: 6px; }
@@ -1940,9 +1967,9 @@
   }
   .slider .sitem svg { width: 13px; height: 13px; display: block; }
   .slider .sitem:hover { color: var(--accent-fg); }
-  /* 格宽：权限三档文字长一些，路由是纯图标可以窄一点 */
+  /* 格宽：权限三档文字长一些，思考程度是纯图标可以窄一点 */
   .slider.acc { --sw: 36px; }
-  .slider.route { --sw: 28px; }
+  .slider.think { --sw: 28px; }
   @media (prefers-reduced-motion: reduce) {
     .slider .knob { transition: none; }
   }
@@ -2020,7 +2047,7 @@
   }
   .slider .sitem.withico svg { width: 13px; height: 13px; }
   .slider.acc .sitem { width: 36px; }
-  .slider.route .sitem { width: 28px; }
+  .slider.think .sitem { width: 28px; }
 
   /* ===== Max 模式开关（路由滑轨右侧）=====
      不放进滑轨：滑轨四格是"这一条走哪条通道"，Max 是"整机跑多快"。
@@ -2754,6 +2781,30 @@
   .sheet::-webkit-scrollbar { width: 8px; }
   .sheet::-webkit-scrollbar-thumb { background: transparent; border-radius: 8px; }
   .sheet:hover::-webkit-scrollbar-thumb { background: var(--border-strong); }
+  /* 自定义模型列表行（2026-11-15）：窄面板里三段 nowrap + Key 掩码会把「编辑」
+     顶出卡片边框。名称可缩、元信息可省、按钮组整组换行 —— 任何宽度都不越界。 */
+  .cm-row {
+    display: flex; flex-wrap: wrap; gap: 6px 8px; align-items: center;
+    box-sizing: border-box; min-width: 0; max-width: 100%;
+    border: 1px solid var(--border); border-radius: var(--r-sm);
+    padding: 6px 8px; background: var(--bg-sunken);
+  }
+  .cm-row:not(.is-active) { opacity: .75; }
+  .cm-name {
+    flex: 1 1 92px; min-width: 0; max-width: 100%;
+    font-size: calc(12.5px * var(--fs-scale)); color: var(--fg);
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .cm-meta {
+    flex: 0 1 auto; min-width: 0; max-width: 100%;
+    font-size: calc(11px * var(--fs-scale));
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .cm-acts {
+    flex: 0 0 auto; display: flex; flex-wrap: wrap; gap: 6px;
+    margin-left: auto; min-width: 0; max-width: 100%;
+  }
+  .cm-acts .chip { flex: 0 0 auto; }
   .field { margin-bottom: 8px; }
   .field label { display: block; font-size:calc(12px * var(--fs-scale)); color: var(--fg-soft); margin-bottom: 4px; }
   .field input, .field select {
@@ -2783,11 +2834,14 @@
     border: 0.5px solid #d3d1c7; background: #faf9f6; cursor: pointer; color: #2c2c2a;
   }
   .sheet .row2 button.pri { background: var(--accent); border-color: var(--accent); color: #fff; }
-  .sheet .note { font-size:calc(11.5px * var(--fs-scale)); color: #888780; line-height: 1.6; margin-top: 10px; }
+  /* 2026-12-05：这三处原本写死 #888780 / #3c3489，主题切到深空时靠
+     [data-theme="t1"] 逐条覆盖才不出错；写死值一旦漏覆盖就会在深色底上
+     出现灰字/紫字。统一走令牌，四套主题（含将来新增）自动跟随。 */
+  .sheet .note { font-size:calc(11.5px * var(--fs-scale)); color: var(--fg-muted); line-height: 1.6; margin-top: 10px; }
   .shot { max-width: 190px; border-radius: 8px; border: 0.5px solid #d3d1c7; margin-top: 6px; display: block; }
   .slotbox { border: 0.5px solid #e8e6df; border-radius: 10px; padding: 8px 10px 2px; margin-bottom: 8px; background: #fdfdfc; }
-  .slothead { font-size:calc(12px * var(--fs-scale)); font-weight: 500; color: #3c3489; margin-bottom: 6px; }
-  .slothead .hint { font-weight: 400; color: #888780; margin-left: 6px; }
+  .slothead { font-size:calc(12px * var(--fs-scale)); font-weight: 500; color: var(--accent-fg); margin-bottom: 6px; }
+  .slothead .hint { font-weight: 400; color: var(--fg-muted); margin-left: 6px; }
   /* 分区顶部的一句话说明：为什么这个模型必须能看图，说在填之前而不是填错之后 */
   /* ---- 文字面板的图标与动效 ----
      图标用内联 SVG（CSP 不允许外部资源）；动效只动 transform / opacity。 */
@@ -3041,9 +3095,31 @@
   box-shadow: var(--sh-lg);
   animation: pop .18s var(--ease);
 }
-.hist-box::-webkit-scrollbar { width: 8px; }
-.hist-box::-webkit-scrollbar-thumb { background: #dcd9d0; border-radius: 8px; }
+/* 右端滑条（2026-11-19）：用户要能滑动看更早的对话。
+   Chromium 下 ::-webkit-scrollbar 默认只在 hover 时隐约可见，这里做成
+   常驻、加宽到 10px、thumb 走主题令牌（四套主题都看得清），并且
+   Firefox 用 scrollbar-color / scrollbar-width 走同一套配色。 */
+.hist-box { scrollbar-width: thin; scrollbar-color: var(--border-strong) transparent; }
+.hist-box::-webkit-scrollbar { width: 10px; }
+.hist-box::-webkit-scrollbar-thumb {
+  background: var(--border-strong); border-radius: 10px;
+  border: 2px solid transparent; background-clip: padding-box;
+}
+.hist-box::-webkit-scrollbar-thumb:hover { background: var(--accent); background-clip: padding-box; }
 .hist-box::-webkit-scrollbar-track { background: transparent; }
+/* 历史列表：文字 + 行末删除按钮。按钮默认半透明，hover / 键盘聚焦时点亮，
+   是"危险但可撤销"的次要操作，不抢切换会话的主交互。 */
+.hist-item { display: flex; align-items: center; gap: 8px; }
+.hist-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hist-del {
+  flex: 0 0 auto; width: 22px; height: 22px; border-radius: var(--r-sm);
+  display: inline-flex; align-items: center; justify-content: center;
+  color: var(--fg-muted); font-size: 16px; line-height: 1;
+  opacity: .55; transition: opacity .12s var(--ease), background .12s var(--ease), color .12s var(--ease);
+}
+.hist-item:hover .hist-del, .hist-del:focus-visible { opacity: 1; }
+.hist-del:hover { background: var(--danger-soft); color: var(--danger); }
+.hist-tip { position: static; border-bottom: none; border-top: 1px solid var(--border); font-size: calc(11px * var(--fs-scale)); opacity: .8; }
 @keyframes pop { from { opacity: 0; transform: translateY(-8px) scale(.985) } to { opacity: 1; transform: none } }
 /* 自动化两个弹窗（列表 / 步骤编辑器）用主题色描边：
    走 ID 选择器是为了压过 .hist-box 基础规则与 t1/t3/t4 的主题覆盖（它们只改背景，
@@ -3069,24 +3145,6 @@ html.no-motion #wfEditMask .hist-box { transition: none; }
 .hist-item:hover { background: var(--bg-sunken); }
 .hist-item.cur { color: var(--accent-fg); background: var(--accent-soft); }
 .hist-item.new { color: var(--accent); font-weight: 500; }
-.hist-item.ctx { background: var(--bg-soft); }
-
-/* 右键菜单：统一全局显示样式，悬停 / 危险色按配色走主题 */
-.ctx-menu {
-  --bg: var(--bg);
-  --fg: var(--fg);
-  --border: var(--border);
-  --accent: var(--accent);
-  --danger: var(--danger);
-  --danger-soft: var(--danger-soft);
-}
-.ctx-item {
-  padding: 8px 14px; cursor: pointer; color: var(--fg); font-size: 13px;
-  transition: background .1s var(--ease), color .1s var(--ease);
-}
-.ctx-item:hover { background: var(--bg-soft); color: var(--accent); }
-.ctx-item.danger { color: var(--danger); }
-.ctx-item.danger:hover { background: var(--danger-soft); color: var(--danger); }
 
 /* ===== 录屏字幕 · 校对浮层（面板内浮层，不新开 BrowserWindow） =====
    外壳直接复用 .hist-mask / .hist-box：遮罩、圆角、四套主题的背景与描边都已适配过，
@@ -4199,3 +4257,24 @@ html.no-motion .send.stopping .ico-stop,
 html.no-motion .send.stopping .stop-core { animation: none; }
 html.no-motion .send.stopping:hover,
 html.no-motion .send.stopping:active { transform: none; }
+
+/* ---------- 动作提案卡（2026-11-15） ----------
+   服务端签一次性票，卡片只展示票号与预演；执行参数从不下行到面板。
+   全部用设计令牌，随主题切换，不写死深色底。 */
+.msg .action-card {
+  margin-top: 10px; padding: 10px 12px;
+  background: var(--bg-sunken); border: 1px solid var(--border-strong);
+  border-radius: var(--r-sm); box-shadow: var(--sh-sm);
+}
+.msg .action-card .ac-title { color: var(--fg); font-size: .92em; font-weight: 600; }
+.msg .action-card .ac-preview { margin-top: 4px; color: var(--fg-soft); font-size: .82em; line-height: 1.5; }
+.msg .action-card .ac-row { display: flex; align-items: center; gap: 8px; margin-top: 9px; flex-wrap: wrap; }
+.msg .action-card .ac-row button {
+  padding: 4px 12px; border-radius: var(--r-sm); cursor: pointer;
+  font: inherit; font-size: .82em; border: 1px solid var(--border-strong);
+  background: var(--bg); color: var(--fg-soft); transition: background .16s var(--ease);
+}
+.msg .action-card .ac-yes { border-color: var(--accent) !important; color: var(--accent-fg) !important; background: var(--accent-soft) !important; }
+.msg .action-card .ac-yes:hover { background: var(--accent-ring) !important; }
+.msg .action-card .ac-row button:disabled { opacity: .5; cursor: default; }
+.msg .action-card .ac-hint { color: var(--fg-muted); font-size: .74em; word-break: break-all; }

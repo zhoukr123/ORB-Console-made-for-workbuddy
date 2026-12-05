@@ -14,6 +14,28 @@ const txt = (v) => (v === null || v === undefined || v === '') ? '—' : String(
 /* 最近一次成功读到的开关状态：提交失败时用它回滚界面，不留下错位显示。 */
 let lastApi = null;
 
+/* ---------- 主题：跟随 ORB 控制台 ----------
+ * 桥每隔一段时间 / 每次换肤会把控制台的主题名 + 令牌族推给 background，
+ * status 里带回来。这里把它落到 <html>：data-theme 切色板，vars 覆盖同名令牌
+ * （自选强调色 / 极光渐变都靠它）。两层已经做过白名单，这里再兜一层，
+ * 因为 setProperty 写 CSS 等价于执行样式，绝不能让任意字符串进来。 */
+const THEME_NAMES = { t1: '深空', t2: '白昼', t3: '极光', t4: '自定义' };
+let lastThemeName = null;
+function applyTheme(t) {
+  const root = document.documentElement;
+  const name = t && THEME_NAMES[t.name] ? t.name : 't2';
+  if (name !== lastThemeName) { root.setAttribute('data-theme', name); lastThemeName = name; }
+  const vars = (t && t.vars && typeof t.vars === 'object') ? t.vars : {};
+  for (const [k, v] of Object.entries(vars)) {
+    if (!/^--[a-z0-9-]{1,40}$/i.test(k)) continue;
+    if (typeof v !== 'string' || v.length > 80) continue;
+    if (/url\s*\(|expression\s*\(|[;{}<>]/.test(v)) continue;
+    root.style.setProperty(k, v);
+  }
+  const hint = $('themehint');
+  if (hint) hint.textContent = '主题 · ' + (THEME_NAMES[name] || name);
+}
+
 function renderApi(a) {
   const el = $('apich');
   const st = $('apistate');
@@ -83,8 +105,11 @@ function render(s) {
     $('err').className = '';
     /* 读不到状态时开关一律置灰：宁可让用户多点一次，也不显示一个可能过期的"开"。 */
     renderApi({ bridge_connected: false });
+    /* 缓存的主题照旧显示：读状态失败不等于主题失效。 */
+    if (!lastThemeName) applyTheme({ name: 't2' });
     return;
   }
+  applyTheme(s.theme);
   const connected = !!s.connected;
   const acked = !!s.hello_acked;
   $('conn').textContent = connected ? (acked ? '已连接 / 已握手' : '已连接 / 待握手') : '未连接';

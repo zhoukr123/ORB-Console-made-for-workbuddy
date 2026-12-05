@@ -76,9 +76,11 @@ test('PT-4 心境、人格、背景三者共同决定「说什么」', () => {
   assert.ok(grounding.includes('不是我的真实感受') && grounding.includes('不代表我有意识'),
     '模拟量否认真实感受 / 意识的护栏不能丢');
   /* 授权态段紧跟在能力边界段之后前插：withGrounding 超长是从尾部截断，
-     授权段若排在后面，长接地会把「已授权」整段切掉，模型就会谎称没授权。 */
-  assert.ok(bridge.includes('const parts = [st.block, timeBlock, authBlock, pm, selfBlock, umBlock, g.block, evBlock, intBlock, thBlock, seen]'),
-    '策略 / 会话时间 / 授权态 / 人格记忆 / 记忆资料 / 屏幕观察 / 屏幕证据必须按此序拼进同一段 system');
+     授权段若排在后面，长接地会把「已授权」整段切掉，模型就会谎称没授权。
+     2026-11-14：建议时机门（advBlock）只许追加在最尾部 —— 它被截断无害，
+     授权态被截断有害，两者不能换位置。 */
+  assert.ok(bridge.includes('const parts = [st.block, sleepBlk, timeBlock, authBlock, capBlock, pm, selfBlock, umBlock, g.block, evBlock, intBlock, thBlock, seen, episodicBlock, autoReadBlk, webNoteBlk, crossTurnBlk, advBlock]'),
+    '前序段按此序固定；所见台账在建议时机之前，建议时机放最尾部（被截断只损失语气，不丢事实/授权）');
   assert.ok(bridge.includes('三者'), '桥侧口径同步');
   assert.ok(persona.includes('内容取向（说什么、省略什么）') && persona.includes('你会注意到'),
     '人格影响内容的落点仍在');

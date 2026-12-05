@@ -102,7 +102,8 @@ test("联调：默认关闭的 provider → L4 not_available；成功 provider �
 });
 
 test("桥契约：/api/search 全部分支统一过 L4，业务失败不再回 4xx", () => {
-  assert.match(BRIDGE, /normalizeL4\(r\)/);
+  assert.match(BRIDGE, /normalizeL4\(contentQuality\.applyToL4\(r\)\)/,
+    'provider 结果先过内容抽检再进 L4，命中数正常但乱码不能算成功');
   assert.equal((BRIDGE.match(/normalizeL4\(/g) || []).length >= 4, true,
     "授权失败 / bad-query / stopped / provider 结果 四个分支都要过 L4");
   assert.match(BRIDGE, /reasonCode: "bad-query", elapsedMs: 0/);

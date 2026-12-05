@@ -19,6 +19,19 @@
  */
 const freeze = (v) => Object.freeze(v);
 
+/* 用户显式存进「关于你」、但**不参与用户模型推断**的行。
+ * 城市是位置资料，不是身份属性；它可以在用户问天气/附近时被记忆召回，
+ * 但不能被投影成「他住在杭州」这种结论，更不能进入偏好/画像段。
+ * 这跟 FORBIDDEN 里「地域等身份属性」是同一条边界。 */
+export const PRIVATE_USER_FACT_KEYS = freeze(['user:city']);
+const PRIVATE_USER_TITLES = freeze(['常驻城市']);
+const isPrivateUserRow = (r) => {
+  if (!r || typeof r !== 'object') return false;
+  const key = String(r.factKey || r.fact_key || '');
+  const title = String(r.title || '');
+  return PRIVATE_USER_FACT_KEYS.includes(key) || PRIVATE_USER_TITLES.includes(title);
+};
+
 /** 明令不推断的维度。写在这里是为了让「没做」可被审计，而不是靠口头承诺。 */
 export const FORBIDDEN = freeze([
   '情绪障碍与心理健康',
@@ -59,7 +72,9 @@ export function createUserModelView(opts = {}) {
    * 不接收也不保存任何额外的用户信息 —— 参数只有这一个。
    */
   function project(rows, at = clock()) {
-    const arr = Array.isArray(rows) ? rows : [];
+    /* 城市行整体不参与用户模型：不进取样、不算作息、不进偏好/信号。
+       它仍留在「关于你」记忆里，只在位置类问题里按需注入。 */
+    const arr = (Array.isArray(rows) ? rows : []).filter((r) => !isPrivateUserRow(r));
     const busy = [];
     const prefs = [];
     const corrections = [];
@@ -73,7 +88,7 @@ export function createUserModelView(opts = {}) {
       const title = clean(r.title, 60);
       const text = String(r.text || '');
       if (lv === 'project' && title && busy.length < 3) busy.push(title);
-      if (lv === 'user' && title && prefs.length < 4) prefs.push(title);
+      if (lv === 'user' && title && !isPrivateUserRow(r) && prefs.length < 4) prefs.push(title);
       if (lv === 'lesson' && title && corrections.length < 3) corrections.push(title);
 
       /* 作息：只看行的时间戳分布，不看内容。 */
@@ -84,7 +99,7 @@ export function createUserModelView(opts = {}) {
       }
 
       /* 沟通偏好：只在 user / lesson 两层找信号 —— 那是「他说过关于自己怎么被对待」的地方。 */
-      if (lv === 'user' || lv === 'lesson') {
+      if ((lv === 'user' || lv === 'lesson') && !isPrivateUserRow(r)) {
         const hay = title + ' ' + text;
         for (const key of Object.keys(SIGNAL)) {
           for (const w of SIGNAL[key]) if (hay.includes(w)) { evidence[key] += 1; break; }

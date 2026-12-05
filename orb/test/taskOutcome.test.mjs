@@ -102,6 +102,40 @@ test("优先级 abort > fail > ok：同时带 error 与急停仍判 abort", () =
   assert.equal(classifyTaskOutcome({ status: "error" }, ctx()), OUTCOME.FAIL);
 });
 
+test("统一三段回执：stopped-not-adopted 压过 status done；三段失败不许成功收尾", () => {
+  const stopped = {
+    status: "done",
+    verdict: {
+      stopped: true, reasonCode: "stopped-not-adopted", ok: false,
+      commandOk: true, controlOk: true, businessOk: true,
+      adoption: "not-adopted", verdictText: "已作废/未采纳（急停）",
+    },
+  };
+  assert.equal(classifyTaskOutcome(stopped, ctx()), OUTCOME.ABORT);
+  assert.equal(outcomeAllowsSuccess(classifyTaskOutcome(stopped, ctx())), false);
+
+  const controlFailed = {
+    status: "done",
+    verdict: {
+      stopped: false, reasonCode: "control-failed", ok: false,
+      commandOk: true, controlOk: false, businessOk: true,
+      adoption: "not-adopted",
+    },
+  };
+  assert.equal(classifyTaskOutcome(controlFailed, ctx()), OUTCOME.FAIL);
+  assert.equal(outcomeAllowsSuccess(classifyTaskOutcome(controlFailed, ctx())), false);
+
+  const allOk = {
+    status: "done",
+    verdict: {
+      stopped: false, reasonCode: "ok", ok: true,
+      commandOk: true, controlOk: true, businessOk: true,
+      adoption: "adopted",
+    },
+  };
+  assert.equal(classifyTaskOutcome(allOk, ctx()), OUTCOME.OK);
+});
+
 /* ---------- 2. 接线契约：静态锁住，防被顺手改掉 ---------- */
 
 /** 取两个标记之间的源码（带行号无关的纯文本切片）。 */

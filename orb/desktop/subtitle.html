@@ -31,6 +31,10 @@
     --line-cur: var(--accent, #9ecbff);
     --line-old: rgba(255,255,255,.5);
     --line-draft: #cfcfcf;
+    /* 字号令牌：普通行用 --fs，高亮行 = --fs + 2px。默认值与旧版硬编码
+       14/16 一致；主进程 sub:cfg 推来 fontSize 时由 applyCfg 覆盖。
+       挂在 html 上（而非属性选择器）：首帧 / cfg 未推送时也有可读字号。 */
+    --fs: 14px;
   }
   html[data-skin="light"] {
     --pill-bg: rgba(243,244,248,.86);
@@ -73,9 +77,9 @@
     overflow: hidden;
     box-shadow: inset 0 1px 0 var(--sheen), inset 0 0 0 1px var(--uc-hair, transparent);
   }
-  .line { color: var(--fg); font: 14px/1.45 system-ui, "Segoe UI", "Microsoft YaHei", sans-serif;
+  .line { color: var(--fg); font: var(--fs)/1.45 system-ui, "Segoe UI", "Microsoft YaHei", sans-serif;
           text-align: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .line.cur { color: var(--line-cur); font-size: 16px; }
+  .line.cur { color: var(--line-cur); font-size: calc(var(--fs) + 2px); }
   .line.old { color: var(--line-old); }
   .line.draft { color: var(--line-draft); opacity: .8; font-style: italic; }
   .line.draft::after { content: " …"; color: var(--line-cur); }
@@ -119,6 +123,12 @@
       const hex = '#' + fm[1];
       document.documentElement.style.setProperty('--fg', hex);
       document.documentElement.style.setProperty('--line-cur', hex);
+    }
+    /* 字号：主进程已校验 12–32，这里再夹一道（防止手改 state / 旧版配置越界），
+       高亮行靠 CSS calc(var(--fs) + 2px) 自动跟随，不用再单独下发一个值。 */
+    const fs = Number(p.fontSize);
+    if (Number.isFinite(fs) && fs >= 12 && fs <= 32) {
+      document.documentElement.style.setProperty('--fs', Math.round(fs) + 'px');
     }
   }
   function render(items, draft) {

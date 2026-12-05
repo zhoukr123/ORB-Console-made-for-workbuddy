@@ -97,10 +97,15 @@ test('E-6 静态契约：-p 只带当前句，历史进 system 且标注不可�
 });
 
 test('E-7 静态契约：两条聊天出口都走统一收敛，不再直接回 e.message / cr.error', () => {
-  assert.match(bridge, /send\(res, 200, companionFailure\(cr\)\)/);
-  assert.match(bridge, /send\(res, 200, companionFailure\(e\)\)/);
-  assert.match(bridge, /emit\(Object\.assign\(\{ type: "error" \}, companionFailure\(cr\)\)\)/);
-  assert.match(bridge, /emit\(Object\.assign\(\{ type: "error" \}, companionFailure\(e\)\)\)/);
+  /* 2026-11-16：非流式调用抽成 ask()，失败变量由 cr 改名 firstRaw；
+     流式抽成 streamAsk()，失败回执放 r.raw。收敛出口不变。
+     2026-11-16b：失败回执外面包了一层 Object.assign 带 engine（「这轮到底谁没接上」），
+     所以这里改成断言「入口仍是 companionFailure(x) 且同一表达式里带 engine」，
+     语义比逐字匹配更硬：少带 engine 反而会被拦下。 */
+  assert.match(bridge, /Object\.assign\(companionFailure\(firstRaw\), \{ engine: engineInfo \}\)/);
+  assert.match(bridge, /Object\.assign\(companionFailure\(e\), \{ engine: engineInfo \}\)/);
+  assert.match(bridge, /Object\.assign\(\{ type: "error" \}, companionFailure\(r\.raw\), \{ engine: engineInfo \}\)/);
+  assert.match(bridge, /Object\.assign\(\{ type: "error" \}, companionFailure\(e\), \{ engine: engineInfo \}\)/);
   assert.doesNotMatch(bridge, /error: String\(e\?\.message \|\| e\)\.slice\(0, 200\)/);
 });
 
@@ -121,22 +126,37 @@ test('E-10 内置模型也走流式：stream-json + applyStreamEvent + onDelta �
   assert.match(fn, /"--output-format", "stream-json"/, '内置档必须改用 stream-json 才能逐 token');
   assert.match(fn, /if \(cliWantsPartial\(\)\) cliArgs\.push\("--include-partial-messages", "--verbose"\)/, '开 token 级增量');
   assert.match(fn, /applyStreamEvent\(/, '复用后台任务那套流式状态机解析 delta');
-  assert.match(fn, /if \(r\.chunk && onDelta\) \{ try \{ onDelta\(r\.chunk\); \}/, '每个 delta 推给 onDelta');
+  assert.match(fn, /if \(r\.chunk && onDelta\) \{[\s\S]{0,800}onDelta\(r\.chunk\);/, '每个 delta 推给 onDelta（推前先过重复熔断）');
+  assert.match(fn, /detectRepetition\(text \+ preview \+ r\.chunk\)/, 'CLI 流式也接了退化重复熔断');
   assert.match(fn, /commitStreamPreview\(/, '收尾兜底合并残留预览，别让答案变空');
   assert.doesNotMatch(fn, /"--output-format", "text"/, '不得再退回一次性 text 档');
 });
 
 test('E-11 流式端点把内置档 delta 转成 SSE delta 帧', () => {
-  /* 非流式 /api/companion/chat 的内置档调用不带 onDelta（它本来就整段回），
-     这里要锁的是**流式**端点的那个调用点：maxTokens 常量 + onDelta 两项并存。 */
+  /* 2026-11-16：模型调用抽成 streamAsk(messages)，内置档在这里接 pushDelta。
+     pushDelta 先过 Agent 自决检索的流式闸门，再 emit 成 SSE delta —— 闸门只是
+     多了一道前缀判定，普通正文仍然逐块 emit，零延迟。 */
   assert.match(bridge,
-    /callBuiltinCompanionChat\(builtinId, g\.messages, \{\s*timeoutMs: 30000, maxTokens: COMPANION_CHAT_MAX_TOKENS,\s*onDelta: \(d\) => emit\(\{ type: "delta", text: d \}\),/,
-    '内置档也要逐块 emit delta');
+    /callBuiltinCompanionChat\(builtinId, messages, \{[\s\S]{0,240}maxTokens: streamMaxTokens, onDelta: pushDelta,/,
+    '内置档也要逐块推 delta 给闸门');
+  assert.match(bridge,
+    /const pushDelta = \(d\) => \{[\s\S]{0,220}emit\(\{ type: "delta", text: out \}\)/,
+    '闸门放行后仍是 SSE delta 帧');
+  /* 主动开口的额度必须比用户发话小一个档：一条口语不该按整段回答的长度给。 */
+  assert.match(bridge,
+    /const streamMaxTokens = proactiveTurn\s*\?\s*\(proactiveDecision \? COMPANION_PROACTIVE_DECISION_TOKENS : COMPANION_PROACTIVE_MAX_TOKENS\)\s*:\s*COMPANION_CHAT_MAX_TOKENS;/,
+    '流式主动开口要用 proactive 额度三元式');
 });
 
-test('E-9 主动开口：常驻轮询 + 默认自动开启 + 可手动关，后端仍 fail-closed', () => {
+test('E-9 主动开口：SSE 推送为主 + 2 秒轮询兜底 + 默认自动开启 + 可手动关，后端仍 fail-closed', () => {
   assert.match(cm, /function startProactiveLoop\(\)/);
-  assert.match(cm, /setInterval\(proactiveTick, 30000\)/);
+  /* 2026-11-14：30 秒轮询平均让候选等 15 秒才被领走，改成桥侧 SSE 即时唤醒；
+     2 秒轮询只作 SSE 断线时的兜底，不许再把 30 秒那一档加回来。 */
+  assert.match(cm, /function startProactiveStream\(\)/);
+  assert.match(cm, /new EventSource\(url\)/);
+  assert.match(cm, /proactive-ready/);
+  assert.match(cm, /setInterval\(proactiveTick, 2000\)/);
+  assert.doesNotMatch(cm, /setInterval\(proactiveTick, 30000\)/);
   assert.match(cm, /function proactiveTick\(\)/);
   assert.match(cm, /return window\.post\('\/api\/companion\/life\/proactivity', \{ action: 'drain' \}\)/);
   assert.match(cm, /action: 'mode', mode: 'auto'/);

@@ -248,13 +248,21 @@ function pdfInfo(buf) {
 
 async function probeOne(filePath) {
   const started = Date.now();
-  const name = path.basename(String(filePath || ""));
+  const raw = String(filePath || "");
+  const name = path.basename(raw);
   const ext = extOf(filePath);
   const base = {
-    path: String(filePath || ""), name, ext,
+    path: raw, name, ext,
     size: 0, kind: "other", readable: false,
     excerpt: "", chars: 0, meta: {}, note: "", parsedAt: Date.now(), ms: 0,
   };
+
+  /* 2026-11-19：URL 不是本地文件。任何 http(s):// 开头的 path 都不能拿去 fsp.stat ——
+     否则 fsp.stat("https://…BV1t7…") 失败后报「文件读不到（可能已被删除或无权限）」，
+     用户贴个视频链接却收到「文件被删了」。链接应走网页读取通道，不进本地探针。 */
+  if (/^https?:\/\//i.test(raw.trim())) {
+    return { ...base, kind: "url", note: "这是网页链接，不是本地文件；请用网页读取能力取正文" };
+  }
 
   let st;
   try { st = await fsp.stat(filePath); }

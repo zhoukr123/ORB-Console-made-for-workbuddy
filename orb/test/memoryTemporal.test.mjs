@@ -145,3 +145,31 @@ test('B-6 过时规则不进常驻注入块（rules 层同样受时态约束）'
   assert.equal(mem.currentOf('rule.write').content, '新规则：默认只读');
   done(dir);
 });
+
+test('B-7 理解视图：事实保留、按理解召回；disputed 降权并给存疑提示', { concurrency: false }, () => {
+  const dir = fresh();
+  const a = mem.insert({
+    level: 'fact', content: '他今天没来', subjective: '临时加班，不是故意失约',
+    asOf: 1_700_000_000_000, importance: 2,
+  });
+  const b = mem.insert({ level: 'fact', content: '他今天没来', importance: 2 });
+  let docs = flatten(mem.getAllActive());
+  const before = mem.hybridRecall('加班 失约', docs, { k: 3 });
+  const hitA = before.find((h) => h.id === a.id);
+  const hitB = before.find((h) => h.id === b.id);
+  assert.ok(hitA, '理解文本应参与召回');
+  assert.ok(hitA.score > (hitB ? hitB.score : 0), '按理解匹配应压过只有原文重合的条目');
+  assert.equal(hitA.subjective, '临时加班，不是故意失约');
+  assert.equal(hitA.asOf, 1_700_000_000_000);
+
+  assert.equal(mem.update(a.id, { disputed: 1 }), true);
+  docs = flatten(mem.getAllActive());
+  const after = mem.hybridRecall('加班 失约', docs, { k: 3 });
+  const hitA2 = after.find((h) => h.id === a.id);
+  assert.ok(hitA2.disputed, '纠错标记要能被召回侧看到');
+  assert.ok(hitA2.score < hitA.score, 'disputed 必须降权而非删除');
+  const text = mem.recall('加班 失约');
+  assert.match(text, /存疑提示/);
+  assert.match(text, /记不太清了/);
+  done(dir);
+});

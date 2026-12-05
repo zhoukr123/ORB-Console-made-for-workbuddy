@@ -20,6 +20,9 @@
 import { createTextGate } from "./textGate.mjs";
 import { isPrivateHost } from "./batchA.mjs";
 import { normalizeL4 } from "./searchL4.mjs";
+/* 文档脱敏与日志 / 回执共用一套口径：产物一旦落盘就会被复制进工单和截图，
+ * 不能再让 key 原值从检索结果或 query 里漏出去。 */
+import { redactText } from "./credentialGovernance.mjs";
 
 export const SEARCH_DOC_SCHEMA_VERSION = 1;
 export const MAX_DOC_ENTRIES = 3;
@@ -600,7 +603,8 @@ export function buildSearchDoc(query, l4, opts = {}) {
     ok: true,
     degraded: false,
     entries,
-    markdown: renderMarkdown(q, entries, fixture),
+    /* 最后一道：query / title / snippet 即使过了文本闸门，也可能带着 key 原值。 */
+    markdown: redactText(renderMarkdown(q, entries, fixture)),
     blocked,
     rejectedUrls,
     guarded: blocked.length > 0,

@@ -33,7 +33,7 @@ test('ID-2 仍保留「非真实感受 / 非意识」与三者交融口径', () 
   assert.ok(grounding.includes('不是我的真实感受') && grounding.includes('不代表我有意识'));
   assert.ok(grounding.includes('一起决定这一句关注什么、从哪个角度切入'));
   assert.ok(strategy.includes('三者交融、共同决定内容'));
-  assert.ok(bridge.includes('const parts = [st.block, timeBlock, authBlock, pm, selfBlock, umBlock, g.block, evBlock, intBlock, thBlock, seen]'));
+  assert.ok(bridge.includes('const parts = [st.block, sleepBlk, timeBlock, authBlock, capBlock, pm, selfBlock, umBlock, g.block, evBlock, intBlock, thBlock, seen, episodicBlock, autoReadBlk, webNoteBlk, crossTurnBlk, advBlock]'));
 });
 
 test('ID-3 无出处细节必须禁编造（水杯 / 坐了多久）', () => {

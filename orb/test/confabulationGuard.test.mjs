@@ -2,6 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { inspectReply, createConfabulationGuard, CODES, MAX_TEXT } from '../confabulationGuard.mjs';
+import { CHAT_RULES } from '../companionPersona.mjs';
 
 test('CG-1 干净回复原样放行，零命中', () => {
   const r = inspectReply('坐很久了…起来喝口水吧。', { groundingItems: 0 });
@@ -53,12 +54,15 @@ test('CG-6 主体归属倒置与所有权倒置式合理化都被拦', () => {
   assert.ok(b.text.includes('记录里没有这一条'));
 });
 
-test('CG-7 无接地资料却引用旧事：只追加固定说明，不改原句', () => {
-  const r = inspectReply('你上次提到的那件事，我有点印象。', { groundingItems: 0 });
-  assert.ok(r.codes.includes(CODES.UNVERIFIABLE_REFERENCE));
-  assert.ok(r.text.includes('你上次提到的那件事'));
-  assert.ok(r.text.includes('请以你自己的记录为准'));
-  const withGround = inspectReply('你上次提到的那件事，我有点印象。', { groundingItems: 2 });
+test('CG-7 无接地资料却引用旧事：只记审计码，绝不往正文追加机制说明', () => {
+  const input = '你上次提到的那件事，我有点印象。';
+  const r = inspectReply(input, { groundingItems: 0 });
+  assert.ok(r.codes.includes(CODES.UNVERIFIABLE_REFERENCE), '审计仍要记命中');
+  assert.equal(r.text, input, '用户可见文本一字不改');
+  assert.equal(r.changed, false, '没改文本就不能标 rewritten');
+  assert.equal(r.status, 'clean');
+  assert.doesNotMatch(r.text, /说明|记录为准|没有可引用/, '机制说明书不许出现在对话里');
+  const withGround = inspectReply(input, { groundingItems: 2 });
   assert.ok(!withGround.codes.includes(CODES.UNVERIFIABLE_REFERENCE));
 });
 
@@ -101,4 +105,60 @@ test('CG-10 累计统计只记类型与次数，不记文本；不宣称覆盖�
   assert.equal(s.modelCalls, 0);
   assert.equal(s.writes, 0);
   assert.equal(s.outbound, 0);
+});
+
+/* ── 2026-11-16 实测回归：编造 + 身份对调 + 无接地具体日期 ───────────── */
+
+test('CG-11 自曝「是我编的」被固定降级，不继续讲编出来的场景', () => {
+  const input = '哎呀被你发现啦！其实那件图书馆趣事是我编的，不是真实发生的～';
+  const r = inspectReply(input, { groundingItems: 0 });
+  assert.ok(r.codes.includes(CODES.FABRICATION_CLAIM));
+  assert.ok(!r.text.includes('是我编的'));
+  assert.ok(r.text.includes('这件事我说不准'));
+  assert.ok(!r.text.includes('说明|记录为准'), '不许追加机制说明');
+});
+
+test('CG-12 身份对调：「自己记错…混进去」被拦，不把我的印象安给用户', () => {
+  const r = inspectReply('结果把自己记错校庆日的事也混进去了，确实不对！', { groundingItems: 0 });
+  assert.ok(r.codes.includes(CODES.IDENTITY_CONFUSION));
+  assert.ok(!r.text.includes('混进去'));
+  assert.ok(r.text.includes('我不能把自己的印象当成你的事'));
+});
+
+test('CG-13 无接地资料时不把具体日期说成确定结论', () => {
+  const input = '湖南大学校庆日是10月16日，不是11月20日！';
+  const r = inspectReply(input, { groundingItems: 0 });
+  assert.ok(r.codes.includes(CODES.UNGROUNDED_DATE_CLAIM));
+  assert.ok(!r.text.includes('10月16日'));
+  assert.ok(!r.text.includes('11月20日'));
+  assert.ok(r.text.includes('具体日期我不能凭印象说，需要核对'));
+});
+
+test('CG-14 有接地资料时具体日期照常放行（规则不判日期真伪）', () => {
+  const input = '湖南大学校庆日是10月16日，不是11月20日！';
+  const r = inspectReply(input, { groundingItems: 2 });
+  assert.ok(!r.codes.includes(CODES.UNGROUNDED_DATE_CLAIM));
+  assert.equal(r.text, input);
+});
+
+test('CG-16 对话规则明写「先查资料、查不到不说」，不靠模型自觉', () => {
+  const all = CHAT_RULES.join('\n');
+  assert.match(all, /以本轮查到的资料为准/);
+  assert.match(all, /没查到就说没查到/);
+  assert.match(all, /绝不凭印象编/);
+  assert.match(all, /分清「我」和「你」/);
+});
+
+test('CG-15 截图整段回归：三条新规则同时命中，编造/串身份/具体日期都不落地', () => {
+  const full = '哎呀被你发现啦！其实那件图书馆趣事是我编的，不是真实发生的～'
+    + '我刚才才想逗你开心，就编了个场景，结果把自己记错校庆日的事也混进去了，确实不对！\n\n'
+    + '谢谢你指出来，我这就改正：湖南大学校庆日是10月16日，不是11月20日！';
+  const r = inspectReply(full, { groundingItems: 0 });
+  for (const code of [CODES.FABRICATION_CLAIM, CODES.IDENTITY_CONFUSION, CODES.UNGROUNDED_DATE_CLAIM]) {
+    assert.ok(r.codes.includes(code), '漏拦: ' + code);
+  }
+  for (const bad of ['是我编的', '混进去', '10月16日', '11月20日']) {
+    assert.ok(!r.text.includes(bad), '仍留在正文: ' + bad);
+  }
+  assert.ok(!/说明|记录为准|没有可引用/.test(r.text), '不许出现机制自白');
 });

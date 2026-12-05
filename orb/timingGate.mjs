@@ -53,7 +53,7 @@ export const AGING = Object.freeze({
 /* 共享预算：多个 gate / 多个表达通道共用一个计数器，避免「每个通道各有一份额度」
    叠加成刷屏。windowMs 到期自动回卷。 */
 export function createBudget(opts = {}) {
-  const max = Math.max(0, Number.isFinite(Number(opts.max)) ? Number(opts.max) : 3);
+  let max = Math.max(0, Number.isFinite(Number(opts.max)) ? Number(opts.max) : 3);
   const windowMs = Math.max(1, Number.isFinite(Number(opts.windowMs)) ? Number(opts.windowMs) : 10 * 60 * 1000);
   const clock = typeof opts.clock === 'function' ? opts.clock : () => Date.now();
   let windowStart = clock();
@@ -72,13 +72,23 @@ export function createBudget(opts = {}) {
     },
     left() { roll(); return Math.max(0, max - used); },
     stats() { roll(); return Object.freeze({ max, used, left: Math.max(0, max - used), windowMs }); },
+    /* 档位切换时重设额度（2026-11-22）：只调上限、不清空已用量，
+       避免「切到及时」靠清空窗口刷出额外开口。 */
+    setMax(n) {
+      const k = Math.trunc(Number(n));
+      if (!Number.isFinite(k) || k < 0) return false;
+      max = k;
+      if (used > max) used = max;
+      return true;
+    },
     reset() { used = 0; windowStart = clock(); },
   });
 }
 
 export function createTimingGate(opts = {}) {
   const budget = opts.budget || createBudget(opts);
-  const threshold = Number.isFinite(Number(opts.threshold)) ? Number(opts.threshold) : 0.35;
+  const defaultThreshold = Number.isFinite(Number(opts.threshold)) ? Number(opts.threshold) : 0.35;
+  let threshold = defaultThreshold;
   const interruptWeight = Number.isFinite(Number(opts.interruptWeight)) ? Number(opts.interruptWeight) : 0.6;
   const clock = typeof opts.clock === 'function' ? opts.clock : () => Date.now();
   let hidden = false;
@@ -114,6 +124,12 @@ export function createTimingGate(opts = {}) {
 
   function decide(ctx = {}) {
     const o = ctx && typeof ctx === 'object' ? ctx : {};
+    /* 档位松紧（2026-11-22）：宿主每次判定前把当前档位的 threshold / budgetMax
+       透传进来。不传就是原来的默认值，既有调用方行为逐字不变。 */
+    const t = Number(o.threshold);
+    if (o.threshold != null && Number.isFinite(t) && t >= 0 && t <= 1) threshold = t;
+    const bm = Number(o.budgetMax);
+    if (o.budgetMax != null && Number.isFinite(bm) && bm >= 0) budget.setMax(bm);
     const intent = Object.values(INTENT).includes(o.intent) ? o.intent : INTENT.AMBIENT;
     const key = typeof o.key === 'string' ? o.key.trim() : '';
     /* 静默在场：不记账。恢复不补发是既有纪律，静默期也不该偷偷攒升值额度。 */

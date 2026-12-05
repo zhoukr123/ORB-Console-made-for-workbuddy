@@ -93,6 +93,10 @@ test("工具参数 / 思考增量 / 无关事件都不进正文", () => {
   const { st, steps } = feed(evs);
   assert.equal(shown(st), "");
   assert.ok(steps.every((r) => r.chunk === "" && !r.committed));
+  const thinkingStep = steps[1];
+  assert.equal(thinkingStep.thinking, true, "thinking_delta 要报心跳标记，前端才知道在思考");
+  assert.equal(thinkingStep.thinkingChars, 4, "记录思考量供排障，但不进正文");
+  assert.ok(steps.every((r) => r.chunk === ""), "思考文字绝不能成为用户可见增量");
 });
 
 test("核心契约：完整消息到达后提交整段、清预览，答案不翻倍也不回退", () => {
@@ -207,4 +211,16 @@ test("解析回调接进状态机，收尾先 commitPreview 再推最后一帧",
 test("两种回退开关齐全：NO_PARTIAL 退消息级，ORB_WB_TEXT 退纯文本", () => {
   assert.ok(/ORB_WB_NO_PARTIAL/.test(src));
   assert.ok(/ORB_WB_TEXT === "1"/.test(src));
+});
+
+test("伙伴态 CLI 带低推理强度参数，且思考心跳不进正文", () => {
+  const fn = sliceBetween("async function callBuiltinCompanionChat(", "async function spawnOnce(");
+  assert.ok(/cliArgs\.push\("--effort", WB_EFFORT\)/.test(fn),
+    "伙伴态必须像后台任务一样传 --effort，避免推理档长时间思考");
+  assert.ok(/cliArgs\.push\("--max-turns", WB_MAX_TURNS\)/.test(fn));
+  assert.ok(/r\.thinking && onThinking/.test(fn), "思考阶段必须能触发心跳回调");
+  assert.ok(/!thinkingBeatSent/.test(fn), "心跳只发一次，不能逐 token 刷屏");
+  /* 心跳与正文分流：onThinking 绝不写进 onDelta。 */
+  const heartBeat = sliceBetween("if (r.thinking && onThinking", "if (r.chunk && onDelta)");
+  assert.ok(!/onDelta/.test(heartBeat), "思考心跳段里不能调用 onDelta");
 });

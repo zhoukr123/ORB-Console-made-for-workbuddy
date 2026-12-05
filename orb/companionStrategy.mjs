@@ -34,7 +34,7 @@
 
 const freeze = (v) => Object.freeze(v);
 
-/* 六种策略 + 一个「不套策略」的默认值。
+/* 七种策略 + 一个「不套策略」的默认值。
    刻意不做成十几档：档位一多，模型就记不住，用户也察觉不到差别。 */
 export const STRATEGY = freeze({
   ATTEND: 'attend',     // 在场：只表明我在，不解决问题
@@ -42,7 +42,11 @@ export const STRATEGY = freeze({
   STEADY: 'steady',     // 落地：只给一个最小动作
   WITNESS: 'witness',   // 见证具体：把当下某个细节自然带进来
   LIFT: 'lift',         // 轻推：指出已经在动的那一步，允许一点玩笑
-  REST: 'rest',         // 收束：话少，说完就停
+  /* 2026-11-16 新增：陪而不推。用来替代原来「夜深一律收束」的做法 ——
+     收束的潜台词是「今天到此为止，去睡吧」，用户明确说不想每句都被劝睡。
+     AMBIENT 保留「不推事情」的分寸，但不带收工意味，语气也不往下压。 */
+  AMBIENT: 'ambient',   // 陪伴：不推进、不催、不说教，可以有亮色
+  REST: 'rest',         // 收束：话少，说完就停（只留给真的低气压时刻）
   PLAIN: 'plain',       // 不套策略（情绪与情境都不足以支持判断时）
 });
 
@@ -52,6 +56,7 @@ export const LABEL = freeze({
   [STRATEGY.STEADY]: '落地',
   [STRATEGY.WITNESS]: '见证具体',
   [STRATEGY.LIFT]: '轻推',
+  [STRATEGY.AMBIENT]: '陪伴',
   [STRATEGY.REST]: '收束',
   [STRATEGY.PLAIN]: '不套策略',
 });
@@ -76,8 +81,14 @@ export const TEXT = freeze({
   [STRATEGY.LIFT]:
     '他状态不错。可以轻轻推一下：指出他已经在动的那一步（不要夸人，只陈述事实），'
     + '允许一点玩笑。不要变成打鸡血，也不要顺势布置任务。',
+  [STRATEGY.AMBIENT]:
+    '他在场，但此刻不适合推事情（夜里，或刚停下来）。不要安排下一步、不要总结一天、'
+    + '**不要催他睡、不要暗示他该歇了、不要评价作息**。说一句轻的、具体的、'
+    + '带一点亮色的东西（一件小事、一句玩笑、一个你想到的点），说完就停。'
+    + '话可以少，但不许往下压 —— 陪伴不等于低沉。',
   [STRATEGY.REST]:
-    '夜深了，或他状态很低。话要少、要轻，不展开、不追问、不劝、不安排明天。说完就停。',
+    '他状态很低，或此刻确实不宜推进。话要少、要轻，不展开、不追问、不安排明天，'
+    + '**也不劝睡**。说完就停。',
   [STRATEGY.PLAIN]: '',
 });
 
@@ -127,21 +138,35 @@ export function chooseStrategy(ctx = {}) {
   let reason = 'no-signal';
 
   /* 判定顺序就是优先级，先到先得。顺序本身是设计：
-     夜间优先于一切（深夜推事情是最容易掉信任的失误）；
      用户难受优先于我的心境与屏幕细节（人家在难过时不该拿画面细节当谈资）；
-     负面优先于屏幕；屏幕优先于轻推。 */
+     负面优先于屏幕；屏幕优先于轻推。
+     2026-11-16 改过一处：**深夜不再自动等于收束**。用户明确说「不要每句话都提
+     休息睡觉」，而原来的 quiet → REST 让整晚的策略都是一句「话少、说完就停」，
+     比劝睡还像在赶人。现在夜里走 AMBIENT（陪而不推、不催睡、带点亮色），
+     真正的收束只留给低气压时刻。 */
   if (quiet && (negative || userDown)) { id = STRATEGY.REST; reason = 'quiet+negative'; }
-  else if (quiet) { id = STRATEGY.REST; reason = 'quiet'; }
   else if (userDown && !negative) { id = STRATEGY.ATTEND; reason = 'user-down'; }
   else if (negative || userDown) { id = STRATEGY.ATTEND; reason = 'negative'; }
-  else if (userTired && !fresh) { id = STRATEGY.REST; reason = 'user-tired'; }
+  else if (userTired && !fresh) { id = STRATEGY.AMBIENT; reason = 'user-tired'; }
+  else if (quiet) { id = STRATEGY.AMBIENT; reason = 'quiet'; }
   else if (fresh) { id = STRATEGY.WITNESS; reason = 'fresh-screen'; }
   else if (userBright && arousal + impulse >= 0.5) { id = STRATEGY.LIFT; reason = 'user-bright'; }
   else if (positive && arousal + impulse >= 0.5) { id = STRATEGY.LIFT; reason = 'positive+energized'; }
   else if (positive) { id = STRATEGY.STEADY; reason = 'positive'; }
   else if (arousal >= 0.4) { id = STRATEGY.EXPLORE; reason = 'aroused+neutral'; }
+  /* 下午兜底（2026-11-16）：不套策略等于「没什么可说的」，而下午恰恰是一天里
+     还能再推一段的时候。给 STEADY（只给一个最小动作）比什么都不给更贴合用户要求。 */
+  else if (period === 'afternoon') { id = STRATEGY.STEADY; reason = 'afternoon'; }
 
   const text = TEXT[id] || '';
+  /* 下午的口径（2026-11-16 用户口径）：「下午时间被定义为最没劲的时候，这时候
+     应当表现得更积极一些。」原文案里下午被写成「最难熬的一段」，模型照着说就是
+     在替用户预设低气压。这里改成正向引导，且只在没有负面信号时加 ——
+     人家真难受的时候还要求「积极一点」就是没听见。 */
+  const afternoonLine = (period === 'afternoon' && !negative && !userDown)
+    ? '\n现在是下午，一天里还能再推一段的时候：语气往前、往亮的方向走，'
+      + '就当这一天的势头还在，顺手问一句手上那件事推到哪了。'
+    : '';
   /* 用户状态不单独成段，而是并进同一段策略：三者必须同时在场、互相牵制。 */
   const umLine = umLabel === 'neutral' || !umLabel ? ''
     : '\n用户此刻：' + umLabel + '（强度 ' + Number(um.intensity || 0).toFixed(2) + '，由词表与句式确定性判定，不是心理诊断）'
@@ -177,15 +202,18 @@ export function chooseStrategy(ctx = {}) {
       biases: freeze({ patience: ibPatience, proactivity: ibTalk }),
     }),
     /* 策略正文由宿主拼进 system；只读引用式的标题会让人误以为它可被忽略。 */
-    block: text ? '[此刻的表达策略]\n策略：' + LABEL[id] + '（' + id + '）\n' + text + umLine + bodyLine
+    block: (text || afternoonLine) ? '[此刻的表达策略]\n策略：' + LABEL[id] + '（' + id + '）\n' + text + umLine + afternoonLine + bodyLine
       + '\n心境（本段策略）决定这句话从哪个角度切入、做什么；'
       + '\n人格的内容取向与内容禁区决定说什么、省略什么；'
       + '会话背景（本会话积累的记忆资料、画面观察与这条会话的上下文）提供可引用的具体素材。'
       + '三者交融、共同决定内容：同一件素材，心境与人格不同，挑出的细节与落点就该不同。'
       + '\n不得据此编造素材、事实或经历；语气与节奏按人格规格，冲突时以人格为准。'
       + '\n以上整段是内部指令：不要在回复里提及、引用或解释策略名称、心境标签与上述机制。' : '',
-    /* 深夜或负面时不允许主动开口 —— 这是 Deco 那条规则在 ORB 的落地。 */
-    allowProactive: !(quiet || negative || (id === STRATEGY.PLAIN && reason === 'no-signal')),
+    /* 负面心境下不允许主动开口 —— 这是 Deco 那条规则在 ORB 的落地。
+       2026-11-16：摘下 `quiet`。原来深夜一律不许主动开口，加上 quiet → REST，
+       一整晚既不说话、说话也是「话少、说完就停」。现在的做法是不拦开口，
+       由 sleepNudge 管「一晚只能提一次睡」—— 沉默和唠叨都是消极的。 */
+    allowProactive: !(negative || (id === STRATEGY.PLAIN && reason === 'no-signal')),
     modelCalls: 0, writes: 0, outbound: 0,
   });
 }

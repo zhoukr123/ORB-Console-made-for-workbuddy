@@ -91,10 +91,16 @@ test('条数与字符预算双上限；超预算的只给数量不带内容', ()
   assert.ok(r.withheld > 0);
 });
 
-test('withGrounding 把资料段插在对话规则之前；空段时零变化', () => {
+test('withGrounding 把资料段追加到最末尾（保住可缓存前缀）；空段时零变化', () => {
   const base = 'AAA\n\n[对话规则 · 优先级高于人格]\n- 规则1';
   const g = withGrounding(base, '[资料段]');
-  assert.ok(g.indexOf('[资料段]') < g.indexOf('[对话规则'));
+  /* 2026-11-14 起改为追加到末尾：资料段是每轮唯一变化的部分，插在中间会让
+     prefix cache 从那里断开，后面整段静态内容都要重算。
+     顺序反过来就不再成立 —— 这条断言就是那道闸。 */
+  assert.ok(g.indexOf('[资料段]') > g.indexOf('[对话规则'),
+    '资料段必须排在静态规则之后，否则缓存前缀被切断');
+  assert.ok(g.startsWith(base), '静态部分必须原样留在最前面，一个字符都不许插进去');
+  assert.ok(g.includes('以事实为准'), '挪到末尾后要用文字补回「事实优先」的语义');
   assert.equal(withGrounding(base, ''), base);
   assert.ok(withGrounding('无标记文本', '[资料段]').includes('[资料段]'));
   assert.ok(CHAT_RULES.some((r) => r.includes('记忆资料')));
@@ -116,7 +122,8 @@ test('sanitizeChatPayload：groundingBlock 只认服务端 opts，请求体注�
   const ok = sanitizeChatPayload({ text: '你好' }, { groundingBlock: '[记忆资料 · 只读引用]' });
   assert.ok(ok.system.includes('[记忆资料 · 只读引用]'));
   assert.ok(ok.groundingChars > 0);
-  assert.ok(ok.system.indexOf('[记忆资料') < ok.system.indexOf('[对话规则'));
+  /* 资料段必须落在静态规则之后 —— 它是每轮唯一变化的部分，插在中间会切断缓存前缀。 */
+  assert.ok(ok.system.indexOf('[记忆资料') > ok.system.indexOf('[对话规则'));
 });
 
 test('groundingBlock 超长被截断到 GROUNDING_MAX，不撑爆提示词', () => {

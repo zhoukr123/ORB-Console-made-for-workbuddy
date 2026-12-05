@@ -1,0 +1,12 @@
+/* orb-setup.rc —— ORB 安装向导的图标资源
+ * IDI_APP 供向导左上角绘制 logo；同时作为 exe 主图标。
+ * ICO 路径由 build-setup.ps1 通过 /i 开关加入包含目录后解析。 */
+#include <windows.h>
+
+/* 必须是数值 ID：C 代码用 MAKEINTRESOURCEW(100) 按数值加载。
+   若写成字符串名 "IDI_APP"，LoadImage 找不到 → 回退默认文档图标。 */
+#define IDI_APP 100
+IDI_APP ICON "icon.ico"
+
+/* 版本信息留空：安装器体积与签名由外层 pack.cjs 管理，
+   这里只放图标，避免两套版本号漂移。 */

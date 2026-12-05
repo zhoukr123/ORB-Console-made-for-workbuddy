@@ -1,0 +1,640 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>ORB VRM 桌宠 - 混元蓝发少女</title>
+<style>
+  html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: transparent; }
+  body { -webkit-user-select: none; user-select: none; }
+  #avatar { position: absolute; left: 0; top: 0; width: 340px; height: 450px; cursor: default; will-change: transform; }
+  #stage { width: 100%; height: 100%; display: block; }
+  #status { position: absolute; left: 8px; top: 8px; color: #fff; font: 12px sans-serif; text-shadow: 0 1px 3px #000; display: none; }
+  body.debug #status { display: block; }
+</style>
+<script type="importmap">
+{
+  "imports": {
+    "three": "/vrm/three.module.js",
+    "three/addons/": "/vrm/addons/",
+    "@pixiv/three-vrm": "/vrm/three-vrm.module.js",
+    "@pixiv/three-vrm-animation": "/vrm/three-vrm-animation.module.js"
+  }
+}
+</script>
+<!-- 心境×性格×对话背景 决策引擎（与 Live2D 桌宠共用同一份纯函数） -->
+<script src="/live2d/orbInteraction.js"></script>
+<!-- VRM 表情/神态/视线表现层：消费多决策，不自行降维 -->
+<script src="/vrm/orbVrmExpression.js"></script>
+<!-- 文字驱动口型：不依赖音频/TTS，按对话正文生成 viseme 时间线 -->
+<script src="/vrm/orbViseme.js"></script>
+<script src="/vrm/orbVrmInteraction.js"></script>
+<!-- 屏幕内程序化轻度位移：走/慢跑幅度温和，到边界掉头；手动拖动优先 -->
+<script src="/vrm/orbVrmRoam.js"></script>
+</head>
+<body>
+<div id="avatar"><canvas id="stage"></canvas></div>
+<div id="status">loading…</div>
+<script type="module">
+import * as THREE from 'three';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { VRMLoaderPlugin, VRMUtils, VRMLookAtBoneApplier } from '@pixiv/three-vrm';
+import { VRMAnimationLoaderPlugin, createVRMAnimationClip } from '@pixiv/three-vrm-animation';
+import { enhanceHandColliders, createIdleAPose } from '/vrm/vrmPhysicsEnhance.js';
+
+const $ = (s) => document.querySelector(s);
+const status = (t) => { $('#status').textContent = t; console.log('[vrm-pet]', t); };
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const lerp = (a, b, t) => a + (b - a) * t;
+
+const avatar = $('#avatar');
+const canvas = $('#stage');
+const SIZE_W = 340, SIZE_H = 450;
+const state = {
+  x: Math.round(innerWidth * 0.62), y: Math.round(innerHeight * 0.32),
+  dragging: false, dragStart: null, hit: false, vrm: null,
+  cursor: null, gazeTarget: new THREE.Vector3(0, 0.62, 1.6), _gazeLook: new THREE.Vector3(0, 0.62, 1.6),
+};
+
+function place() {
+  state.x = clamp(state.x, -SIZE_W * 0.15, innerWidth - SIZE_W * 0.85);
+  state.y = clamp(state.y, 0, Math.max(0, innerHeight - SIZE_H * 0.55));
+  avatar.style.transform = `translate(${state.x.toFixed(1)}px, ${state.y.toFixed(1)}px)`;
+}
+place();
+
+/* ---------- three-vrm ---------- */
+const renderer = new THREE.WebGLRenderer({ canvas, alpha: true, antialias: true, preserveDrawingBuffer: false });
+// 清晰度：跟随设备像素比(上限2)，避免高DPI屏发糊
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+renderer.setClearColor(0x000000, 0);
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+// 光照泛白修复：加 ACES 色调映射 + 曝光，抑制高光溢出、保留暗部层次
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.0;
+renderer.setSize(SIZE_W, SIZE_H, false);
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(30, SIZE_W / SIZE_H, 0.01, 100);
+camera.position.set(0, 0.60, 2.35);
+camera.lookAt(0, 0.585, 0);
+// 降低总光照强度(原 2.1+1.4+0.5=4.0 过曝)，改为柔和主光+弱环境
+scene.add(new THREE.HemisphereLight(0xffffff, 0x7a8aa0, 0.85));
+const key = new THREE.DirectionalLight(0xffffff, 1.15);
+key.position.set(1, 2, 2);
+scene.add(key);
+const fill = new THREE.DirectionalLight(0xd6e4ff, 0.35);
+fill.position.set(-1, 1, 1);
+scene.add(fill);
+
+const raycaster = new THREE.Raycaster();
+const ndc = new THREE.Vector2();
+
+/* ---------- 射线命中：真实几何，不用画布像素 ---------- */
+function screenToNdc(px, py) {
+  const r = canvas.getBoundingClientRect();
+  ndc.set(((px - r.left) / r.width) * 2 - 1, -((py - r.top) / r.height) * 2 + 1);
+  return ndc.x >= -1 && ndc.x <= 1 && ndc.y >= -1 && ndc.y <= 1;
+}
+function hitTest(px, py) {
+  if (!state.vrm || !screenToNdc(px, py)) return false;
+  raycaster.setFromCamera(ndc, camera);
+  const hits = raycaster.intersectObject(state.vrm.scene, true);
+  return !!(hits && hits.length);
+}
+function reportInteractive(hit) {
+  if (hit === state.hit) return;
+  state.hit = hit;
+  if (window.orb && window.orb.petInteractive) window.orb.petInteractive(hit);
+}
+
+/* ---------- 表情：VRM preset ---------- */
+let exprLock = 0;   // 当前临时表情到期时间
+function setExpr(name, value) {
+  const mgr = state.vrm && state.vrm.expressionManager;
+  if (!mgr) return;
+  try { mgr.setValue(name, value); } catch (e) {}
+}
+function clearExpr() {
+  const mgr = state.vrm && state.vrm.expressionManager;
+  if (!mgr) return;
+  const names = ['happy','angry','sad','surprised','aa','oh','ee','blink','blinkLeft','blinkRight'];
+  for (const n of names) { try { mgr.setValue(n, 0); } catch (e) {} }
+}
+const EXPR_MAP = {
+  joy:'happy', happy:'happy', smile:'happy', love:'happy',
+  angry:'angry', mad:'angry', sad:'sad', surprise:'surprised', surprised:'surprised',
+  blink:'blink', neutral:'',
+};
+function playExpr(name, holdMs = 2200) {
+  const now = performance.now();
+  if (faceEngine && faceEngine.pulse(name, 1, holdMs, now)) return;
+  clearExpr();
+  const k = EXPR_MAP[String(name || '').toLowerCase()];
+  if (k) setExpr(k, 1);
+  exprLock = now + holdMs;
+}
+
+/* ============================================================
+   Quaternius CC0 完整动作库(桌宠精选 53 段 VRMA: UAL1+UAL2 完整版)
+   来源：Cinevva 分发的 UAL1.glb(127)+UAL2.glb(135)，均为 CC0 1.0。
+   筛选口径：原地 / 温和幅度 / 无道具 / 无暴力；含 8 方向走跑与转身，
+   由 orbVrmRoam.js 在屏幕内程序化驱动真实位移。
+   ============================================================ */
+const OI = window.OrbInteraction || null;
+const mixer = { current: null, clip: null, until: 0, clips: new Map(), loading: false };
+
+/* 53 段 Quaternius VRMA 按语义分组（CC0；组内动作可跨组复用） */
+/* 安全待机池：只含站姿待机（hips 高度≈0.52，不下沉），避免蹲/坐类动作
+   让角色沉到屏幕下方。待机回位与 idle 组都从这里取，保证动作有变化又自然。*/
+const SAFE_IDLE = ['Idle_Loop', 'Idle_No_Loop', 'Idle_FoldArms_Loop', 'Idle_LookAround_Loop', 'Idle_Talking_Loop'];
+
+const ANIM_GROUPS = {
+  idle:     SAFE_IDLE,
+  greet:    ['Interact', 'Yes', 'Sitting_Enter', 'Sitting_Exit', 'Chest_Open', 'Turn90_L', 'Turn90_R', 'Turn180_L_RM', 'Turn180_R_RM'],
+  happy:    ['Dance_Loop', 'Celebration', 'Sitting_Nodding_Loop'],
+  think:    ['Idle_Talking_Loop', 'Sitting_Talking_Loop', 'Sitting_Idle02_Loop', 'Sitting_Idle03_Loop'],
+  sad:      ['Crying', 'Idle_Tired_Loop', 'Fixing_Kneeling'],
+  angry:    ['Idle_FoldArms_Loop', 'Idle_No_Loop'],
+  surprise: ['Surprise', 'Chest_Open', 'Idle_LookAround_Loop'],
+  talk:     ['Idle_Talking_Loop', 'Sitting_Talking_Loop', 'Sitting_Nodding_Loop'],
+  stretch:  ['Fixing_Kneeling', 'Chest_Open', 'Idle_LookAround_Loop', 'Sitting_Enter'],
+  bored:    ['Sitting_Idle_Loop', 'Crouch_Idle_Loop', 'Idle_No_Loop', 'Idle_Tired_Loop'],
+  move:     ['Crouch_Bwd_L_Loop', 'Crouch_Bwd_Loop', 'Crouch_Bwd_R_Loop', 'Crouch_Fwd_L_Loop', 'Crouch_Fwd_Loop', 'Crouch_Fwd_R_Loop', 'Crouch_Idle_Loop', 'Crouch_Left_Loop', 'Crouch_Right_Loop', 'Jog_Bwd_L_Loop', 'Jog_Bwd_Loop', 'Jog_Fwd_L_Loop', 'Jog_Fwd_LeanL_Loop', 'Jog_Fwd_LeanR_Loop', 'Jog_Fwd_Loop', 'Jog_Fwd_R_Loop', 'Jog_Left_Loop', 'Jog_Right_Loop', 'Walk_Bwd_L_Loop', 'Walk_Bwd_Loop', 'Walk_Bwd_R_Loop', 'Walk_Formal_Loop', 'Walk_Fwd_L', 'Walk_Fwd_Loop', 'Walk_Fwd_R_Loop', 'Walk_L_Loop', 'Walk_Loop', 'Walk_R_Loop', 'Turn90_L', 'Turn90_R'],
+};
+
+/* 心境 mood → 动作候选（三维决策的第一维：心境 / 九维 affect） */
+const MOOD_ANIMS = {
+  '愉悦':'happy','开心':'happy','高兴':'happy','兴奋':'happy','明亮':'happy','温暖':'greet',
+  '平静':'idle','平稳':'idle','放松':'idle',
+  '思考':'think','专注':'think',
+  '沮丧':'sad','低落':'sad','悲伤':'sad',
+  '生气':'angry','愤怒':'angry','紧绷':'angry',
+  '惊讶':'surprise','好奇':'surprise',
+  '困倦':'bored','疲惫':'bored',
+};
+/* 人格 → 动作偏好（第二维：性格 persona） */
+const PERSONA_BIAS = {
+  gentle:   ['idle','greet','talk','happy'],
+  cheerful: ['happy','greet','move','stretch'],
+  calm:     ['idle','think','stretch','bored'],
+  shy:      ['idle','think','greet','sad'],
+  energetic:['happy','move','stretch','greet'],
+};
+/* 对话背景 tags → 动作（第三维：对话背景 context） */
+const TAG_ANIMS = {
+  greeting:'greet', farewell:'greet', question:'think', thinking:'think',
+  praise:'happy', joke:'happy', compliment:'happy',
+  comfort:'sad', bad_news:'sad', user_distress:'sad',
+  conflict:'angry', setback:'sad', work:'think',
+  late_night:'bored', user_tired:'bored', silence:'idle', quiet:'idle',
+};
+
+let affectSnapshot = null, personaId = 'gentle', perfState = null, contextState = {};
+let interactionCfg = null;
+try { interactionCfg = JSON.parse(document.documentElement.dataset.interactionCfg || 'null'); } catch {}
+
+/* VRM 表现层：九维心境 + 性格 + 背景直接驱动，VAD 仅为派生语气 */
+const faceEngine = window.OrbVrmExpression && window.OrbVrmExpression.create({ dimGain: 1.0 });
+const visemePlayer = window.OrbViseme && window.OrbViseme.createPlayer();
+let interactor = null;   // 分部位实时交互（VRM 加载后创建）
+
+/* 屏幕内漫游：与手动拖动共用 place()/state.x,y；三维决策控制频率与速度 */
+const roam = window.OrbVrmRoam && window.OrbVrmRoam.create({
+  getState: () => ({ x: state.x, y: state.y, dragging: state.dragging }),
+  bounds: () => ({
+    minX: -SIZE_W * 0.15 + 24, maxX: innerWidth - SIZE_W * 0.85 - 24,
+    minY: 24, maxY: Math.max(24, innerHeight - SIZE_H * 0.55 - 24),
+  }),
+  onFrame: (x, y) => { state.x = x; state.y = y; place(); },
+  onAnim: (name) => {
+    playAnim(name, 12000).then(() => {
+      // 漫游期间方向动作持续循环，避免单次动作播完定格
+      if (mixer.current && roam.state.active) {
+        try { mixer.current.setLoop(THREE.LoopRepeat, Infinity); } catch (e) {}
+      }
+    });
+  },
+  onStop: () => { /* 动作自然到时由下方 mixer.until 回待机，不强行打断 */ },
+});
+
+/* 加载一个 VRMA 动作并生成可播放 clip */
+function loadAnim(name) {
+  if (mixer.clips.has(name)) return Promise.resolve(mixer.clips.get(name));
+  if (!state.vrm) return Promise.resolve(null);
+  const loader = new GLTFLoader();
+  loader.register((parser) => new VRMAnimationLoaderPlugin(parser));
+  return new Promise((resolve) => {
+    loader.load('/vrm/anim/' + encodeURIComponent(name) + '.vrma',
+      (gltf) => {
+        try {
+          const vrma = gltf.userData.vrmAnimations && gltf.userData.vrmAnimations[0];
+          if (!vrma) { resolve(null); return; }
+          const clip = createVRMAnimationClip(vrma, state.vrm);
+          mixer.clips.set(name, clip);
+          resolve(clip);
+        } catch (e) { resolve(null); }
+      },
+      undefined,
+      () => resolve(null));
+  });
+}
+
+/* 播放动作：淡入淡出，播完回待机 */
+async function playAnim(name, holdMs = 0) {
+  if (!state.vrm || !name) return false;
+  const clip = await loadAnim(name);
+  if (!clip) return false;
+  try {
+    if (!state.mixer) state.mixer = new THREE.AnimationMixer(state.vrm.scene);
+    if (mixer.current) mixer.current.fadeOut(0.25);
+    mixer.current = state.mixer.clipAction(clip);
+    mixer.current.reset().setEffectiveWeight(1).fadeIn(0.25).play();
+    mixer.clip = clip;
+    mixer.until = performance.now() + (holdMs || clip.duration * 1000);
+    return true;
+  } catch { return false; }
+}
+
+/* 三维决策：心境 × 性格 × 对话背景 → 选一个动作组 */
+function decideAnimGroup() {
+  // ① 心境（OrbInteraction 纯函数产出 vad/tags/mood）
+  let mood = (affectSnapshot && affectSnapshot.mood) || '';
+  if (perfState && perfState.debug && perfState.debug.mood) mood = perfState.debug.mood;
+  let group = MOOD_ANIMS[mood];
+  // ② 人格偏置（心境没命中时用）
+  if (!group) {
+    const bias = PERSONA_BIAS[personaId] || PERSONA_BIAS.gentle;
+    group = bias[Math.floor(Math.random() * bias.length)];
+  }
+  // ③ 对话背景标签覆盖（最高优先级的情景触发）
+  const tags = (perfState && perfState.tags) || [];
+  for (const t of tags) {
+    if (TAG_ANIMS[t]) { group = TAG_ANIMS[t]; break; }
+  }
+  return group;
+}
+
+function triggerContextAnim(forceGroup) {
+  const group = (forceGroup && ANIM_GROUPS[forceGroup]) ? forceGroup : decideAnimGroup();
+  const pool = ANIM_GROUPS[group] || ANIM_GROUPS.idle;
+  const name = pool[Math.floor(Math.random() * pool.length)];
+  playAnim(name);
+  // 表情跟着动作组走
+  const expr = { happy:'happy', sad:'sad', angry:'angry', surprise:'surprised',
+                 think:'', greet:'happy', idle:'', bored:'', talk:'', stretch:'', move:'' }[group];
+  if (expr) playExpr(expr, 1800);
+  return name;
+}
+
+/* 心境快照：主进程每 2s 从 bridge 的 affectState 推过来 */
+function onAffectSnapshot(s) {
+  if (!s || !s.dims) return;
+  affectSnapshot = s;
+  personaId = String(s.personaId || personaId);
+  contextState.userFeeling = s.userFeeling || null;
+  contextState.fatigueStage = (s.fatigue && s.fatigue.stage) || '';
+  contextState.proactivityMode = String(s.proactivityMode || contextState.proactivityMode);
+  contextState.hour = new Date().getHours();
+  if (OI) {
+    try {
+      perfState = OI.compose({
+        config: interactionCfg || {},
+        affect: s, persona: personaId, context: contextState,
+      });
+      /* compose 只产出决策，把原始九维/快变量随帧附上，表现层直接消费全维 */
+      if (perfState) { perfState.affect = s; }
+    } catch (e) { perfState = null; }
+  }
+}
+
+function onEvent(name, fn) {
+  if (window.orb && typeof window.orb[name] === 'function') {
+    window.orb[name]((v) => { try { fn(v); } catch (e) { console.warn('[vrm-pet]', name, e); } });
+  }
+}
+
+function load() {
+  // .moc3 后缀：live2dServer 旧白名单已放行；VRM 本质是 GLB 二进制，加载器按魔数识别
+  const url = '/vrm/orb_vrm_hunyuan.moc3';
+  const loader = new GLTFLoader();
+  loader.register((parser) => new VRMLoaderPlugin(parser));
+  loader.load(url,
+    (gltf) => {
+      const vrm = gltf.userData.vrm;
+      VRMUtils.removeUnnecessaryVertices(gltf.scene);
+      VRMUtils.combineSkeletons(gltf.scene);
+      VRMUtils.rotateVRM0(vrm);
+      // 视线角度恒等映射：bone 型 lookAt 默认 rangeMap 会把请求角度压缩到几度，
+      // 导致微妙的视线跟随几乎不可见。改为 30°/25° 恒等映射（借鉴 SoulLink 3D face-rig）。
+      try {
+        const ap = vrm.lookAt && vrm.lookAt.applier;
+        if (ap instanceof VRMLookAtBoneApplier) {
+          const deg = THREE.MathUtils.degToRad;
+          [ap.rangeMapHorizontalInner, ap.rangeMapHorizontalOuter].forEach((m) => {
+            if (m) { m.inputMaxValue = deg(30); m.outputScale = deg(30); }
+          });
+          [ap.rangeMapVerticalUp, ap.rangeMapVerticalDown].forEach((m) => {
+            if (m) { m.inputMaxValue = deg(25); m.outputScale = deg(25); }
+          });
+        }
+      } catch (e) {}
+      // 材质（2026-11-29 ORM 修复）：v34 的 GLB 材质本身是标准 PBR（无 MToon 扩展），
+      // 带齐 baseColor + normal + metallicRoughness(ORM) 三张贴图。
+      // 旧代码把原材质 new 成一个只接 map/normalMap 的裸 Standard，
+      // 丢掉了 roughnessMap/metalnessMap（ORM），粗糙度被写死 0.72、金属度 0.0，
+      // 深色布料的粗糙度层次被抹平 → 发灰泛白。
+      // 正确做法：保留 three-vrm 加载出的原 PBR 材质，只做各向异性/滤波优化。
+      try {
+        const maxAniso = renderer.capabilities.getMaxAnisotropy();
+        const tune = (tex) => {
+          if (!tex) return;
+          tex.anisotropy = Math.min(8, maxAniso);
+          tex.minFilter = THREE.LinearMipmapLinearFilter;
+          tex.magFilter = THREE.LinearFilter;
+          tex.generateMipmaps = true;
+          tex.needsUpdate = true;
+        };
+        vrm.scene.traverse((o) => {
+          if (!o.isMesh || !o.material) return;
+          const mats = Array.isArray(o.material) ? o.material : [o.material];
+          mats.forEach((m) => {
+            tune(m.map);
+            tune(m.normalMap);
+            tune(m.roughnessMap);   // ORM.G
+            tune(m.metalnessMap);   // ORM.B
+            m.side = THREE.DoubleSide;
+            m.needsUpdate = true;
+          });
+        });
+      } catch (e) { console.warn('[vrm-pet] material tune failed', e); }
+      scene.add(vrm.scene);
+      state.vrm = vrm;
+      window.__vrmPet.vrm = vrm;
+      // v43: 记录腿骨 rest 四元数——用于消除 VRMA 腿部 retarget 交叉
+      // （这套骨架的 leg rest 是 180° 翻转的，VRMA 旋转重定向后左右腿交叉）
+      try {
+        state.legRest = {};
+        for (const n of ['leftUpperLeg','leftLowerLeg','leftFoot','leftToes','rightUpperLeg','rightLowerLeg','rightFoot','rightToes']) {
+          const b = vrm.humanoid.getRawBoneNode(n);
+          if (b) state.legRest[n] = b.quaternion.clone();
+        }
+      } catch (e) {}
+      // v22: 应用侧补手部/手臂碰撞体——手经过头发/裙摆时推开发丝，不再穿透无形变
+      try {
+        const phys = enhanceHandColliders(vrm);
+        console.log('[vrm-pet] hand colliders', phys);
+        window.__vrmPet.physics = phys;
+        state.idleAPose = createIdleAPose(vrm);
+      } catch (e) { console.log('[vrm-pet] physics enhance fail', e.message); }
+      if (window.OrbVrmInteraction) {
+        interactor = window.OrbVrmInteraction.create({ vrm, camera, canvas, THREE });
+      }
+      status('VRM ready');
+      // v23: 加载后先以 A-pose 基准态静息(呼吸/眨眼/视线)，不立即播 VRMA；
+      // 静息窗口结束后由 tick 决策播放动作库（88 段 Quaternius CC0 VRMA）。
+      // 若桌宠已开且主进程有缓存的心境快照，立即取一次
+      if (window.orb && window.orb.petAffectSnapshot) {
+        window.orb.petAffectSnapshot().then((s) => { if (s && s.ok !== false) onAffectSnapshot(s); }).catch(() => {});
+      }
+      if (window.orb && window.orb.petReady) window.orb.petReady(true);
+    },
+    (p) => status('loading ' + Math.round(p.loaded / Math.max(p.total, 1) * 100) + '%'),
+    (e) => { status('load failed: ' + (e?.message || e)); if (window.orb && window.orb.petReady) window.orb.petReady(false); }
+  );
+}
+
+/* ---------- 桥接事件 ---------- */
+onEvent('onCharacterExpression', (s) => {
+  if (!s) return;
+  /* 纯文字驱动的口型：主进程下发 via:'text' + 对话原文。
+     按元音生成 viseme 时间线，不绑定任何声音/TTS。 */
+  if (s.via === 'text' && s.text && window.OrbViseme && visemePlayer) {
+    const timeline = window.OrbViseme.build(s.text, {
+      amp: 0.92,
+      emotion: s.emotion,
+    });
+    visemePlayer.play(timeline);
+  }
+  const id = typeof s === 'string' ? s : (s.expression || s.emotion);
+  if (id) playExpr(id, s.via === 'text' ? 2200 : 2400);
+});
+onEvent('onPetCursor', (p) => {
+  if (!p || !Number.isFinite(p.x)) {
+    state.cursor = null;
+    reportInteractive(false);
+    return;
+  }
+  state.cursor = p;
+  if (!state.dragging) reportInteractive(hitTest(p.x, p.y));
+  else reportInteractive(true);
+  // 视线目标：光标射线落在角色前方 1.6m 平面上的点
+  if (screenToNdc(p.x, p.y)) {
+    raycaster.setFromCamera(ndc, camera);
+    raycaster.ray.at(1.6, state.gazeTarget);
+  } else {
+    state.gazeTarget.set(0, 0.62, 1.6);
+  }
+});
+onEvent('onMotion', (on) => { document.documentElement.classList.toggle('no-motion', !on); });
+/* 心境×性格×对话背景 快照（main.js 每 2s 推送一次，变化才发） */
+onEvent('onPetAffect', (s) => onAffectSnapshot(s));
+
+/* ---------- 鼠标：拖拽 + 点击 ---------- */
+canvas.addEventListener('pointerdown', (e) => {
+  if (!hitTest(e.clientX, e.clientY)) return;
+  state.dragging = true;
+  if (roam && roam.state.active) roam.stop('drag');
+  state.dragStart = { x: e.clientX, y: e.clientY, ox: state.x, oy: state.y, moved: 0 };
+  // 分部位交互：按 VRM 骨骼投影判定落在头/手/身/腿，记入交互模块
+  if (interactor) interactor.begin((interactor.hit(e).part || 'body'), performance.now());
+  canvas.setPointerCapture(e.pointerId);
+  avatar.style.cursor = 'grabbing';
+  reportInteractive(true);
+});
+canvas.addEventListener('pointermove', (e) => {
+  if (!state.dragging || !state.dragStart) return;
+  const dx = e.clientX - state.dragStart.x, dy = e.clientY - state.dragStart.y;
+  state.dragStart.moved = Math.max(state.dragStart.moved, Math.abs(dx) + Math.abs(dy));
+  if (interactor) interactor.move(dx, dy);
+  state.x = state.dragStart.ox + dx;
+  state.y = state.dragStart.oy + dy;
+  place();
+});
+canvas.addEventListener('pointerup', (e) => {
+  if (!state.dragging) return;
+  const moved = state.dragStart ? state.dragStart.moved : 999;
+  state.dragging = false;
+  avatar.style.cursor = 'default';
+  try { canvas.releasePointerCapture(e.pointerId); } catch {}
+
+  const r = interactor ? interactor.end(performance.now()) : null;
+  if (r && r.immediate) {
+    const im = r.immediate;
+    // ① 即时表现层：表情 / 视线 / 头部动作，直接驱动，不等 2s 快照
+    if (im.expr) playExpr(im.expr, im.hold);
+    if (im.glance && faceEngine) faceEngine.glance(im.glance.x, im.glance.y, 2.2, performance.now());
+    if (im.headMotion && faceEngine) faceEngine.headMotion(im.headMotion, im.longPress ? 1.4 : 1.0, performance.now());
+    // ② 心境回写：只发白名单事件 id，不带任何数值；主进程走 bridge 确定性 EFFECT 表
+    const events = r.extraEventId ? [r.eventId, r.extraEventId] : [r.eventId];
+    if (window.orb && window.orb.petTouch) window.orb.petTouch({ events });
+    // ③ 长时间抚摸才播动作，避免每次点击都打断当前表演
+    if (im.longPress && im.group) triggerContextAnim(im.group);
+  } else if (moved < 6) {
+    // 交互模块未就绪时的退回行为（旧逻辑）
+    playExpr('happy', 1500);
+  }
+  // v23: 打开控制台改为右键专属（悬停于形象时右键），左键仅交互不弹面板
+  refreshHit();
+});
+/* v23: 悬停于形象右键 → 调出控制台控制面板。角色外右键不拦，穿透给下层窗口。 */
+avatar.addEventListener('contextmenu', (e) => {
+  if (!state.hitTest || !state.hitTest(e.clientX, e.clientY)) return;
+  e.preventDefault();
+  e.stopPropagation();
+  if (window.orb && window.orb.petContext) window.orb.petContext({ x: e.clientX, y: e.clientY });
+  else if (window.orb && window.orb.petOpenPanel) window.orb.petOpenPanel();
+});
+function refreshHit() {
+  if (state.cursor && Number.isFinite(state.cursor.x)) reportInteractive(hitTest(state.cursor.x, state.cursor.y));
+  else reportInteractive(false);
+}
+window.addEventListener('resize', () => { place(); refreshHit(); });
+
+/* ---------- 动态表演循环 ---------- */
+const head = () => state.vrm && state.vrm.humanoid && state.vrm.humanoid.getRawBoneNode('head');
+let blinkAt = performance.now() + 2200, blinkUntil = 0;
+let nextGesture = performance.now() + 6000;
+let restUntil = performance.now() + 9000;   // v23: 加载后先展示 A-pose 基准态 9 秒；静息窗口内不自动补播动作
+let last = performance.now();
+function tick(now) {
+  requestAnimationFrame(tick);
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  if (!state.vrm) { renderer.render(scene, camera); return; }
+
+  // 弹簧骨物理 + 表情插值
+  try { state.vrm.update(dt); } catch (e) {}
+
+  // 呼吸：整体轻微上下 + 缩放
+  const breath = Math.sin(now / 1600);
+  state.vrm.scene.position.y = breath * 0.006;
+  const sc = 1 + breath * 0.004;
+  state.vrm.scene.scale.set(sc, sc, sc);
+
+  // 表情/神态/视线：多维表现层逐帧更新（心境×性格×对话背景整帧决策）
+  const weights = faceEngine ? faceEngine.update(perfState, dt, now, true, true) : null;
+  const lipState = visemePlayer ? visemePlayer.update(dt * 1000) : null;
+  const LIPS = ['aa','ih','ou','ee','oh'];
+  if (weights) {
+    const mgr = state.vrm.expressionManager;
+    const speaking = lipState && lipState.speaking;
+    for (const m of faceEngine.MORPHS) {
+      if (m === 'blink' || m === 'blinkLeft' || m === 'blinkRight') continue;
+      // 口型拥有权：说话时 viseme 独占嘴部 morph，情绪层不写
+      if (LIPS.indexOf(m) >= 0) {
+        if (speaking) try { mgr.setValue(m, lipState.weights[m]); } catch (e) {}
+        continue;
+      }
+      try { mgr.setValue(m, weights[m]); } catch (e) {}
+    }
+    try { mgr.setValue('blink', weights.blink); } catch (e) {}
+  }
+
+  // 头部微动：幅度由 calm / energy / guard 决定（不再是固定正弦）
+  const h = head();
+  if (h && faceEngine) {
+    h.rotation.y = faceEngine.state.head.y;
+    h.rotation.x = faceEngine.state.head.x + breath * 0.01;
+    h.rotation.z = faceEngine.state.head.z;
+  }
+
+  // 视线跟随：光标目标 + 人格稳定度抖动 + VAD 偏置
+  try {
+    if (state.vrm.lookAt) {
+      const gz = faceEngine ? faceEngine.state.gaze : { x: 0, y: 0 };
+      const g = perfState && perfState.gaze;
+      state._gazeLook.set(
+        state.gazeTarget.x + gz.x + (g && g.biasX || 0),
+        state.gazeTarget.y + gz.y + (g && g.biasY || 0),
+        state.gazeTarget.z
+      );
+      state.vrm.lookAt.lookAt(state._gazeLook);
+    }
+  } catch (e) {}
+
+  // 临时表情到期归零（口型锁短期覆盖，不进表现层）
+  if (exprLock && now >= exprLock) { exprLock = 0; }
+
+  // 三维自决动作：心境 × 性格 × 对话背景
+  // v21: 静息优先——50% 的决策周期只做静息(呼吸/眨眼/视角跟随)，不播动作/表情。
+  // 呼吸在上方每帧持续、眨眼由 faceEngine 驱动、视线跟随每帧更新，
+  // 这里只负责"不打断静息"的节奏控制：一半周期直接进入静息并拉长间隔。
+  const REST_RATIO = 0.5;
+  if (now > nextGesture) {
+    if (Math.random() < REST_RATIO) {
+      // 静息周期：收掉残留表情，淡出动作，进入 A-pose 静息基准态
+      try { clearExpr(); } catch (e) {}
+      if (mixer.current && mixer.until > now) {
+        try { mixer.current.fadeOut(0.6); } catch (e) {}
+        mixer.current = null; mixer.until = 0;
+      }
+      restUntil = now + 6500 + Math.random() * 5000;  // 静息窗口时长
+      nextGesture = restUntil + 200;
+    } else if (affectSnapshot) {
+      triggerContextAnim();
+      // 强度 affects 节奏：高能量更频繁
+      const energy = Number(affectSnapshot.dims && affectSnapshot.dims.energy) || 0.5;
+      nextGesture = now + (9000 - energy * 5000) + Math.random() * 4000;
+    } else {
+      const pool = ['happy','happy','surprised','angry','relaxed',''];
+      const g = pool[Math.floor(Math.random() * pool.length)];
+      if (g) playExpr(g, 1400 + Math.random() * 900);
+      nextGesture = now + 5500 + Math.random() * 5500;
+    }
+  }
+  // 屏幕内程序化轻度位移：仅在非拖动、无对话表演时漫游
+  // 三维决策（心境 energy/calm × 性格 × 对话背景）由模块内部评估
+  if (roam) {
+    const speaking = lipState && lipState.speaking;
+    if (speaking || state.dragging) {
+      if (speaking && roam.state.active) roam.suspend(2400, now);
+    } else {
+      roam.update(dt, perfState, now);
+    }
+  }
+
+  // 动作到时回待机：从安全池随机取，避免永远是同一个 Idle_Loop
+  if (mixer.current && now > mixer.until) {
+    try { mixer.current.fadeOut(0.4); } catch {}
+    mixer.current = null;
+    if (now >= restUntil && (!roam || !roam.state.active)) {
+      const pool = SAFE_IDLE.filter((n) => n !== mixer.lastAnim);
+      const n = pool[Math.floor(Math.random() * pool.length)] || 'Idle_Loop';
+      playAnim(n);
+      mixer.lastAnim = n;
+    }
+  }
+  if (state.mixer) state.mixer.update(dt);
+
+  // [hybrid] v43 legRest lock removed (clean Mixamo skeleton)
+
+  // [hybrid] v26 return-to-rest removed
+
+  // v24: rest 已在建模期烘焙为 A-pose（orb_vrm_hunyuan.moc3），
+  // 禁用运行时二次下垂——否则手臂会被折成两段、肩部再次露缝。
+  // three-vrm 的 humanoid rig 会把 VRMA 自动 retarget 回这个 A-pose rest。
+  // if (state.idleAPose) {
+  //   const playing = !!(mixer.current && mixer.until > now);
+  //   state.idleAPose.update(dt, playing ? 0 : 1);
+  // }
+
+  renderer.render(scene, camera);
+}
+requestAnimationFrame(tick);
+load();
+state.hitTest = hitTest;   // 调试/自测钩子
+window.__vrmPet = state;
+</script>
+</body>
+</html>

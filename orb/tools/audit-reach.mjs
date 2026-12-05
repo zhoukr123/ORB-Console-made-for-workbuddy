@@ -31,6 +31,15 @@ const endpoints = new Set();
   /* 前缀式路由（startsWith）也算端点 */
   const re2 = /(?:url\.pathname|pathname)\.startsWith\(\s*["'](\/api\/[^"']+)["']/g;
   while ((m = re2.exec(bridge))) endpoints.add(m[1] + '*');
+  /* 2026-12-05 修复：WebSocket 端点（frameStream.mjs 的 /api/frame-stream）
+     不在 bridge 的 HTTP 路由里，旧版会把桌面侧的连接误报成 BROKEN。
+     orb 根模块里 `path = '/api/...'` / `url: '/api/...'` 的声明同样算真实端点。 */
+  for (const f of fs.readdirSync(ORB).filter((x) => x.endsWith('.mjs'))) {
+    const src = read(path.join(ORB, f));
+    const re3 = /(?:path|url)\s*[:=]\s*["'](\/api\/[^"']+)["']/g;
+    let m3;
+    while ((m3 = re3.exec(src))) endpoints.add(m3[1]);
+  }
 }
 
 const frontFiles = [];
@@ -44,15 +53,19 @@ const frontFiles = [];
   }
 }(DESK));
 
-/* 面板不用 fetch('/api/x')，而是 api('/x') / post('/x')，由 api() 内部拼 API 前缀。
-   所以必须同时抓两种写法，否则所有界面可达都会被误报成「无人请求」。 */
+  /* 面板有两种写法：api('/x')（内部拼 /api 前缀）和 api('/api/x')（写全路径）。
+     2026-12-05 修复：旧版对两种写法都无脑加 '/api' 前缀，把 76 个真实调用
+     误报成 '/api/api/...' 的 BROKEN。现在只在路径确实没带前缀时才补。 */
 function extractApiPaths(src) {
   const out = new Set();
   const re1 = /["'`](\/api\/[A-Za-z0-9_\-./{}:$]*)/g;
   let m;
   while ((m = re1.exec(src))) out.add(m[1].replace(/\$\{[^}]*\}/g, '*'));
   const re2 = /\b(?:api|post|postStream|getJson)\s*\(\s*["'`](\/[A-Za-z0-9_\-./{}:$]*)["'`]/g;
-  while ((m = re2.exec(src))) out.add('/api' + m[1].replace(/\$\{[^}]*\}/g, '*'));
+  while ((m = re2.exec(src))) {
+    const raw = m[1].replace(/\$\{[^}]*\}/g, '*');
+    out.add(raw.startsWith('/api/') ? raw : '/api' + raw);
+  }
   return out;
 }
 
@@ -117,7 +130,13 @@ const broken = reqList.filter((r) => !isKnownEndpoint(r)).sort();
 /* ---------------- 2. IPC ↔ preload ---------------- */
 
 const mainJs = read(path.join(DESK, 'main.js'));
-const preloadJs = read(path.join(DESK, 'preload.js'));
+/* 2026-12-05 修复：桌面端不止一个 preload（pick / region / camstage / recbar
+   各有自己的桥），只扫 preload.js 会把 11 个覆盖层通道误报成 HOLLOW-IPC。
+   这里把所有 *preload*.js 都纳入，才是真实的「渲染侧能不能摸到」。 */
+const preloadFiles = fs.readdirSync(DESK)
+  .filter((f) => /(?:^|-)preload\.js$/i.test(f) || /^preload.*\.js$/i.test(f))
+  .map((f) => path.join(DESK, f));
+const preloadJs = preloadFiles.map(read).join('\n');
 const handled = new Set();
 {
   /* 两种注册方式都要算：直接 ipcMain.handle，以及 main.js 里的 safeHandle 包装。 */
@@ -131,8 +150,17 @@ const handled = new Set();
 }
 const exposed = new Set();
 {
-  const re = /ipcRenderer\.(?:invoke|send)\(\s*["']([^"']+)["']/g;
-  let m; while ((m = re.exec(preloadJs))) exposed.add(m[1]);
+  /* 2026-12-05 修复：setSubtitle 这类通道写成 `invoke(show ? "subtitle-show" : "subtitle-hide")`，
+     旧版只认「第一个参数恰是字符串字面量」，会把它们误报成 HOLLOW-IPC。
+     改为逐行找 invoke/send 调用，把这一行里的所有合法通道名都算暴露。 */
+  for (const line of preloadJs.split(/\r?\n/)) {
+    if (!/ipcRenderer\.(?:invoke|send)\s*\(/.test(line)) continue;
+    const q = /["'`]([^"'`]+)["'`]/g;
+    let m;
+    while ((m = q.exec(line))) {
+      if (/^[a-z][\w:-]*$/i.test(m[1])) exposed.add(m[1]);
+    }
+  }
 }
 const ipcHollow = [...handled].filter((c) => !exposed.has(c)).sort();
 const ipcBroken = [...exposed].filter((c) => !handled.has(c)).sort();
@@ -163,7 +191,8 @@ const unbound = [...ids].filter((id) => {
 
 const w = (s) => process.stdout.write(s + '\n');
 w('端点 ' + epList.length + ' 个 / 前端引用的 API 路径 ' + reqList.length + ' 个');
-w('IPC 通道 ' + handled.size + ' 个（handle+safeHandle+on）/ preload 暴露 ' + exposed.size + ' 个');
+w('IPC 通道 ' + handled.size + ' 个（handle+safeHandle+on）/ preload 暴露 ' + exposed.size
+  + ' 个（' + preloadFiles.map((f) => path.basename(f)).join(', ') + '）');
 w('面板 id ' + ids.size + ' 个');
 w('');
 

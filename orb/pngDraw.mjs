@@ -17,14 +17,24 @@
  * ── 白名单 op ───────────────────────────────────────────────────────────
  *   bg     { color }                              铺底色（等价于整幅 rect）
  *   rect   { x,y,w,h, fill? , stroke? , width? }
+ *   rrect  { x,y,w,h, r?, fill? , stroke? , width? }  圆角矩形（r 为圆角半径，现代卡片观感）
  *   line   { x1,y1,x2,y2, color, width? }
  *   circle { cx,cy,r, fill?, stroke?, width? }
  *   poly   { points:[[x,y],...], fill?, stroke?, width?, close? }
  *   text   { x,y, s, color?, size?, align? }       size 只能是 1..4 倍（5×7 基字放大）
  *   grid   { step, color?, width? }               参考网格
+ *
+ * 图表 op（2026-11-16，由 chartOps.mjs 展开成上面的原子 op，不引入新渲染器）：
+ *   axis       { x,y,w,h,min?,max?,ticks?,color?,label? }
+ *   bars       { x,y,w,h,values:[...],labels?,colors?,max? }
+ *   linechart  { x,y,w,h,points:[...],min?,max?,color?,fill?,width? }
+ *   pie        { cx,cy,r,values:[...],colors? }
+ *   legend     { x,y,items:[{label,color?}],step?,colors? }
+ * 所有图表 op 仍然只产出 rect/line/circle/poly/text，继承同样的尺寸与白名单纪律。
  * 颜色：'#rgb' / '#rrggbb' / [r,g,b]。别的形式一律按黑色处理并计 badColor。
  */
 import { deflateSync } from 'node:zlib';
+import { expandCharts, CHART_OPS } from './chartOps.mjs';
 
 const freeze = (v) => Object.freeze(v);
 
@@ -241,7 +251,20 @@ function createCanvas(w, h, bg) {
       }
     }
   };
-  return { rgb, px, rect, line, circleFill, w, h };
+  /* 圆角矩形填充：两个交叉矩形 + 四角实心圆。纯整数运算，确定性。
+     半径会被夹到短边的一半，避免出现甜甜圈或自交。 */
+  const roundRectFill = (x, y, rw, rh, rad, c) => {
+    const x0 = Math.round(x), y0 = Math.round(y);
+    const x1 = Math.round(x + rw), y1 = Math.round(y + rh);
+    const r = Math.max(0, Math.min(Math.round(rad), Math.floor(Math.min(rw, rh) / 2)));
+    if (x1 <= x0 || y1 <= y0) return;
+    rect(x0 + r, y0, (x1 - x0) - 2 * r, (y1 - y0), c);       // 横向主体
+    rect(x0, y0 + r, (x1 - x0), (y1 - y0) - 2 * r, c);       // 纵向主体
+    for (const [ccx, ccy] of [[x0 + r, y0 + r], [x1 - r - 1, y0 + r], [x0 + r, y1 - r - 1], [x1 - r - 1, y1 - r - 1]]) {
+      circleFill(ccx, ccy, r, c);
+    }
+  };
+  return { rgb, px, rect, line, circleFill, roundRectFill, w, h };
 }
 
 /** 把一段文字画到画布上，返回 { drawn, caseFolded, unsupported }。 */
@@ -313,6 +336,12 @@ export function renderDrawing(spec, opts) {
   if (w > LIMIT.MAX_W || h > LIMIT.MAX_H || w * h > LIMIT.MAX_PIXELS) return fail(DENY.TOO_BIG);
   if (!Array.isArray(sp.ops) || !sp.ops.length) return fail(DENY.BAD_OPS);
   if (sp.ops.length > LIMIT.MAX_OPS) return fail(DENY.TOO_MANY_OPS);
+  /* 图表 op 展开成原子 op：一张饼图可能变成上千条放射线，所以上限要在展开后复核。
+     展开层只做数值校验与坐标换算，不做任何 IO / 脚本 / 外链。 */
+  const expanded = expandCharts(sp.ops, w, h);
+  const ops = expanded.ops;
+  if (!ops.length) return fail(DENY.BAD_OPS);
+  if (ops.length > LIMIT.MAX_OPS) return fail(DENY.TOO_MANY_OPS);
 
   let badColors = 0;
   const pick = (v, fallback) => {
@@ -325,7 +354,7 @@ export function renderDrawing(spec, opts) {
   const cv = createCanvas(w, h, bgc);
   let drawnTexts = 0, caseFolded = 0, unsupportedGlyphs = 0, used = 0;
 
-  for (const raw of sp.ops) {
+  for (const raw of ops) {
     if (!raw || typeof raw !== 'object') continue;
     const t = String(raw.t || '');
     const fill = raw.fill != null ? pick(raw.fill, [0, 0, 0]) : null;
@@ -343,6 +372,21 @@ export function renderDrawing(spec, opts) {
         cv.line(x + rw, y, x + rw, y + rh, stroke, nw);
         cv.line(x + rw, y + rh, x, y + rh, stroke, nw);
         cv.line(x, y + rh, x, y, stroke, nw);
+      }
+    } else if (t === 'rrect') {
+      /* 圆角矩形：现代卡片 / 按钮 / 标签观感。r 为圆角半径（像素，夹到短边一半）。
+         无 stroke 时只做确定性的实心圆角填充；有 stroke 时用圆角填充叠加一圈稍大的暗边近似。 */
+      const x = Number(raw.x) || 0, y = Number(raw.y) || 0;
+      const rw = Number(raw.w) || 0, rh = Number(raw.h) || 0;
+      const rad = Number(raw.r) || 8;
+      if (fill) cv.roundRectFill(x, y, rw, rh, rad, fill);
+      else if (stroke) cv.roundRectFill(x, y, rw, rh, rad, stroke);
+      if (fill && stroke) {
+        /* 描边：四条直边 + 四角的圆点，保持轻量与确定性。 */
+        cv.line(x + rad, y, x + rw - rad, y, stroke, nw);
+        cv.line(x + rad, y + rh, x + rw - rad, y + rh, stroke, nw);
+        cv.line(x, y + rad, x, y + rh - rad, stroke, nw);
+        cv.line(x + rw, y + rad, x + rw, y + rh - rad, stroke, nw);
       }
     } else if (t === 'line') {
       cv.line(Number(raw.x1) || 0, Number(raw.y1) || 0, Number(raw.x2) || 0, Number(raw.y2) || 0, color, nw);
@@ -418,6 +462,8 @@ export function renderDrawing(spec, opts) {
     png: png.toString('base64'),
     w, h, bytes: png.length,
     ops: used, drawnTexts, caseFolded, unsupportedGlyphs, badColors,
+    /* 图表展开计数：charts=收到的图表指令数，skipped=因数据非法被丢弃的条数。 */
+    charts: expanded.charts, chartSkipped: expanded.skipped,
     /* 诚实声明：这三条决定了界面能不能说「AI 画了张图」。 */
     deterministic: true,
     generativeModel: false,       // 不是 diffusion / 文生图

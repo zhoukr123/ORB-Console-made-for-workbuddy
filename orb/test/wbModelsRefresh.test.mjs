@@ -104,48 +104,69 @@ function makeDom() {
   return { sel, opts, msg, document };
 }
 
-function renderWith(dom, cmCur, p) {
+function renderWith(dom, models, p) {
   const factory = new Function(
-    "document", "CM_SEL", "cmConfigured", "cmCur",
+    "document", "CM_SEL", "cmModels", "cmValueFor", "cmComplete", "cmDefaultValue", "refreshBackgroundRouteHint",
     RENDER + "\nreturn renderWbModels;",
   );
-  const fn = factory(dom.document, "__custom__", () =>
-    !!(cmCur && cmCur.baseUrl && cmCur.model && cmCur.hasKey), cmCur);
+  const fn = factory(
+    dom.document, "__custom__", models,
+    (id) => (id ? "__custom__:" + id : "__custom__"),
+    (m) => !!(m && m.baseUrl && m.model && m.hasKey),
+    () => "",
+    () => {},
+  );
   fn(p, true, false);
 }
 
-test("自定义模型按当前配置出现在下拉里，改名后旧项消失、不靠 CLI 注册", () => {
+test("下拉按配置生成独立项：不再有 custom-local 假项，也不再只留单一哨兵", () => {
+  /* 2026-11-15 用户截图：同一个名字出现两次，一次带「（接管后台任务）」后缀、
+     一次不带。根因是 __custom__ 哨兵 + custom-local:<name> 展示项并排。
+     2026-11-18 起改为每条配置一个 __custom__:<id>，未配置才保留哨兵占位。 */
   const dom = makeDom();
   const base = { models: [{ id: "", label: "默认（跟随 CLI）" }, { id: "balanced-model", label: "balanced-model" }], source: "static", at: Date.now() };
-  renderWith(dom, null, base);
-  assert.ok(dom.opts.some((o) => o.value === "__custom__"));
-  assert.ok(!dom.opts.some((o) => String(o.value).startsWith("custom-local:")), "未配置时不该有假自定义项");
+  const customs = () => dom.opts.filter((o) => o.getAttribute("data-cm-custom") === "1");
+  renderWith(dom, [], base);
+  assert.equal(customs().length, 1, "未配置时只有管理入口");
+  assert.equal(dom.opts.find((o) => o.value === "__custom__").textContent, "自定义模型（未配置，点了去填）…");
 
-  renderWith(dom, { baseUrl: "https://x/v1", model: "deepseek-chat", name: "我的 DeepSeek", hasKey: true }, null);
-  assert.ok(dom.opts.some((o) => o.value === "custom-local:我的 DeepSeek"), "配好就该出现在可调用模型里");
+  renderWith(dom, [{ id: "cm-1", baseUrl: "https://x/v1", model: "deepseek-chat", name: "我的 DeepSeek", hasKey: true }], null);
+  assert.equal(customs().length, 1, "配好后也不能再冒出 custom-local 假项");
+  const entry = dom.opts.find((o) => o.value === "__custom__:cm-1");
+  assert.equal(entry.textContent, "自定义模型：我的 DeepSeek");
+  assert.doesNotMatch(entry.textContent, /接管后台任务/, "能力后缀会让人以为这是另一种模型");
 
-  renderWith(dom, { baseUrl: "https://x/v1", model: "deepseek-chat", name: "新名字", hasKey: true }, null);
-  assert.ok(!dom.opts.some((o) => o.value === "custom-local:我的 DeepSeek"), "改名不能留幽灵条目");
-  assert.ok(dom.opts.some((o) => o.value === "custom-local:新名字"));
+  renderWith(dom, [{ id: "cm-1", baseUrl: "https://x/v1", model: "deepseek-chat", name: "新名字", hasKey: true }], null);
+  assert.equal(customs().length, 1, "改名也不留幽灵条目");
+  assert.equal(dom.opts.find((o) => o.value === "__custom__:cm-1").textContent, "自定义模型：新名字");
 });
 
-test("10 秒节流如实说明「刚更新过」，不再显示旧时间戳假装没更新", () => {
+test("旧桥节流不再被包装成「刚更新过」：如实提示需重启", () => {
+  /* 2026-12-05：桥已拆掉 10 秒节流，显式更新点一次真拉一次。
+     只有连到未重启的旧桥才会收到 throttled:true，此时如实提示重启。 */
   const dom = makeDom();
   renderWith(dom, null, {
     models: [{ id: "", label: "默认（跟随 CLI）" }],
     source: "cli", at: Date.now(), refreshed: false, throttled: true,
   });
-  assert.match(dom.msg.textContent, /刚更新过，10 秒内不重复拉 CLI/);
+  assert.match(dom.msg.textContent, /重启 ORB 控制台后生效/);
+  assert.doesNotMatch(dom.msg.textContent, /刚更新过，10 秒内不重复拉 CLI/);
   assert.match(dom.msg.textContent, /自定义模型按当前配置生成/);
 });
 
 test("静态契约：更新会重探 CLI、剔除假自定义项、闸门拦截给出可操作提示", () => {
   assert.match(bridge, /return resolveWbCli\(force\)/);
   assert.match(bridge, /const WB_STATIC_MODELS = WB_MODEL_LIST\.filter\(\(x\) => !x\.id\.startsWith\("custom-local:"\)\)/);
-  assert.match(bridge, /refreshed: false, throttled: true/);
+  /* 2026-12-05：节流已拆。point-once-run-once 的行为断言在
+     wbModelsRefreshBehavior.test.mjs，这里只守住「节流常量不再出现」。 */
+  assert.doesNotMatch(bridge, /WB_MODELS_MIN_REFRESH_MS/);
   assert.match(html, /data-cm-custom="1"/);
   assert.match(html, /CLI 暂不可用，显示内置清单 \+ 你的自定义模型/);
-  assert.match(html, /code === 'companion-read-only' \|\| code === 'companion-frozen'/);
-  assert.match(html, /注册到 CLI 属于写操作，请切回助理形态/);
+  /* 2026-12-03：模型连通测试 / CLI 注册已恒定放行，不再诱导用户去下放一个
+     不存在的授权项。闸门分支仍在，但只解释真实失败（急停、旧版桥）。 */
+  assert.match(html, /code === 'companion-frozen'/);
+  assert.match(html, /code === 'companion-read-only'/);
+  assert.match(html, /急停期间不注册模型/);
+  assert.match(html, /桥侧仍按旧版闸门/);
   assert.match(html, /「更新」重拉 CLI 清单；自定义模型保存后自动出现在下拉里/);
 });

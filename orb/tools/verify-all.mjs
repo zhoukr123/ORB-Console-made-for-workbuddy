@@ -28,6 +28,9 @@ const only = onlyArg ? new Set(onlyArg.split(",").map((s) => s.trim()).filter(Bo
 /* name 用短名（--only 里写它）；label 是给人看的中文说明。 */
 const STEPS = [
   { name: "test", label: "单元测试（全部 *.test.mjs）", cmd: process.execPath, args: ["--test", "test/*.test.mjs"], mustMatch: /^\s*[ℹ#]\s*fail 0\s*$/m },
+  /* P0-3：测试一结束就查共用规则源有没有被偷改。放在 test 后、其余步骤前，
+     是因为这是「测试副作用的体检」；越早看到失败，越容易定位是哪条用例闯的祸。 */
+  { name: "rules", label: "共享规则文件 diff 守卫（测试后强制）", cmd: process.execPath, args: ["tools/check-shared-rules.mjs"], mustMatch: /SHARED_RULES_OK/ },
   { name: "pack", label: "打包闭包（清单 ↔ 实际依赖）", cmd: process.execPath, args: ["tools/check-pack-closure.mjs"], mustMatch: /PACK_CLOSURE OK/ },
   /* 导入利用审计：import 了就必须用。留着不用的导入会让「接线了」变成假信号 ——
      第五轮扫空壳时，最容易骗过检查的正是这种「看起来接好了」的一行 import。 */
@@ -46,6 +49,10 @@ const STEPS = [
      否则视为漂移（P0-1：AGENTS.md 曾写 v1.4.1、orb/package.json 曾写 1.0.1）。 */
   { name: "version", label: "版本一致性（pack.cjs 真相源对齐 4 处）", cmd: process.execPath, args: ["tools/check-version.mjs"], mustMatch: /VERSION_CONSISTENT/ },
   { name: "memory", label: "记忆引擎接线冒烟（临时目录真跑）", cmd: process.execPath, args: ["tools/memory-wiring-smoke.mjs"], mustMatch: /MEMORY_WIRING_SMOKE_OK/ },
+  /* 图集白底残留闸门：素材是白底抠图出来的，透明区存的白 RGB 会在 1.33×
+     放大插值时混进轮廓，形成一圈白晕（用户反馈的"重影/双层轮廓"）。
+     webp-to-atlas.mjs 的 decontaminate() 根治，这里守住不退化。 */
+  { name: "matte", label: "图集白底残留（防重影，color bleed 未退化）", cmd: process.execPath, args: ["tools/check-atlas-matte.mjs"], mustMatch: /ATLAS_MATTE_CHECK OK/ },
   { name: "runtime", label: "面板运行时冒烟（真起 Electron）", cmd: process.execPath, args: ["tools/panel-runtime-smoke.cjs"], mustMatch: /PANEL_RUNTIME_OK/, skip: noRuntime, skipWhy: "--no-runtime" },
 ];
 

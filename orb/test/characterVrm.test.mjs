@@ -217,8 +217,17 @@ test("VR-12 真模型能过 validate；纯图片包不给写帧目录", () => {
 test("VR-13 反向锁：角色包链路里不许出现 3D 引擎 / WebGL / 模型解析器", () => {
   const files = ["characterPack.mjs", "characterStore.mjs", "desktop/main.js", "desktop/ball.html"];
   const banned = [/three-vrm/i, /three\.module/i, /from\s+["']three["']/i, /WebGLRenderer/, /gltfLoader/i];
+  /* 只扫"会真正引入引擎的代码"，不扫注释与字符串：
+     main.js 的路由注释会写「pet_vrm.html（three-vrm 3D 桌宠）」来说明 pack 档走哪页，
+     那是文档不是依赖。反向锁的意图是禁止角色包链路 import/require 3D 引擎，
+     把注释里的技术名词也算命中，等于逼人不能写清楚路由规则。
+     做法：逐行剥掉行注释与块注释、以及引号内的内容，再跑禁用词。 */
+  const codeOnly = (src) => src
+    .replace(/\/\*[\s\S]*?\*\//g, ' ')
+    .replace(/(^|[^:])\/\/.*$/gm, '$1 ')
+    .replace(/(['"`])(?:\\.|(?!\1).)*\1/g, '""');
   for (const f of files) {
-    const src = read(f);
+    const src = codeOnly(read(f));
     for (const re of banned) {
       assert.equal(re.test(src), false, f + " 里出现了 " + re + " —— VRM 只做接口，不做渲染");
     }

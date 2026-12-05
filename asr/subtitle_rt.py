@@ -67,43 +67,162 @@ log = lambda *a: print("[rt]", *a, flush=True)
 audio_q: "queue.Queue[bytes]" = queue.Queue(maxsize=64)
 
 
-def pcm_resample(frame: bytes, ch: int) -> np.ndarray:
-    """int16 立体声 PCM -> float32 16k 单声道。
-    注意：不做任何归一化——电平信息要留给 VAD 门限判断（逐帧归一会让静音也变满幅）。"""
+def pcm_resample(frame: bytes, ch: int, rate: int) -> np.ndarray:
+    """int16 PCM -> float32 16k 单声道。
+
+    ★ 2026-11-15 修「蓝牙耳机连上就收不到声音」的一半原因：
+      以前是 `a[::IN_RATE // TARGET]`，把 48k→16k 的整数抽取写死了。设备一换采样率
+      （蓝牙耳机常见 44.1k，HFP 免提档甚至是 16k/8k），抽取比例还是 3：
+      44.1k 被当成 48k 播 → 音调偏低、内容发糊；16k 被抽成 5.3k → 基本听不出人话。
+      现在按**实际采样率**做重采样，任何采样率都对得上 16k。
+    不做归一化：电平信息要留给 VAD 门限判断（逐帧归一会让静音也变满幅）。
+    """
     a = np.frombuffer(frame, dtype=np.int16).astype(np.float32)
     if ch > 1:
         a = a.reshape(-1, ch).mean(axis=1)
-    a = a[::IN_RATE // TARGET]
-    return a
+    if a.size == 0:
+        return a
+    if rate <= 0 or rate == TARGET:
+        return a
+    # 降采样前先做一个宽度 = 比例 的滑动平均，压掉混叠（否则抽取会把高频折回来变成噪声）
+    ratio = rate / float(TARGET)
+    if ratio >= 2.0:
+        k = int(round(ratio))
+        if k > 1 and a.size > k:
+            a = np.convolve(a, np.ones(k, dtype=np.float32) / k, mode="same")
+    n = int(round(a.size / ratio))
+    if n <= 0:
+        return np.zeros(0, dtype=np.float32)
+    xp = np.arange(a.size, dtype=np.float64) / float(rate)
+    x = np.arange(n, dtype=np.float64) / float(TARGET)
+    return np.interp(x, xp, a).astype(np.float32)
+
+
+def _is_loopback(d) -> bool:
+    return bool(isinstance(d, dict) and d.get("isLoopbackDevice"))
+
+
+def pick_loopback(p):
+    """挑「当前默认输出设备」的回环，而不是枚举到的第一个回环。
+
+    ★ 2026-11-15 实测（真凶）：本机有两块回环 —— 16 号「扬声器 (Senary Audio)」、
+      17 号「荣耀 Earbuds 5e [Loopback]」。老代码取枚举到的第一个，于是插上蓝牙耳机后
+      仍在录板载扬声器那条**已经没有声音**的通路：读到的一直是静音，RMS 永远低于门限，
+      一句字幕都不出，而日志显示 "loopback: 扬声器 (Senary Audio) 48000 Hz" ——
+      看起来一切正常。这就是「蓝牙耳机连上就识别不了」的根本原因，不是模型的问题。
+    """
+    # ① pyaudiowpatch 自带 API：默认输出端点的回环（最准）
+    try:
+        d = p.get_default_wasapi_loopback()
+        if _is_loopback(d):
+            return d
+    except Exception as e:
+        log("取默认回环失败，改用名字匹配:", e)
+    # ② 拿默认设备名去找同名回环（去掉 " [Loopback]" 后缀比较，大小写无关）
+    try:
+        base = str((p.get_default_wasapi_device() or {}).get("name") or "")
+        base = base.replace(" [Loopback]", "").strip().lower()
+        if base:
+            for i in range(p.get_device_count()):
+                d = p.get_device_info_by_index(i)
+                if _is_loopback(d) and str(d.get("name") or "").replace(" [Loopback]", "").strip().lower() == base:
+                    return d
+    except Exception:
+        pass
+    # ③ 兜底：第一个回环（老的错误行为，只在前两步都拿不到时用）
+    for i in range(p.get_device_count()):
+        d = p.get_device_info_by_index(i)
+        if _is_loopback(d):
+            return d
+    return None
 
 
 def capture_loop():
     global running
     p = pyaudio.PyAudio()
-    dev = None
-    for i in range(p.get_device_count()):
-        d = p.get_device_info_by_index(i)
-        if d.get("isLoopbackDevice"):
-            dev = d
-            break
-    if dev is None:
-        log("找不到回环设备"); running = False; return
-    rate = int(dev["defaultSampleRate"]) or IN_RATE
-    log("loopback:", dev["name"], rate, "Hz")
-    stream = p.open(format=pyaudio.paInt16, channels=int(dev["maxInputChannels"]) or 2,
-                    rate=rate, input=True, input_device_index=dev["index"],
-                    frames_per_buffer=FRAME)
+    stream = None
+    cur_key = None
+    dev_name = ""
+    rate, ch = IN_RATE, 2
+    last_check = 0.0
+    silent_since = None
+    warned = False
     while running:
+        now = time.time()
+        # 每 2 秒核对一次「默认输出还是不是它」：蓝牙耳机连上 / 断开 / 切免提档都发生在这里。
+        if stream is None or now - last_check > 2.0:
+            last_check = now
+            dev = pick_loopback(p)
+            if dev is None:
+                log("找不到任何回环设备；请确认系统里有正在使用的扬声器 / 耳机")
+                running = False
+                break
+            key = (int(dev["index"]), int(float(dev["defaultSampleRate"]) or IN_RATE))
+            # 修复（2026-11-19）：读失败会把 stream 置 None，但设备 key 没变。
+            # 老条件只看 key != cur_key，于是同一个设备永远不再 open，
+            # 下一轮 stream.read 直接 NoneType，日志无限刷「读取回环失败」。
+            # 现在把「流已经不在了」也当作需要重开的条件。
+            if stream is None or key != cur_key:
+                if stream is not None:
+                    try:
+                        stream.stop_stream(); stream.close()
+                    except Exception:
+                        pass
+                    stream = None
+                    log("默认输出换了，重开采集：", cur_key, "->", key)
+                elif cur_key is not None:
+                    log("采集流失效，重开同一回环设备：", key)
+                try:
+                    rate = key[1] or IN_RATE
+                    ch = int(dev.get("maxInputChannels") or 2)
+                    stream = p.open(format=pyaudio.paInt16, channels=ch, rate=rate,
+                                    input=True, input_device_index=dev["index"],
+                                    frames_per_buffer=FRAME)
+                    cur_key = key
+                    dev_name = str(dev.get("name") or "")
+                    silent_since = None
+                    warned = False
+                    log("loopback:", dev_name, rate, "Hz,", ch, "ch")
+                except Exception as e:
+                    log("打开回环设备失败（1 秒后重试）:", e)
+                    stream = None
+                    time.sleep(1.0)
+                    continue
         try:
             data = stream.read(FRAME, exception_on_overflow=False)
-        except Exception:
-            break
-        pcm = pcm_resample(data, int(dev["maxInputChannels"]) or 2)
+        except Exception as e:
+            log("读取回环失败，1 秒后重开:", e)
+            try:
+                stream.stop_stream(); stream.close()
+            except Exception:
+                pass
+            stream = None
+            time.sleep(1.0)
+            continue
+        pcm = pcm_resample(data, ch, rate)
+        # 静音诊断：采到的是空轨时，说清是「设备选错了」而不是含糊地不说
+        level = float(np.sqrt(np.mean(pcm * pcm))) if pcm.size else 0.0
+        if level < 1.0:
+            if silent_since is None:
+                silent_since = now
+            elif (not warned) and now - silent_since > 12.0:
+                warned = True
+                log("已连续 12 秒采到静音，当前设备：", dev_name,
+                    "。若刚接上蓝牙耳机，请确认系统默认输出是耳机；",
+                    "本进程会跟着默认输出自动切换（每 2 秒核对一次）。")
+        else:
+            silent_since = None
+            warned = False
         try:
             audio_q.put_nowait(pcm)
         except queue.Full:
             pass
-    stream.stop_stream(); stream.close(); p.terminate()
+    if stream is not None:
+        try:
+            stream.stop_stream(); stream.close()
+        except Exception:
+            pass
+    p.terminate()
 
 
 def rms(a: np.ndarray) -> float:

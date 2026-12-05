@@ -16,6 +16,11 @@ const memory = require("./memory");
 const mp4finalize = require("./mp4finalize");
 /* Snipaste 调用接口（截屏功能走它：检测 / 唤起 / 落盘到截屏分区）。 */
 const snipaste = require("./snipaste");
+/* 文本驱动表演解析器（Open-LLM-VTuber 思路：回复正文 → 情绪/表情/口型/语义动作）。
+   纯函数，无渲染依赖；主进程拿到面板送来的最终回复文本后调用，再推给球/桌宠。 */
+const OrbSpeech = require("./live2d/orbSpeech.js");
+/* 数据驱动动作原语 / LLM motion DSL 的本地确定性执行器。纯函数，无 DOM 依赖。 */
+const OrbImprov = require("./live2d/orbImprov.js");
 /* 桌面模糊背景：抓桌面实拍垫给玻璃态面板与录制条（原因见文件头）。
    2026-10-23 起窗口自身用 setContentProtection 排除出截图，所以抓图不再需要藏窗。 */
 const glassbg = require("./glassbg");
@@ -34,6 +39,9 @@ const AL = require("./artifactLayout.cjs");
 const searchTool = require("./searchToolConfig.cjs");
 /* 检索工具「测试」按钮的纯逻辑：不碰 electron / vault，可被 node:test 真跑。 */
 const searchProbe = require("./searchProbe.cjs");
+/* 字符级涂抹选择：OCR 词框 → 字框、选中集合 → 阅读序文本、留边、几何精修。
+   pick.html 用 <script src="charLayer.js"> 加载同一份 UMD，逻辑不漂移。 */
+const charLayer = require("./charLayer.js");
 
 /* 划词搜索统一经 orb 根的 searchUrl.mjs 生成 URL。它是 ESM，main.js 是 CJS，
    故用顶层动态 import 预热，把两个函数缓存到模块级变量；import 完成前 handler 走回退实现。 */
@@ -65,11 +73,14 @@ try {
   }
 } catch { /* 配置缺失或 JSON 坏：保持默认 */ }
 
-app.disableHardwareAcceleration();
-app.commandLine.appendSwitch("disable-gpu");
+/* 桌宠的 Live2D 用 PIXI.mesh.Mesh 画网格，Canvas 渲染器不支持，
+   会退化成逐三角形描边（满身白网格）且每帧重画离屏纹理造成闪烁。
+   因此必须保留 WebGL：这里不再全局禁用硬件加速。
+   透明常驻窗的旧帧重影用窗口层的设置解决，不靠关掉 GPU。 */
 app.commandLine.appendSwitch("disable-gpu-sandbox");
-app.commandLine.appendSwitch("disable-software-rasterizer");
 app.commandLine.appendSwitch("no-sandbox");
+/* GPU 不可用时允许 SwiftShader 软件 WebGL，至少仍是 WebGL 而不是 Canvas 线框。 */
+app.commandLine.appendSwitch("enable-unsafe-swiftshader");
 /* 限制渲染进程的 V8 老生代上限。默认值是按物理内存自动算的（这台机器上很大），
    面板万一泄漏就会一路涨到几个 G 才暴露；压到 512MB 既够用（历史/消息都是小对象），
    又能让异常增长尽早暴露成 OOM 而不是悄悄吃内存。 */
@@ -165,6 +176,8 @@ glassbg.init({
   log: (...a) => log(...a),
   beforeShot: () => beginShotShield(),
   afterShot: () => endShotShield(),
+  /* 和观察帧 / OCR 共用同一把捕获闸门 —— 三路 getSources 从此串行。 */
+  capture: (fn) => captureGate.serialize(fn),
 });
 
 /* 原生录屏 helper（Stage 2）：orb/native/dist/orb-cap.exe —— DXGI 复制 + MF 直出
@@ -369,13 +382,61 @@ process.on("unhandledRejection", (e) => log("[fatal] unhandledRejection:", e?.st
  * 表现为"点了没反应，之后这个按钮一直转圈"。
  * 这里把所有异常收敛成 fallback 值：功能退化，但绝不让某一步永久挂起。
  */
+/* ── 控制台能力 → 桌宠状态气泡（2026-12-03）──────────────────────────
+   kind 是 19 类能力的白名单；图标 / 配色 / 动画都在桌宠页本地查表，
+   主进程只送 {kind,text}，所以这套状态外显不产生任何额外 token。
+   映射写在 safeHandle 一处，覆盖所有走 IPC handle 的能力入口；
+   bridge 直连的检索 / 浏览器 / 工作流等由面板用 statusBubble() 主动上报。 */
+const AVATAR_STATUS_KINDS = new Set([
+  "think","chat","voice","screen","capture","video","search","web","file",
+  "write","image","browser","desktop","memory","workflow","plugin","team","stop","idle",
+]);
+const AVATAR_STATUS_CHANNELS = {
+  /* 注：voice-start / speech-performance 走 ipcMain.on，不经 safeHandle——
+     前者在 handler 里自己发 voice「在听你说」，后者是表演驱动（表情/口型/动作），
+     本就不该弹气泡，死映射已删（2026-12-05 审计）。 */
+  "sub-transcribe":["voice","转写中"], "sub-llm-proof":["voice","校对字幕"],
+  "sub-burn":["video","压制字幕"], "sub-read":["file","读取字幕"],
+  "screen-ocr-text":["screen","正在取词"], "screen-ax-text":["screen","读屏幕文字"],
+  "ocr-pick":["screen","框选取词"], "uia-pick":["screen","读界面控件"],
+  "cap-region-pick":["capture","框选录制区"], "cap-frame":["capture","抓取画面"],
+  "cap-open":["capture","开始采集"], "cap-close":["capture","结束采集"],
+  "cap-native-start":["capture","启动采集"], "snip-run":["capture","正在截屏"],
+  "vidx-run":["video","在看视频"], "vidx-install":["video","准备视频索引"],
+  "attach-pick":["file","选择附件"], "attach-probe":["file","读取附件"],
+  "pdf-page":["file","读 PDF"], "search-tool-test":["search","测试检索"],
+  "memory-recall":["memory","在回想"], "memory-list":["memory","翻记忆库"],
+  "memory-stats":["memory","统计记忆"], "memory-compact-plan":["memory","整理记忆"],
+  "character-install":["plugin","安装角色包"], "character-install-files":["plugin","安装包文件"],
+  "character-activate":["plugin","切换形象"], "host-cap-start":["screen","开始屏幕捕获"],
+  "host-cap-stop":["screen","停止捕获"], "set-image":["image","调整图像"],
+  "artifact-render-pdf":["write","导出 PDF"], "history-save":["write","保存记录"],
+  "sub-save":["write","保存字幕"],
+};
+function announceAvatarStatus(kind, text){
+  if(!AVATAR_STATUS_KINDS.has(kind)) return;
+  try { sendToAvatar("avatar-status", {kind, text: text || ""}); } catch {}
+}
+/* 2026-12-05 定向清除：桌宠气泡已支持多状态并存（各自独立 TTL）。
+   旧版 clearAvatarStatus() 无条件发 {kind:null} 全清——任何后台能力
+   （记忆查询/取词/转写…）一结束就把用户对话的「在回复」也抹掉。
+   现在传 kind 只清该状态，不传才全清（真正的「全部结束」语义）。 */
+function clearAvatarStatus(kind){
+  if(kind) { try { sendToAvatar("avatar-status", {kind, clear:true}); } catch {} }
+  else { try { sendToAvatar("avatar-status", {kind:null}); } catch {} }
+}
+
 function safeHandle(channel, fn, fallback = null) {
   ipcMain.handle(channel, async (...args) => {
+    const sk = AVATAR_STATUS_CHANNELS[channel];
+    if (sk) announceAvatarStatus(sk[0], sk[1]);
     try {
       return await fn(...args);
     } catch (err) {
       try { log("[ipc] " + channel + " 异常:", (err && err.stack) || String(err)); } catch {}
       return typeof fallback === "function" ? fallback() : fallback;
+    } finally {
+      if (sk) clearAvatarStatus(sk[0]);
     }
   });
 }
@@ -467,9 +528,47 @@ function makeSlot(provider) {
   };
 }
 
+/* 绘图模型（文生图）：只提供通用 OpenAI 兼容接口，不预置厂商。
+   模型名 / API Key / 调用地址全部由用户自行填写 —— 免费模型轮换快，
+   写死预置反而过时（今天免费的下月可能下线）。面板里只给占位示例。
+   默认 enabled=false —— 生图要外发 prompt，伙伴态零外发是红线，
+   必须在面板里显式打开才允许调用；这是「显式授权入口」，不是默认行为。 */
+const IMAGE_PRESETS = {
+  custom: { label: "自定义（OpenAI 兼容 /images/generations）", baseUrl: "", model: "" },
+};
+
+function makeImageSlot(provider) {
+  const p = IMAGE_PRESETS[provider] || IMAGE_PRESETS.custom;
+  return {
+    provider,
+    baseUrl: p.baseUrl || "",
+    model: p.model || "",
+    apiKey: "",
+    extra: p.extra ? { ...p.extra } : {},
+  };
+}
+
+/* 思考程度 → CLI --effort 的映射。auto 与 balanced 都按 medium 走
+   （auto 是「按模型能力取平衡」，不是第四种推理深度）。 */
+const THINK_LEVELS = ["auto", "fast", "balanced", "deep"];
+const THINK_EFFORT = { auto: "medium", fast: "low", balanced: "medium", deep: "high" };
+const safeThinkLevel = (v) => THINK_LEVELS.includes(v) ? v : "auto";
+
 const state = {
   x: null, y: null, docked: null, pinned: false,
+  /* 桌宠常驻（2026-11-22）：用户显式开启桌宠后写 true，启动时据此自动恢复
+     Live2D 形象并收起悬浮球，不必每次重开控制台再点一次。只有用户主动
+     「关闭桌宠」才清掉；应用退出时的清理不算（见 will-quit 的 closePet(true)）。 */
+  petPersist: false,
+  /* 桌面动画组（2026-11-27）：q = 内置 Q 版 GIF 动图；sprite = 精灵表动画
+     （用 anim-alt 素材拼的图集，按 15fps 逐帧播，高度=屏宽 1/3）。
+     两组同级切换，不碰角色包 activeId；默认 Q 版保持原样。 */
+  animGroup: "q",
   coordMode: "pixel", border: true, avatar: null,
+  /* 思考程度（2026-11-19）：auto / fast / balanced / deep，默认 auto。
+     助理形态与伙伴形态共用同一档；落盘在这里，桥启动时注入 ORB_THINKING_LEVEL，
+     运行期改档由面板走 set-thinking-level IPC -> /api/thinking 下发。 */
+  thinkingLevel: "auto",
   autoSelect: true, autoSelectClipboard: true,
   /* 录屏 / 截屏期间要不要把控制台真的藏起来（详见「隐藏控制台」那一段注释）。
      录屏默认开：录屏时用户就是要它消失；截屏默认关：面板收起是额外动作，
@@ -484,6 +583,12 @@ const state = {
     primary: makeSlot("hunyuan"),
     backup: makeSlot("qwen"),
     maxSteps: 12,
+  },
+  // 绘图模型（文生图）：默认关闭外发，用户显式开启后才可用。
+  image: {
+    enabled: false,
+    primary: makeImageSlot("cogview"),
+    backup: makeImageSlot("kolors"),
   },
   // 语音输入与识别模块。
   // 主界面用的是 WorkBuddy 云端 ASR（daemon 内 asr:speechToTextStream →
@@ -557,6 +662,9 @@ const state = {
      字幕要压在视频上，深底不抢画面。 */
   subSkin: "dark",
   subBorderColor: "",
+  /* 实时字幕浮窗字号（px）：普通行用该值，高亮行 +2px。与录屏烧录字幕的
+     orb.subfont.scale 是两套 —— 后者只决定成片字高，不进浮窗。默认 14/16 与旧版一致。 */
+  subFontSize: 14,
   /* 字幕字体色：空=跟皮肤默认墨色（深纱白字 / 灰白纱深字）；非空=用户自定义，
      同时驱动"烧进画面的字幕(ASS)"与"实时字幕浮窗"。与「文字」模块共用 orb.font.color。 */
   subFontColor: "",
@@ -674,12 +782,6 @@ function artifactDir(kind) {
   return path.join(storage.resolveRoot() || storage.artifactsRoot(), "misc", day);
 }
 
-/** 当天生成、但不属于任何会话的文件（自检报告、验收截图等）。 */
-function artifactDayMiscDir() {
-  const d = storage.dayMiscDir(pinnedDay());
-  return d || path.join(storage.resolveRoot() || storage.artifactsRoot(), "misc", pinnedDay());
-}
-
 /** 开始一次会产生产物的动作前调用：把当天 / 该会话的六类目录一次性建全。
  *  固定形状从第一秒就是完整的，不靠各功能各自 mkdir 拼。 */
 function ensureArtifactTree() {
@@ -755,14 +857,26 @@ function normalizeVision(v) {
   return null;
 }
 
+/** 绘图槽兼容归一化：早期没有 image 字段时用默认值补齐。 */
+function normalizeImage(v) {
+  if (!v || typeof v !== "object") return null;
+  return {
+    enabled: v.enabled === true,
+    primary: { ...makeImageSlot("custom"), ...(v.primary || {}) },
+    backup: { ...makeImageSlot("custom"), ...(v.backup || {}) },
+  };
+}
+
 const stateFile = () => path.join(app.getPath("userData"), "orb-state.json");
 
 function loadState() {
   try {
     const raw = JSON.parse(fs.readFileSync(stateFile(), "utf8"));
     const v = normalizeVision(raw.vision);
+    const im = normalizeImage(raw.image);
     Object.assign(state, raw);
     if (v) state.vision = v;
+    if (im) state.image = im;
     normalizeRecPrefs();
     normalizeRecAudio();
     normalizeRecCam();
@@ -782,6 +896,12 @@ function loadState() {
 function normalizeScalars() {
   const bool = (v, d) => (typeof v === "boolean" ? v : d);
   state.pinned = bool(state.pinned, false);
+  state.petPersist = bool(state.petPersist, false);
+  /* 动画组是三态互斥枚举：q=内置 Q 版 GIF、sprite=精灵表逐帧、pack=角色包。
+     写坏的值一律回 Q 版，不让手改存档把桌宠卡在空白精灵表。角色包以前靠
+     activeId 单独控制，与 q/sprite 两套状态打架（VRM 包激活时点 Q 版仍显示
+     VRM），现在统一收进这一个枚举。 */
+  state.animGroup = ["q", "sprite", "pack"].includes(state.animGroup) ? state.animGroup : "q";
   state.border = bool(state.border, true);
   state.autoSelect = bool(state.autoSelect, true);
   state.autoSelectClipboard = bool(state.autoSelectClipboard, true);
@@ -997,7 +1117,19 @@ function setShieldState(on) {
   shieldWin(toolbar, "toolbar", captureShieldOn);
   shieldWin(subWin, "subtitle", captureShieldOn);
   shieldWin(borderWin, "border", captureShieldOn);
+  /* 摄像头预览小窗（录屏期间常驻）：它被抓进主画面会和后期合成的摄像头画面重影，
+     所以录屏一开始就把它一起排除。录屏开始时这个窗口可能还没建出来（preview 是
+     录制站稳后才开的），创建处会再判断一次 captureShieldOn 立即补上。 */
+  shieldWin(camStageWin, "camStage", captureShieldOn);
   log("[glassbg] 截图排除", captureShieldOn ? "已开启（录屏中）" : "已关闭");
+  /* ⚠️ 2026-11-21 防御加固：录制态一结束就兜底撤掉摄像头全屏预览窗。
+     预览窗（camstage preview）靠面板 cam-preview-close 显式收尾；异常路径
+     （cap 进程崩溃 / 面板被强关 / 录制失败）面板永远发不出这条 IPC，窗会残留成
+     一张全屏透明窗继续吞掉整屏点击 —— 和修穿透前是同一种症状。
+     挂在这里的理由：这是引用计数归零的**唯一收口点**，不管哪条结束路径，只要
+     不再处于录制态就必然经过。closeCamStageWindow 幂等（窗/ pending 已空则空转），
+     preview 不 hideForCamStage、restore 也是空转，正常路径不会受干扰。 */
+  if (!on) closeCamStageWindow();
 }
 /**
  * 引用计数，不是布尔开关：cap-* 链路允许 3 个并发会话，原生链路又是独立一条。
@@ -1015,6 +1147,9 @@ function setCaptureShield(on) {
 function resetCaptureShield() {
   captureShieldDepth = 0;
   if (captureShieldOn) setShieldState(false);
+  /* 计数提前归零（异常路径多减了一次）时 captureShieldOn 可能已是 false，
+     上面的 setShieldState(false) 不会触发；此时预览窗却可能还在。补一次幂等撤窗。 */
+  else closeCamStageWindow();
 }
 
 /* ---- glassbg 抓底图那一瞬间的临时排除 ----
@@ -1095,10 +1230,10 @@ function createBall() {
     pushThemeVars();               // 悬浮球的光晕/投影跟随主题交互色
     /* 动效开关要补推一次：面板报告的那一刻球可能还没加载完，send 过去直接丢，
        结果就是"关了动效但球还在呼吸"。主进程留一份状态，加载完再灌一次。 */
-    sendToBall("motion", motionOn);
+    sendToAvatar("motion", motionOn);
     /* 个性偏好同理：面板先报、球后加载的话，不补推球就一直按默认人格演，
        用户会以为"选了人格没反应"。 */
-    sendToBall("character", Object.assign({}, characterCfg, { gifMeta: animMeta(), pack: characterPackPayload() }));
+    sendToBall("character", characterSyncPayload().ball);
   });
 }
 
@@ -1272,6 +1407,16 @@ function createPanel() {
     try { panel.webContents.send("panel-hidden"); } catch {}
   });
   panel.loadFile(path.join(__dirname, "panel.html"));
+  /* 面板就绪补推一次形象配置：页面脚本此时才挂上 onCharacter/onAvatar，
+     太早发会被丢掉 → 面板动图预览停在旧配置甚至碎图。 */
+  panel.webContents.once("did-finish-load", () => {
+    try {
+      const p = characterSyncPayload();
+      sendToPanel("character", p.panel);
+      /* 面板 avatar 通道喂标题栏 20×20 小图标。 */
+      sendToPanel("avatar", p.ballAvatar);
+    } catch (e) { log("[panel] 形象补推失败：" + ((e && e.message) || String(e))); }
+  });
   /* 桌面模糊底图：面板玻璃态（t1/t2）时要抓桌面实拍。挂载即可，
      抓不抓由渲染层的 glass-bg-want 说了算（非玻璃态零开销）。
      mode:"full" = 整屏底图 + 位移流：拖动时只发 16ms 节流的位移帧、不重截，
@@ -1312,6 +1457,14 @@ function sendToPanel(channel, payload) {
 function sendToBall(channel, payload) {
   if (ball && !ball.isDestroyed()) ball.webContents.send(channel, payload);
 }
+/* 桌宠与悬浮球是同一个「形象」的两种呈现：交互信号必须两边都发。
+   此前这 6 类信号只发 ball，开了桌宠后思考/点头/手势/表情/动效/面板状态全部静默失效。 */
+function sendToAvatar(channel, payload) {
+  sendToBall(channel, payload);
+  if (petWin && !petWin.isDestroyed()) {
+    try { petWin.webContents.send(channel, payload); } catch {}
+  }
+}
 
 /* ---------------- 角色包（2026-11-13） ----------------
  * 用户自装角色包：只收图片 + 清单，永远不执行包内代码。
@@ -1320,6 +1473,13 @@ function sendToBall(channel, payload) {
  * 在 whenReady 里 await 一次，之后全同步取用。 */
 let charStore = null;
 let charPackMod = null;
+let charactersRoot = null;
+/* 内置包 ID 由 characterStore 导出；characterPack 没有这个常量。
+   旧代码曾从角色包模块取这个常量（实际不存在）→ undefined → 「id 不合法」。 */
+let builtinPackId = "orb-builtin";
+/* 精灵表动画组的内置资源 ID：不进角色包 store，只作为静态服务路径前缀。
+   资源在 desktop/anim-alt/（atlas/ 图集 + static/ 静态帧），随程序分发。 */
+const SPRITE_PACK_ID = "orb-sprite";
 async function initCharacters() {
   if (charStore) return charStore;
   try {
@@ -1328,14 +1488,529 @@ async function initCharacters() {
       import("../characterPack.mjs"),
     ]);
     charPackMod = packMod;
-    charStore = storeMod.createCharacterStore({
-      root: path.join(app.getPath("userData"), storeMod.ROOT_DIRNAME),
-    });
+    builtinPackId = storeMod.BUILTIN_ID || builtinPackId;
+    charactersRoot = path.join(app.getPath("userData"), storeMod.ROOT_DIRNAME);
+    charStore = storeMod.createCharacterStore({ root: charactersRoot });
     log("[character] 角色包存储就绪：" + charStore.stats().userPacks + " 个用户包");
   } catch (e) {
     log("[character] 初始化失败：" + ((e && e.message) || String(e)));
   }
   return charStore;
+}
+
+/* ── B 线动作原语词汇表：角色包纯数据 → 浏览器解释器 ─────────────────
+   orb.prims.json 随角色包分发；主进程只读 JSON，不执行包内代码。读到后
+   注册进 OrbImprov，并向面板/桌宠广播精简上下文（LLM 动态动作清单）。 */
+let orbPrimsConfig = null;
+let orbPrimsContext = null;
+function loadOrbPrimsConfig(force) {
+  if (!force && orbPrimsConfig) return orbPrimsContext;
+  const root = charactersRoot || path.join(app.getPath("userData"), "characters");
+  const active = charStore && typeof charStore.activeId === "function" ? charStore.activeId() : "";
+  const candidates = [];
+  if (active) candidates.push(path.join(root, active, "orb.prims.json"));
+  candidates.push(path.join(root, "orb-anime25d", "orb.prims.json"));
+  candidates.push(path.join(__dirname, ".orbdata", "characters", "orb-anime25d", "orb.prims.json"));
+  for (const file of candidates) {
+    try {
+      if (!fs.existsSync(file)) continue;
+      const raw = JSON.parse(fs.readFileSync(file, "utf8"));
+      const r = OrbImprov.registerPrims(raw);
+      if (!r.ok) { log("[prims] 注册失败：" + file + " " + r.warnings.join(";")); continue; }
+      orbPrimsConfig = raw;
+      orbPrimsContext = Object.assign(OrbImprov.getLLMContext(), {
+        ok: true, source: file, registered: r.count, overridden: r.overridden, warnings: r.warnings,
+      });
+      log("[prims] 已加载 " + r.count + " 个原语：" + file);
+      break;
+    } catch (e) {
+      log("[prims] 读取失败：" + file + " " + ((e && e.message) || String(e)));
+    }
+  }
+  if (!orbPrimsContext) {
+    orbPrimsContext = Object.assign(OrbImprov.getLLMContext(), { ok: false, registered: 0, source: "" });
+  }
+  return orbPrimsContext;
+}
+
+/* ---------------- 本地帧总线（2026-11-21） ----------------
+ * VRM / Live2D 两档的渲染交给外部 host。以前只有「写帧目录」一条路，而且球从不读它；
+ * 现在多一条本地 WebSocket 流式通道：host 连上来推帧与表情，主进程直接送悬浮球。
+ * 手写协议（见 frameStream.mjs），零新依赖；端口独立，token 复用 bridge 那份。
+ * 帧只走内存 + IPC 推送，不落盘 —— 60fps 下每秒写 60 次盘是找死。 */
+let frameServer = null;
+let lastWsFrame = null;    // { url, etag, at, mime, pack, via }
+let lastWsState = null;
+
+async function initFrameStream() {
+  if (frameServer) return frameServer;
+  try {
+    const mod = await import("../frameStream.mjs");
+    const port = Number(process.env.ORB_FRAME_PORT || mod.FRAME_PORT_DEFAULT);
+    frameServer = mod.createFrameStreamServer({
+      port,
+      tokenOf: () => bridgeTokenSync() || bridgeToken || "",
+      onFrame: (f) => {
+        const url = "data:" + f.mime + ";base64," + f.data.toString("base64");
+        lastWsFrame = { url, etag: f.etag || ("ws-" + f.at), at: f.at, mime: f.mime, pack: f.pack || "", via: "ws" };
+        sendToBall("character-frame", lastWsFrame);
+        log("[frame-stream] 收帧 " + Math.round(f.data.length / 1024) + "KB etag=" + lastWsFrame.etag);
+      },
+      onState: (s) => {
+        lastWsState = s;
+        sendToAvatar("character-expression", s);
+        forwardStateToVmc(s);
+      },
+      log: (msg) => log(msg),
+    });
+    const st = await frameServer.listen();
+    log("[frame-stream] 已启动 ws://127.0.0.1:" + st.port + "/api/frame-stream");
+  } catch (e) {
+    log("[frame-stream] 启动失败：" + ((e && e.message) || String(e)));
+  }
+  return frameServer;
+}
+
+function frameStreamStop() {
+  if (!frameServer) return;
+  try { frameServer.close(); } catch { /* 退出路径不抛 */ }
+  frameServer = null;
+}
+
+/* ---------------- 桌宠直渲服务（2026-11-21） ----------------
+ * 伙伴形态的形象补全：用角色包里的 Live2D 模型代替默认悬浮球形象。
+ * 与「外部 host 推帧」是两条并存的显示路径 —— 那条靠 host 渲染，这条
+ * 用包里自带的 Cubism Web 运行库在桌宠窗里直接渲染模型，装好即用。
+ * 本地 HTTP 服务只绑 127.0.0.1 + 随机端口 + token，把 SDK 与当前角色包
+ * 挂到同一 origin，绕过 file:// 的 CORS，也不用放宽 webSecurity。 */
+let live2dServer = null;
+let live2dServerMod = null;
+let petWin = null;
+
+/* 桌宠渲染器由「桌面动画组」决定（q / sprite / pack），三者互斥：
+   q → 内置 Q 版 GIF；sprite → 精灵表逐帧；pack → 当前激活的角色包。
+   旧版只有 q / sprite，角色包靠 activeId 单独决定桌宠页，两套状态打架：
+   VRM 包激活时点「Q 版动画」仍加载 VRM 页，看起来就是切换不生效。
+   现在 q / sprite 都强制 pet.html（内置动画），只有 pack 才看 activeId。
+   下面注释是 pack 分支的页面规则，与其它模型统一走 character-activate：
+   orb-autolive2d（external 实验包）→ pet_autolive2d.html（自研运行时）
+   orb-anime25d（external 包）       → anime25d/pet_anime25d.html（2.5D 深度视差）
+   orb-rigby3（external 包）         → anime25d/rigby3/pet_rigby3.html（骨骼版 L3 侧倾/转体）
+   orb-vrm（external 实验包）        → pet_vrm.html（three-vrm 3D 桌宠）
+   其余 live2d / anim 包                 → pet.html（Cubism / 内置动图）
+   不再有独立配置文件；在设置 › 形象里点一下就切换，和换模型完全一样。 */
+function petRendererMode() {
+  try {
+    const id = charStore && charStore.activeId();
+    if (id === "orb-autolive2d") return "autolive2d";
+    if (id === "orb-anime25d") return "anime25d";
+    if (id === "orb-rigby3") return "rigby3";
+    if (id === "orb-vrm" || id === "orb-vrm-hunyuan") return "vrm";
+    return "cubism";
+  } catch { return "cubism"; }
+}
+
+async function initLive2dServer() {
+  if (live2dServer) return live2dServer;
+  await initCharacters();
+  try {
+    if (!live2dServerMod) live2dServerMod = await import("../live2dServer.mjs");
+    live2dServer = live2dServerMod.createLive2dServer({
+      pageDir: __dirname,
+      /* 服务当前激活包的静态资源：live2d 模型 + anim 序列帧都要。
+         内置 Q 版资源随程序放在 pageDir，直接挂 __dirname。返回空 → 404。 */
+      packDirOf: (id) => {
+        /* 精灵表动画是内置资源（随程序放在 anim-alt/），不进角色包 store，
+           但仍走同一套 /pack/<id>/ 同源服务，token 校验不变。 */
+        if (id === SPRITE_PACK_ID) return path.join(__dirname, "anim-alt");
+        if (!charStore || id !== charStore.activeId()) return '';
+        if (id === builtinPackId) return __dirname;
+        const m = charStore.get(id);
+        if (!m || (m.renderer !== "live2d" && m.renderer !== "anim")) return '';
+        return path.join(app.getPath("userData"), "characters", id);
+      },
+      tokenOf: () => bridgeTokenSync() || bridgeToken || "",
+      log: (msg) => log(msg),
+    });
+    const st = await live2dServer.listen();
+    if (!st.ok) throw new Error(st.error || "监听失败");
+    log("[live2d] 桌宠渲染服务 127.0.0.1:" + st.port);
+  } catch (e) {
+    log("[live2d] 服务启动失败：" + ((e && e.message) || String(e)));
+  }
+  return live2dServer;
+}
+function live2dStop() {
+  if (live2dServer) { try { live2dServer.close(); } catch {} }
+  live2dServer = null;
+}
+
+/** 桌面动画组 → 桌宠页加载所需的配置。三者互斥，组优先于角色包 activeId：
+ *  q      → 内置 Q 版：强制用 builtin 包（即使当前激活的是 VRM/Live2D，也绝不串味）
+ *  sprite → 精灵表动画：Canvas 逐帧，资源在 anim-alt/
+ *  pack   → 当前激活的角色包：live2d 走 Cubism、anim 走 <img> 轮播、vrm 走 3D。
+ *  用户切了动画组就是要看那一组，不能再被角色包 activeId 盖回去。 */
+function petConfig() {
+  if (state.animGroup === "sprite") {
+    try {
+      const atlasAbs = path.join(__dirname, "anim-alt", "atlas", "atlas.json");
+      if (!fs.existsSync(atlasAbs)) return { ok: false, reason: "sprite-atlas-missing" };
+      /* 高度 = 屏幕宽的 1/3（DIP）；精灵表基准帧 452×640，等比放大不压缩。
+         用 workArea 而非 screen.width：任务栏/ dock 不该算进角色可见区。 */
+      const wa = screen.getPrimaryDisplay().workArea;
+      return {
+        ok: true, packId: SPRITE_PACK_ID, name: "精灵表动画", renderer: "sprite",
+        stageH: Math.round(wa.width / 3),
+        atlas: "atlas/atlas.json", idle: "atlas/idle.png",
+      };
+    } catch (e) { return { ok: false, reason: String((e && e.message) || e) }; }
+  }
+  if (!charStore || !charPackMod) return { ok: false };
+  try {
+    /* q 组固定读内置包，与当前激活的角色包彻底解耦：
+       VRM/Live2D 包激活时点「Q 版动画」也必须真的回到 Q 版。 */
+    const id = state.animGroup === "q" ? builtinPackId : charStore.activeId();
+    const m = charStore.get(id);
+    if (!m) return { ok: false, reason: "no-pack" };
+    /* 内置包就是 Q 版动图形态（renderer=anim），必须放行，否则 Q 版桌宠打不开。
+       资源路径取自 manifest，只给包内相对路径，由页面拼同源 URL。 */
+    if (m.renderer === "anim") {
+      const base = String(m.base || "");
+      const expr = {};
+      for (const [k, v] of Object.entries(m.expressions || {})) expr[k] = String(v || "");
+      if (!base && !Object.keys(expr).length) return { ok: false, reason: "anim-empty" };
+      return {
+        ok: true, packId: id, name: m.name, renderer: "anim", stage: "q",
+        base, expressions: expr, idlePool: m.idlePool || [],
+        /* 每个动作的自身时长：桌宠遇到情景播一遍，播完回静态待机帧。
+           和 Live2D 的 motion 一样按动作长度收尾，不用固定值硬猜。 */
+        durations: packDurations(m),
+      };
+    }
+    /* 实验包（self-contained）：模型与 runtime 内嵌在各自页面里，
+       不需要 moc/贴图路径，但要给 bridge 一个 ok 配置，否则它会以为没模型。
+       renderer=autolive2d / vrm 让 bridge 跳过旧 motion3 加载（那套曲线是给 Cubism 的）。 */
+    if (id === "orb-autolive2d") {
+      return { ok: true, packId: id, name: m.name, renderer: "autolive2d", stage: "q" };
+    }
+    /* 2.5D 包（Anime2.5DRig）：引擎与内置 PSD 都在 pageDir/anime25d/，
+       页面以 ?obs=1&model=... 自加载并自渲染，ORB 不解析 PSD、不跑中继。
+       给 bridge 一个 ok 配置，renderer=anime25d 让它跳过 Cubism motion3 加载。 */
+    if (id === "orb-anime25d") {
+      return { ok: true, packId: id, name: m.name, renderer: "anime25d", stage: "q" };
+    }
+    /* 第三引擎（Rigby2D 骨骼数据 + 整图刚体渲染）：L3 侧倾/转体，
+       引擎与骨架数据都在 pageDir/anime25d/rigby3/，页面自加载。 */
+    if (id === "orb-rigby3") {
+      return { ok: true, packId: id, name: m.name, renderer: "rigby3", stage: "q" };
+    }
+    /* VRM 3D 实验包：模型和 three-vrm runtime 都在 pageDir/vrm/，
+       页面自己加载，不需要 pack 静态服务。 */
+    if (id === "orb-vrm" || id === "orb-vrm-hunyuan") {
+      return { ok: true, packId: id, name: m.name, renderer: "vrm", stage: "q" };
+    }
+    if (m.renderer !== "live2d") return { ok: false, reason: "renderer" };
+    const model = String(m.model || "");
+    if (!model) return { ok: false, reason: "no-model" };
+    /* base 目录：model 可能带子目录（本包平铺后没有，但通用处理）。 */
+    const slash = model.lastIndexOf("/");
+    const base = slash >= 0 ? model.slice(0, slash) : "";
+    return { ok: true, packId: id, name: m.name, renderer: "live2d", stage: "q", base, model: slash >= 0 ? model.slice(slash + 1) : model };
+  } catch (e) { return { ok: false, reason: String((e && e.message) || e) }; }
+}
+
+/* 桌宠全局窗口（Coopanion 同款架构）：窗口铺满整个 workArea、不可移动，
+   角色模型在页面内用绝对定位，拖动只改页面内坐标 —— 从根上消除
+   「窗口 setPosition 被 DPI 算错而跳飞 / 拖出屏幕消失」整类问题。
+   角色本体尺寸仍控制在 280×360（主流桌宠区间），由页面内 fitStage 决定。 */
+function petBounds() {
+  const wa = screen.getPrimaryDisplay().workArea;
+  return { x: Math.round(wa.x), y: Math.round(wa.y), width: Math.round(wa.width), height: Math.round(wa.height) };
+}
+
+/* 桌宠与悬浮球互斥：桌宠是"形象"的替身，出现时必须收起蓝色球，
+   否则桌面同时挂着两个形象（用户明确要「模型代替 logo」）。资源包与此处无关。 */
+function hideBallForPet() {
+  try { if (ball && !ball.isDestroyed() && ball.isVisible()) ball.hide(); } catch {}
+}
+function restoreBallAfterPet() {
+  try {
+    if (ball && !ball.isDestroyed()) ball.show();
+    else if (!ball) createBall();   // 极端情况下球被关了，重建一个
+  } catch {}
+}
+
+/* 桌宠与面板/悬浮球同为 screen-saver 级置顶，Windows 对同级窗口的 z-order
+   不保证：面板的白色背景和文字会画到桌宠之上，看起来像"文字透过角色身体"。
+   显示桌宠时显式 moveTop，把它压到其他 ORB 窗口前面。 */
+function raisePet() {
+  if (!petWin || petWin.isDestroyed()) return;
+  try { if (typeof petWin.moveTop === 'function') petWin.moveTop(); } catch (e) {}
+}
+
+let petOpening = false;   // 异步建窗期的重入锁，防止双击建出两个窗口 + 两套盯光标定时器
+function openPet() {
+  if (petWin && !petWin.isDestroyed()) {
+    saveState({ petPersist: true });   // 幂等：已开着也确保常驻标志落盘
+    hideBallForPet(); petWin.show(); petWin.focus(); raisePet(); return { ok: true, already: true };
+  }
+  if (petOpening) return { ok: true, pending: true };
+  petOpening = true;
+  initLive2dServer().then(() => {
+    /* initLive2dServer 含 await 与动态 import，首次调用有较长异步窗口；
+       .then 里必须再查一次，否则两次并发调用会各建一个窗。 */
+    if (petWin && !petWin.isDestroyed()) {
+      petOpening = false;
+      hideBallForPet(); petWin.show(); petWin.focus(); raisePet(); return;
+    }
+    if (!live2dServer || !live2dServer.running) {
+      petOpening = false;
+      log("[live2d] 服务未就绪，桌宠窗不打开");
+      restoreBallAfterPet();   // 服务没起来就把默认形象还回去，别让用户桌面空着
+      return;
+    }
+    saveState({ petPersist: true });   // 真的能建窗了才记为常驻
+    hideBallForPet();   // 桌宠窗确实要建了才收球，避免服务失败白藏
+    const b = petBounds();
+    petWin = new BrowserWindow({
+      ...b, frame: false, transparent: true, resizable: false, movable: false,
+      alwaysOnTop: true, skipTaskbar: true, hasShadow: false,
+      backgroundColor: "#00000000",
+      /* Coopanion 同款：Windows 下无 WS_EX_TOOLWINDOW 的置顶窗会被其它 Chromium 应用
+         当成遮挡源而停止绘制 → 表现为主角闪烁/残影。toolbar 类型即带上该扩展样式。 */
+      ...(process.platform === "win32" ? { type: "toolbar" } : {}),
+      webPreferences: {
+        preload: path.join(__dirname, "preload.js"),
+        contextIsolation: true,
+        backgroundThrottling: false,
+      },
+    });
+    petWin.setAlwaysOnTop(true, "screen-saver");
+    petWin.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+    /* 默认整窗穿透；命中判定由主进程盯光标（Windows 下 forward 转发不可靠）。 */
+    petIgnoreState = null;
+    setPetIgnore(true);
+    /* 窗口重新显示/重新获得焦点时补一次穿透状态：这是唯一会重放 setIgnoreMouseEvents 的时机，
+       不会像定时重放那样周期性引发 DWM 重绘闪烁。 */
+    petWin.on('show', () => { petIgnoreState = null; applyPetMouse(true); });
+    petWin.on('restore', () => { petIgnoreState = null; applyPetMouse(true); });
+    startPetHitWatch();
+    const token = bridgeTokenSync() || bridgeToken || "";
+    /* <script src> 无法带 query token，用 cookie 让同源静态资源自动鉴权。 */
+    try {
+      petWin.webContents.session.cookies.set({
+        url: "http://127.0.0.1:" + live2dServer.port,
+        name: "orb_pet", value: token, httpOnly: true,
+      }).catch(() => {});
+    } catch {}
+    /* 页面路由优先级：桌面动画组 > 当前激活角色包。
+       内置动画组（q / sprite）都在 pet.html 里渲染：q 是 <img> 轮播、sprite 是
+       Canvas 逐帧；必须拦住 VRM / autolive2d 包抢页面，否则点「Q 版动画」
+       桌面仍挂 VRM 模型，看起来就是切换不生效。
+       只有 pack 组才按角色包选页。 */
+    let petPage;
+    if (state.animGroup === "sprite" || state.animGroup === "q") {
+      petPage = "pet.html";
+    } else {
+      const petMode = petRendererMode();
+      const activePackId = charStore.activeId();
+      petPage = petMode === "autolive2d" ? "pet_autolive2d.html"
+              : petMode === "anime25d" ? "anime25d/pet_anime25d.html?obs=1&model=model%2Forb_character_expr.psd"
+              : petMode === "rigby3" ? "anime25d/rigby3/pet_rigby3.html"
+              : petMode === "vrm" ? (activePackId === "orb-vrm-hunyuan" ? "pet_vrm_hunyuan.html" : "pet_vrm.html")
+              : "pet.html";
+    }
+    log("[anim-group] 桌宠页面路由: " + petPage + " (group=" + state.animGroup + ")");
+    /* 2.5D 页 petPage 自带 ?obs=1&model=...，用 & 追加 token；其余页面用 ?。 */
+    const pageSep = petPage.indexOf('?') >= 0 ? '&' : '?';
+    petWin.loadURL("http://127.0.0.1:" + live2dServer.port + "/" + petPage + pageSep + "token=" + encodeURIComponent(token));
+    petWin.webContents.on("console-message", (e) => log("[pet:" + e.level + "] " + e.message));
+    /* 旧窗关闭是异步的：若此时已建了新窗，它的 closed 事件不能把 petWin 清掉，
+       否则下一次点击会以为没窗而再建一个 —— 桌面上出现两个重叠形象。 */
+    const thisWin = petWin;
+    thisWin.on("closed", () => {
+      if (petWin === thisWin) petWin = null;
+      stopPetHitWatch();
+      stopAutoMotion();
+    });
+    /* 动效总开关补推：面板可能早已关掉动效，桌宠窗后开时页面拿不到历史值。
+       只推 motion；动画组/角色包仍由 petConfig 自己拉，避免两个真相源。 */
+    thisWin.webContents.once("did-finish-load", () => {
+      try { thisWin.webContents.send("motion", motionOn); } catch {}
+      /* 主题补推：主题变更事件可能早于桌宠窗创建，这里补一次让气泡拿到 --accent。 */
+      try { if (Object.keys(panelThemeVars).length) thisWin.webContents.executeJavaScript(themeVarsScript()); } catch {}
+      /* 自主动作：2.5D 模型开启即开始 30s 计时，无其他限定。 */
+      startAutoMotion();
+      /* B 线导演层要用 orb.prims.json 编译现场动作；窗后开时补推一次。 */
+      try {
+        const ctx = loadOrbPrimsConfig(true);
+        thisWin.webContents.send("orb-prims", { config: orbPrimsConfig, context: ctx });
+      } catch {}
+    });
+    petOpening = false;
+    log("[live2d] 桌宠窗已打开");
+  }).catch((e) => {
+    petOpening = false;
+    log("[live2d] 桌宠启动异常:", (e && e.message) || String(e));
+    restoreBallAfterPet();
+  });
+  return { ok: true };
+}
+function closePet(keepPersist = false) {
+  petDragBase = null;
+  stopPetHitWatch();
+  if (petWin && !petWin.isDestroyed()) { try { petWin.close(); } catch {} }
+  petWin = null;
+  restoreBallAfterPet();
+  /* 用户主动关闭才取消常驻；退出清理传 true，避免把下次自动恢复的标志擦掉。 */
+  if (!keepPersist && state.petPersist) saveState({ petPersist: false });
+}
+/** 关窗并等它真正销毁，再允许建新窗。切形象时若只 sleep 120ms，
+ *  旧窗的 closed 回调仍可能落到新窗上，造成双窗/画面残留。 */
+function closePetAsync(keepPersist = false) {
+  const win = petWin;
+  if (!win || win.isDestroyed()) { closePet(keepPersist); return Promise.resolve(); }
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = () => { if (done) return; done = true; clearTimeout(timer); resolve(); };
+    const timer = setTimeout(finish, 1500);   // 极端情况下不强等，避免界面卡死
+    win.once("closed", finish);
+    closePet(keepPersist);
+  });
+}
+
+/* 显示/隐藏切换（面板「桌面显示」按钮用）。隐藏不销毁——模型不用重载。 */
+function togglePetMini() {
+  if (!petWin || petWin.isDestroyed()) return { ok: false, reason: 'not-open' };
+  const show = !petWin.isVisible();
+  if (show) { petWin.show(); petWin.focus(); raisePet(); startPetHitWatch(); }
+  else { stopPetHitWatch(); petWin.hide(); }
+  return { ok: true, visible: show };
+}
+
+/* ---------------- VMC/OSC 反向参数通道（2026-11-21） ----------------
+ * ORB 从「帧的消费者」升级为「参数发送者」：把情绪/口型/视线发给本地宿主，
+ * 宿主用它驱动模型表情与口型。零依赖（node:dgram 手写 OSC），只发 127.0.0.1。 */
+let vmcMod = null;
+let vmcSender = null;
+let vmcPort = 39539;
+let vmcEnabled = false;
+
+async function initVmcOsc() {
+  if (vmcMod) return vmcMod;
+  try { vmcMod = await import("../vmcOsc.mjs"); }
+  catch (e) { log("[vmc-osc] 模块加载失败：" + ((e && e.message) || String(e))); }
+  return vmcMod;
+}
+
+/** 把帧总线收到的 state 转发给宿主；失败不能影响球的表情显示。 */
+function forwardStateToVmc(s) {
+  if (!vmcEnabled || !vmcSender || !s || typeof s !== 'object') return;
+  try { vmcSender.sendState(s); }
+  catch (e) { log("[vmc-osc] 状态转发失败：" + ((e && e.message) || String(e))); }
+}
+
+function vmcStop() {
+  if (vmcSender) { try { vmcSender.close(); } catch { /* 退出路径不抛 */ } }
+  vmcSender = null;
+  vmcEnabled = false;
+}
+
+/* ---------------- 屏幕捕获取帧（2026-11-21） ----------------
+ * VTS / VSeeFace 都没有「把渲染帧交给外部」的 API，截窗口是通用解。
+ * 纯逻辑在 hostCapture.mjs（可单测），这里只做 Electron API 调用与 IPC 接线。
+ * 抓到的帧走与 WS 完全相同的下发路径（sendToBall + lastWsFrame），
+ * 悬浮球那边不需要知道帧是从 WS 来的还是截屏来的。 */
+let hostCapMod = null;
+let hostCapTimer = null;
+let hostCapGate = null;
+let hostCapSelector = null;
+let hostCapBusy = false;
+/* 色键（2026-11-21）：零依赖的等效方案 —— 用已有 pngjs 把宿主窗口底色抠成透明，
+   不引任何 native addon（Spout2/NDI 的 .node 会破坏打包闭包与 Electron 44 ABI）。
+   配置只在抓帧路径生效，不影响 WS 推帧（那边 host 自己发来的已经是 RGBA）。 */
+let chromaKeyMod = null;
+let chromaCfg = { enabled: true, color: { r: 0, g: 0, b: 0 }, tolerance: 24, feather: 12, autoColor: true };
+let lastChromaStat = null;
+
+async function initHostCapture() {
+  if (hostCapMod) return hostCapMod;
+  try {
+    hostCapMod = await import("../hostCapture.mjs");
+    chromaKeyMod = await import("../chromaKey.mjs");
+  } catch { /* 模块缺失不拖垮主进程：色键失败时退回原图 */ }
+  return hostCapMod;
+}
+
+function stopHostCapture() {
+  if (hostCapTimer) { clearInterval(hostCapTimer); hostCapTimer = null; }
+  hostCapSelector = null;
+}
+
+/** 抓一帧：找窗口 → desktopCapturer 截 → 去重 → 推帧总线。串行化避免重叠。 */
+async function grabHostFrame() {
+  if (!hostCapMod || !hostCapGate || !hostCapSelector || hostCapBusy) return;
+  if (!hostCapGate.due()) return;
+  hostCapBusy = true;
+  hostCapGate.tried();
+  try {
+    const sources = await desktopCapturer.getSources({
+      types: ["window"],
+      thumbnailSize: { width: 512, height: 512 },
+    });
+    const win = hostCapMod.matchWindow(sources, hostCapSelector);
+    if (!win) { hostCapGate.failed(); return; }
+    const src = sources.find((s) => String(s.id) === win.id);
+    const img = src && src.thumbnail;
+    if (!img || img.isEmpty()) { hostCapGate.failed(); return; }
+    const rawPng = img.toPNG();
+    /* 色键在帧指纹之前：指纹必须基于「球真正显示的图」，否则底色微调后
+       hash 不变、帧被去重丢掉，用户以为色键没生效。 */
+    let png = rawPng;
+    if (chromaKeyMod && chromaCfg.enabled) {
+      try {
+        /* autoColor 只在开始捕获时探测一次并缓存：每帧重探会让四角像素的
+           轻微跳动改变 keyColor，进而每帧 hash 都不同、去重形同虚设。 */
+        if (chromaCfg.autoColor && !chromaCfg._probedColor) {
+          chromaCfg._probedColor = chromaKeyMod.guessKeyColor(rawPng) || chromaCfg.color;
+        }
+        const keyColor = chromaCfg.autoColor ? chromaCfg._probedColor : chromaCfg.color;
+        const k = chromaKeyMod.applyChromaKey(rawPng, {
+          color: keyColor, tolerance: chromaCfg.tolerance, feather: chromaCfg.feather,
+        });
+        if (k.ok) { png = k.buffer; lastChromaStat = { ...k.stats, color: keyColor }; }
+      } catch (e) { log("[host-cap] 色键失败，退回原图：" + ((e && e.message) || String(e))); }
+    }
+    const r = hostCapGate.frame(png);
+    if (!r.emit) return;
+    /* thumbnailSize 已经把窗口压到 512x512，直接用 PNG buffer 拼 data URL，
+       不再 resize/重编码一遍 —— 抓帧是高频路径，能省一次编码就省一次。 */
+    const dataUrl = "data:image/png;base64," + png.toString("base64");
+    lastWsFrame = {
+      url: dataUrl, etag: 'cap-' + r.hash, at: r.at, mime: 'image/png',
+      pack: 'host-capture', via: 'capture',
+    };
+    sendToBall("character-frame", lastWsFrame);
+  } catch (e) {
+    hostCapGate.failed();
+    log("[host-cap] 抓帧失败：" + ((e && e.message) || String(e)));
+  } finally {
+    hostCapBusy = false;
+  }
+}
+
+async function startHostCapture(selector, fps) {
+  await initHostCapture();
+  if (!hostCapMod) return { ok: false, error: "抓帧模块未就绪" };
+  stopHostCapture();
+  chromaCfg._probedColor = null;   // 换窗口要重新探测底色
+  lastChromaStat = null;
+  hostCapSelector = { id: String(selector && selector.id || ''), name: String(selector && selector.name || '') };
+  hostCapGate = hostCapMod.createCaptureGate({ fps });
+  const ms = hostCapGate.intervalMs;
+  hostCapTimer = setInterval(grabHostFrame, ms);
+  log("[host-cap] 开始捕获窗口 " + JSON.stringify(hostCapSelector) + " @" + hostCapGate.fps + "fps");
+  return { ok: true, fps: hostCapGate.fps, selector: hostCapSelector };
 }
 
 /* pluginPack 同样是 ESM：解 zip 要用它，但只在真装包时才加载，不占启动时间。 */
@@ -1359,7 +2034,7 @@ function characterPackPayload() {
   if (!charStore || !charPackMod) return null;
   try {
     const id = charStore.activeId();
-    if (id === charPackMod.BUILTIN_ID) return null;
+    if (id === builtinPackId) return null;
     const m = charStore.get(id);
     if (!m) return null;
     const toUrl = (rel) => {
@@ -1388,12 +2063,27 @@ function characterPackPayload() {
   }
 }
 
+/** 角色包下发内容统一算一次：面板拿完整包只为了动图预览；
+ *  球拿内置 Q 版配置；静态头像两边都固定 Q 版（或用户自定义头像）。 */
+function characterSyncPayload() {
+  const pack = characterPackPayload();
+  const qAvatar = avatarDataUrl();
+  return {
+    panel: Object.assign({}, characterCfg, { gifMeta: animMeta(), pack }),
+    ball: Object.assign({}, characterCfg, { gifMeta: animMeta(), pack }),
+    avatar: qAvatar,
+    ballAvatar: qAvatar,
+  };
+}
+
 /** 角色包有任何变化（装 / 卸 / 切换）后统一走这里重新下发。 */
 function pushCharacter() {
   try {
-    sendToBall("character", Object.assign({}, characterCfg, { gifMeta: animMeta(), pack: characterPackPayload() }));
-    /* 切回内置时底图要回用户头像（没设头像就是 icon.png），否则会停在上一张包图上。 */
-    if (!characterPackPayload()) sendToBall("avatar", avatarDataUrl());
+    const p = characterSyncPayload();
+    sendToBall("character", p.ball);
+    sendToPanel("character", p.panel);
+    sendToBall("avatar", p.ballAvatar);
+    sendToPanel("avatar", p.ballAvatar);   // 标题栏小图标固定 Q 版
   } catch (e) {
     log("[character] 下发失败：" + ((e && e.message) || String(e)));
   }
@@ -1478,6 +2168,10 @@ function createRecBar() {
     });
     recbarWin.webContents.once("did-finish-load", () => {
       recbarReady = true;
+      /* 就绪即锁最高置顶级：构造器的 alwaysOnTop:true 是普通级，
+         全屏应用（游戏 / 视频）会把录制条盖住。与 start 分支的补设双保险，
+         确保收起成细条后依然浮在全屏窗口之上。 */
+      try { recbarWin.setAlwaysOnTop(true, "screen-saver"); } catch { /* 窗口正在销毁 */ }
       /* 把窗口就绪前攒下的事件按序补发。顺序不能乱：
          pause 先于 resume 到达时，乱序会让计时器从"暂停态"直接跳到"续走态"。 */
       const queued = pendingRecEvents.splice(0, pendingRecEvents.length);
@@ -1566,7 +2260,17 @@ function openPanel() {
   panel.focus();
   panelHover = false;
   log("[open-panel]", JSON.stringify(panel.getBounds()));
-  sendToBall("panel-state", true);
+  /* 打开面板 = 用户看到了上一条主动开口（2026-11-16）：
+     桥侧据此放行下一条；不打开就一直按住，避免连刷好几句「在」。 */
+  try {
+    fetch(`http://127.0.0.1:${PORT}/api/companion/life/proactivity`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json",
+        "X-Orb-Token": (typeof bridgeTokenSync === "function" ? bridgeTokenSync() : "") || "" },
+      body: JSON.stringify({ action: "seen" }),
+    }).catch(() => {});
+  } catch (e) {}
+  sendToAvatar("panel-state", true);
   const queued = prefillQueue;
   prefillQueue = [];
   for (const text of queued) sendToPanel("prefill", text);
@@ -1582,7 +2286,7 @@ function closePanel() {
      面板收起后仍要知道"用户是不是在截屏"，否则下一次开面板时
      判据还没热起来，又会出现"一截屏面板就缩回"。 */
   panel.hide();
-  sendToBall("panel-state", false);
+  sendToAvatar("panel-state", false);
   if (!ballHover && !panelHover) stopTrack();
 }
 
@@ -1820,7 +2524,9 @@ function applyToolbarTheme() {
 function pushThemeVars() {
   if (!Object.keys(panelThemeVars).length) return;
   const js = themeVarsScript();
-  for (const w of [ball, borderWin, subWin, recbarWin, regionWin, camStageWin]) {
+  /* petWin 必须在列表内：桌宠状态气泡的主色读取 --accent，
+     漏掉它则气泡永远停在硬编码紫色，主题切换后与面板脱节。 */
+  for (const w of [ball, borderWin, subWin, recbarWin, regionWin, camStageWin, petWin]) {
     if (w && !w.isDestroyed()) { try { w.webContents.executeJavaScript(js); } catch {} }
   }
 }
@@ -1831,7 +2537,30 @@ ipcMain.on("theme-changed", (_e, name, vars) => {
   if (vars && typeof vars === "object") panelThemeVars = vars;
   applyToolbarTheme();
   pushThemeVars();
+  /* 顺带把主题镜像推给桥，由它广播给已连接的浏览器扩展 popup 换肤。
+     纯配色、fire-and-forget：桥没起 / 没装扩展都只是空操作，绝不影响面板换肤本身。 */
+  mirrorThemeToBridge();
 });
+
+/* 主题镜像上报（2026-11-20）：只发主题名 + 已算好的令牌族，桥侧再做一次白名单校验。
+   失败静默 —— 扩展换肤是锦上添花，主界面换肤才是主线，不能被它拖住。 */
+let themeMirrorTimer = null;
+function mirrorThemeToBridge() {
+  try {
+    if (themeMirrorTimer) clearTimeout(themeMirrorTimer);
+    /* 连续切主题时合并：最后一次为准，避免刷屏请求。 */
+    themeMirrorTimer = setTimeout(() => {
+      themeMirrorTimer = null;
+      const token = (typeof bridgeTokenSync === "function" ? bridgeTokenSync() : "") || "";
+      if (!token) return;
+      fetch(`http://127.0.0.1:${PORT}/api/browser/theme`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Orb-Token": token },
+        body: JSON.stringify({ name: panelTheme, vars: panelThemeVars }),
+      }).catch(() => {});
+    }, 120);
+  } catch { /* 上报失败不影响换肤 */ }
+}
 
 async function bridgeCall(tool, args, timeoutMs = 30000, retried = false) {
   const ctrl = new AbortController();
@@ -2165,12 +2894,23 @@ function createSubtitleWin() {
   subWin.webContents.once("did-finish-load", () => { sendSubCfg(); pushThemeVars(); });
 }
 
-/* 字幕窗偏好（皮肤 + 描边色 + 字体色 + 录屏字幕总开关）。默认深纱：字幕压在视频上，深底不抢画面。 */
+/* 浮窗字号：只认 12–32 的整数 px，非法/缺省回落 14。落盘（set-sub-theme）与
+   下发（subCfg）共用这一处校验，避免"存进去一个值、推给浮窗另一个值"。 */
+function subFontSizeOf(v) {
+  const n = Number(v);
+  return Number.isFinite(n) && n >= 12 && n <= 32 ? Math.round(n) : 14;
+}
+
+/* 字幕窗偏好（皮肤 + 描边色 + 字号 + 字体色 + 录屏字幕总开关）。默认深纱：字幕压在视频上，深底不抢画面。 */
 function subCfg() {
   /* 字体色 key 用 color（与 set-sub-theme 的入参 p.color、subtitle.html applyCfg
      的读取 p.color 对齐），避免主进程回推的字段名和浮窗读取的字段名不一致导致
      "自由色挑了却不生效"。state.subFontColor 是落盘字段，subCfg 输出时改名。 */
-  return { skin: state.subSkin, borderColor: state.subBorderColor || "", color: state.subFontColor || "", enabled: !!state.subEnabled };
+  return {
+    skin: state.subSkin, borderColor: state.subBorderColor || "",
+    fontSize: subFontSizeOf(state.subFontSize),
+    color: state.subFontColor || "", enabled: !!state.subEnabled,
+  };
 }
 function sendSubCfg() {
   if (!subWin || subWin.isDestroyed()) return;
@@ -2324,7 +3064,6 @@ function psForegroundRect() {
  */
 const ORB_FOREGROUND = process.env.ORB_FOREGROUND_EXE
   || path.join(__dirname, "..", "native", "dist", "orb-foreground.exe");
-const FG_READY_MS = 1500;      // 启动后等就绪的上限
 const FG_REQ_MS = 2000;        // 单次 fg 请求无应答即判超时
 const FG_MAX_RESTARTS = 3;     // 连续崩溃重启上限，超了就永久走 PowerShell
 
@@ -2337,7 +3076,6 @@ let fgPending = null;          // 当前在途请求 { settle, id }
 /* 直连槽：id → settle。**不参与单槽抢占**（见 nativeSnapDirect 的注释）。
  * 截屏基线查询走这条，避免被观察边框/截屏态轮询抢掉。 */
 const fgDirect = new Map();
-let fgSpawnAt = 0;             // 本次进程启动时刻，用来算"就绪宽限期"
 let fgReqId = 0;               // 请求 id 自增：用来识别"孤儿响应"（见 fgDrain）
 
 /** 下一个请求 id。native 端原样带回，JS 侧据此匹配。 */
@@ -2855,9 +3593,8 @@ async function pickAvatar() {
     return;
   }
   saveState({ avatar: dest });
-  const url = avatarDataUrl();
-  sendToBall("avatar", url);
-  sendToPanel("avatar", url);
+  sendToBall("avatar", avatarDataUrl());
+  sendToPanel("avatar", characterSyncPayload().ballAvatar);
   sendToPanel("notice", "头像已更换。");
 }
 
@@ -3154,11 +3891,17 @@ function buildTray() {
     { type: "separator" },
     { label: "退出 Orb", click: () => app.quit() },
   ]));
-  tray.on("click", () => togglePanel());
+  /* 托盘左键 = 调出控制台主页面（总是显示，不是开合切换）。
+     用户 2026-11-30 明确要求：左键点托盘图标就出海伦娜控制台，
+     再点一次也不该把它关掉（关闭走面板自己的收起 / Ctrl+Space）。 */
+  tray.on("click", () => openPanel());
 }
 
-function showContextMenu() {
-  if (!ball) return;
+/* 右键菜单模板复用：悬浮球右键与桌宠形象右键弹出完全相同的选项。
+   win 不传 = 悬浮球（原有行为不变）；pos 传了就锚在指定窗口内坐标弹出。 */
+function showContextMenu(win = null, pos = null) {
+  const target = win || ball;
+  if (!target || target.isDestroyed()) return;
   const menu = Menu.buildFromTemplate([
     { label: "打开面板", click: () => openPanel() },
     { label: "语音输入", click: () => {
@@ -3203,7 +3946,12 @@ function showContextMenu() {
     { type: "separator" },
     { label: "退出 Orb", click: () => app.quit() },
   ]);
-  menu.popup({ window: ball });
+  const popup = { window: target };
+  if (pos && Number.isFinite(pos.x) && Number.isFinite(pos.y)) {
+    popup.x = Math.round(pos.x);
+    popup.y = Math.round(pos.y);
+  }
+  menu.popup(popup);
 }
 
 /* ---------------- 生命周期 ---------------- */
@@ -3214,6 +3962,9 @@ app.whenReady().then(async () => {
   /* 角色包存储要在建悬浮球之前就绪：球一创建就会向主进程要当前角色，
      晚一步的后果是「装了包但开机后还是内置图」，看起来像没装成功。 */
   await initCharacters();
+  /* 本地帧总线紧随角色存储启动：外部 host 可在控制台一开就连上推帧。
+     失败不影响主流程（老写帧目录照样能用），只是这条通道不可用。 */
+  await initFrameStream();
   /* 前台探针在这里就拉起来常驻。
      否则它要等到第一次 nativeForegroundRect() 才 spawn，而那一次必然返回 null
      （探针还没回 ready）——「系统端唤起 Snipaste 时面板别缩回」的判据正是靠它，
@@ -3318,6 +4069,13 @@ app.whenReady().then(async () => {
         /* 自定义模型配置的绝对路径（与 cm-set 写的同一个文件）。
            bridge 自己读它发请求 —— 明文 key 因此不必经过渲染层，也不进 HTTP。 */
         ORB_CM_FILE: cmFile(),
+        /* 思考程度（2026-11-19）：启动时给桥一个初值；面板运行期改档走
+           /api/thinking，不必重启桥。两个变量同源，避免档位与 effort 对不上。 */
+        ORB_THINKING_LEVEL: safeThinkLevel(state.thinkingLevel),
+        ORB_WB_EFFORT: THINK_EFFORT[safeThinkLevel(state.thinkingLevel)],
+        /* 翻译模型独立接口（设置 › 通道 › 翻译模型）：路径注入给桥，桥直接读文件
+           发请求，明文 key 不经渲染层、不进 HTTP。未配置时桥自动走控制台主线路。 */
+        ORB_TRANSLATION_FILE: translationFile(),
         /* 检索工具（设置 › 通道 独立栏目）：把用户自己申请、经 vault 加密保存的
            key 在启动桥这一瞬注入环境变量。桥仍然只认「启动时的受控环境变量」，
            不接受请求体 / /api/ops / 面板的运行时注入 —— 红线不变。
@@ -3364,6 +4122,14 @@ app.whenReady().then(async () => {
   buildEditMenu();
   attachEditContextMenu(ball);
   attachEditContextMenu(panel);
+  /* 桌宠常驻恢复（2026-11-22）：用户显式开过桌宠后，形象就一直代替蓝色球。
+     放在 bridgeToken 就绪之后 —— openPet 要用它给本地渲染服务设 cookie。
+     先收球再异步起服务，避免启动瞬间闪一下默认 logo；服务起不来则自动还回球。 */
+  if (state.petPersist) {
+    log("[boot] 桌宠常驻已开启，自动恢复桌面形象");
+    hideBallForPet();
+    try { openPet(); } catch (e) { log("[boot] 桌宠自动恢复异常:", (e && e.message) || String(e)); restoreBallAfterPet(); }
+  }
   /* 开机自启拉起时不亮面板、不抢焦点：只把悬浮球与托盘备好。
      真正的"唤醒"仍然要用户自己点（球 / Ctrl+Space / 托盘）——
      开机自启动的是**在场**，不是**打扰**。 */
@@ -3540,6 +4306,11 @@ app.on("before-quit", (e) => {
 });
 
 app.on("will-quit", () => {
+  frameStreamStop();
+  closePet(true);   // 退出清理：保留 petPersist，下次启动自动恢复桌宠
+  live2dStop();
+  stopHostCapture();
+  vmcStop();
   globalShortcut.unregisterAll();
   /* 录制会话必须在这里收尾：面板崩溃或被强制关闭时，cap-close 永远不会被调用，
      句柄一直挂着会让 .part 文件删不掉，下次启动还会在磁盘上留一层垃圾。 */
@@ -3578,6 +4349,12 @@ ipcMain.on("drag-begin", () => beginDrag());
 ipcMain.on("drag-end", () => endDrag());
 ipcMain.on("ball-click", () => onBallClick());
 ipcMain.on("ball-context", () => showContextMenu());
+/* 桌宠形象右键：复用悬浮球同款菜单，锚在角色身上的光标处。
+   全局窗铺满 workArea，页面 client 坐标即窗口内 DIP 坐标，直接透传即可。 */
+ipcMain.on("pet-context", (_e, p) => {
+  if (!petWin || petWin.isDestroyed()) return;
+  showContextMenu(petWin, p && Number.isFinite(p.x) ? p : null);
+});
 ipcMain.on("hover", (_e, on) => {
   const fromBall = ball && _e.sender === ball.webContents;
   /* 只在状态**真的翻转**时才记日志。
@@ -3641,6 +4418,7 @@ ipcMain.handle("autostart-set", (_e, on) => {
 ipcMain.on("voice-start", () => {
   if (!panel || !panel.isVisible()) openPanel();
   sendToPanel("voice-start");
+  announceAvatarStatus("voice", "在听你说");
 });
 ipcMain.on("pin", (_e, v) => { saveState({ pinned: !!v }); if (!v) scheduleClose(300); });
 /* 划词工具条总开关：来自「设置 › 通道」面板拨杆。语义与右键菜单的
@@ -3666,12 +4444,16 @@ ipcMain.on("set-autoselect", (_e, v) => {
   if (on) startSelectionWatch();
   else { stopSelectionWatch(); if (toolbar && !toolbar.isDestroyed()) toolbar.hide(); }
 });
-ipcMain.on("busy", (_e, v) => sendToBall("busy", !!v));
+ipcMain.on("busy", (_e, v) => {
+  sendToAvatar("busy", !!v);
+  /* 气泡与悬浮球共用同一份 busy 语义：开始处理才显示，结束即收起。 */
+  if (v) announceAvatarStatus("chat", "在处理任务"); else clearAvatarStatus("chat");
+});
 /* 动效总开关（面板「外观 › 动效」）。主进程留一份，是因为面板报过来的时候
    悬浮球未必加载完了 —— createBall 的 did-finish-load 里会再补推一次。
    默认 true：面板没报过（旧存档）就按"有动效"走，和面板自身的默认一致。 */
 let motionOn = true;
-ipcMain.on("motion", (_e, v) => { motionOn = !!v; sendToBall("motion", motionOn); });
+ipcMain.on("motion", (_e, v) => { motionOn = !!v; sendToAvatar("motion", motionOn); });
 
 /* 个性偏好（设置 › 个性）。和 motion 同一个理由：面板报过来时球可能还没加载完，
    主进程留一份，createBall 的 did-finish-load 里补推。
@@ -3707,7 +4489,7 @@ function sanitizeCharacter(raw) {
 }
 ipcMain.on("character", (_e, cfg) => {
   characterCfg = sanitizeCharacter(cfg);
-  sendToBall("character", Object.assign({}, characterCfg, { gifMeta: animMeta(), pack: characterPackPayload() }));
+  sendToBall("character", characterSyncPayload().ball);
 });
 
 /* ---------------- 角色包（用户自装） ----------------
@@ -3719,15 +4501,43 @@ safeHandle("character-list", async () => {
   if (!charStore) return { ok: false, error: "角色包模块未就绪" };
   return {
     ok: true, items: charStore.list(), active: charStore.activeId(), stats: charStore.stats(),
-    builtin: charPackMod.BUILTIN_ID,
+    builtin: builtinPackId,
   };
 }, { ok: false, error: "读取角色包失败" });
 
 safeHandle("character-activate", async (_e, id) => {
   await initCharacters();
   if (!charStore) return { ok: false, error: "角色包模块未就绪" };
-  const r = charStore.activate(String(id || ""));
-  if (r.ok) pushCharacter();
+  const want = String(id || "");
+  const r = charStore.activate(want);
+  if (r.ok) {
+    pushCharacter();
+    /* 角色包与 Q 版 / 精灵表互斥：只有在「桌宠正走 pack 档」时，换包才有意义地
+       停留在 pack；用户若已显式选了 q / sprite（内置动画组），**不要**把组强行
+       拉回 q —— 这正是「点了精灵表动画，却又被某个 character-activate 冲回 Q 版、
+       高光也跟着回去」的根因。只有激活外部包、且当前不是内置动画组时才联动到 pack；
+       激活内置包不做任何组切换（保留用户当前的 q/sprite 选择）。 */
+    const group = (want === builtinPackId) ? null : "pack";
+    /* 仅当角色包变化真的影响当前桌宠画面时才重建：pack 档换包必须重建；
+       q / sprite 档下换「底下预选的角色包」不改变画面，不重建、不抖动。 */
+    let needRebuild = false;
+    if (group && group !== state.animGroup) {
+      saveState({ animGroup: group });
+      log("[anim-group] 角色包激活联动切换到 " + group + " (" + want + ")");
+      needRebuild = true;
+    } else if (state.animGroup === "pack") {
+      /* pack 档下切换到另一个外部包：组没变但画面变了，需重建。 */
+      needRebuild = true;
+    }
+    try {
+      if (needRebuild && petWin && !petWin.isDestroyed()) {
+        await closePetAsync();
+        await openPet();
+      }
+    } catch (e) {
+      log("[anim-group] 角色包切换后桌宠重建失败:", (e && e.message) || String(e));
+    }
+  }
   return r;
 }, { ok: false, error: "切换角色失败" });
 
@@ -3831,14 +4641,562 @@ safeHandle("character-live-dir", async (_e, id) => {
   return dir ? { ok: true, dir } : { ok: false, error: "只有外部渲染器类型的角色包才有这个目录" };
 }, { ok: false, error: "取目录失败" });
 
+/* 桌宠直渲：用角色包的 Live2D 模型代替默认形象，接伙伴态全部交互。 */
+safeHandle("pet-open", async () => openPet(), { ok: false, error: "打开桌宠失败" });
+safeHandle("pet-close", async () => { closePet(); return { ok: true }; }, { ok: false, error: "关闭桌宠失败" });
+safeHandle("pet-config", async () => { await initCharacters(); return petConfig(); }, { ok: false });
+safeHandle("pet-status", async () => ({ ok: true, open: !!(petWin && !petWin.isDestroyed()), visible: !!(petWin && !petWin.isDestroyed() && petWin.isVisible()), persist: !!state.petPersist }), { ok: false });
+safeHandle("pet-toggle", async () => togglePetMini(), { ok: false });
+/* 桌面动画组切换：三态互斥，q = Q 版 GIF；sprite = 精灵表逐帧；
+   pack = 当前激活的角色包（activeId）。白名单收窄，写坏的值回 q。
+   切到 pack 可带 packId 原子激活指定包，一步到位，不让中间态闪旧画面。 */
+safeHandle("anim-group", async () => ({
+  ok: true, group: state.animGroup,
+  active: (charStore && state.animGroup === "pack") ? charStore.activeId() : "",
+}), { ok: false });
+safeHandle("anim-group-set", async (_e, which, packId) => {
+  const group = ["q", "sprite", "pack"].includes(which) ? which : "q";
+  let active = charStore ? charStore.activeId() : "";
+  const prevGroup = state.animGroup;
+  let changed = (group !== prevGroup);
+  /* pack 组允许一次调用里先激活指定包再切组：面板的角色包下拉选完
+     只发一次 IPC，避免「activate 已生效但 animGroup 还停在 sprite」的窗口期。 */
+  if (group === "pack" && packId) {
+    await initCharacters();
+    const want = String(packId);
+    const r = charStore.activate(want);
+    if (!r || !r.ok) return { ok: false, error: (r && r.reason) || "角色包激活失败" };
+    active = want;
+    changed = true;
+    pushCharacter();
+  }
+  if (changed) {
+    saveState({ animGroup: group });
+    log("[anim-group] 切换到 " + group + (group === "pack" ? " (" + active + ")" : ""));
+  }
+  /* 关键：组没变且桌宠已开着 —— 不做任何事。
+     旧版无论变没变都「关窗 + 重开」，点一个已经选中的组、或面板初始化时
+     重复回写，就会不停重建桌宠窗（日志里 0.5s 一串「桌宠页面路由」），
+     既抖动又可能把用户刚选中的 sprite 冲回 q。只在真正换了渲染档时才重建。
+     桌宠本来没开（没窗）→ 仍按用户显式选择开出来。 */
+  const notOpen = !petWin || petWin.isDestroyed();
+  if (!changed && !notOpen) return { ok: true, group, active };
+  try {
+    if (petWin && !petWin.isDestroyed()) await closePetAsync();
+    await openPet();
+  } catch (e) {
+    log("[anim-group] 桌宠显示失败:", (e && e.message) || String(e));
+  }
+  return { ok: true, group, active };
+}, { ok: false });
+/* 全局窗口下窗口本身永不移动：拖拽只改页面内角色坐标，主进程不再 setPosition。
+   pet-move 保留为"拖拽中"信号——仅用于在拖动期间强制接管鼠标（防止光标滑出角色
+   导致中途弹出穿透、丢 pointerup）。角色位置由页面内 avatar 状态负责。 */
+let petDragBase = null;
+ipcMain.on("pet-move", (_e, d) => {
+  if (!petWin || petWin.isDestroyed() || !d) return;
+  const phase = d.phase || 'legacy';
+  if (phase === 'begin') petDragBase = true;
+  else if (phase === 'end') petDragBase = null;
+  /* 拖拽期间强制接管，ignore 状态由盯光标循环每帧重放保证。 */
+  setPetIgnore(false, !!petDragBase);
+});
+ipcMain.on("pet-ready", (_e, ok) => { log("[live2d] 桌宠模型就绪=" + !!ok); });
+
+/* ── 心境 → 桌宠表演层（2026-11-25）───────────────────────────────
+   bridge 的 affectState 是状态本体；这里只做只读快照 → IPC 推送，不改状态。
+   桌宠页拿到 九维 + 两快变量 + 五档 + 人格基线 + 用户情绪 + 疲劳，
+   与性格、对话背景一起合成表情神态（见 live2d/orbInteraction.js）。 */
+let petAffectTimer = null;
+let petAffectCache = null;
+let lastPetAffectSig = '';
+let proactivityModeCache = 'observe';
+/* 主动开口 GRANT 默认 30 分钟过期（lifeProactivity.DEFAULT_TTL_MS）。
+   面板只签一次的话，用户开了「主动开口」过半小时桥侧 hasActiveGrant 就变 false，
+   didEmit 随即在 AUTO 模式下也返回 false —— 表现是「开关还显示开，但再也不说了」。
+   主进程每 2 秒轮询 proactivity 快照，这里在 AUTO 模式下按 20 分钟节奏用宿主身份续签。
+   续签只走表达面（bridge 强制 scope=AMBIENT_SPEAK），不碰任何能力授权。 */
+let lastProactiveGrantAt = 0;
+const PROACTIVE_GRANT_RENEW_MS = 20 * 60 * 1000;
+function petAffectPayload(s) {
+  if (!s || !s.dims) return null;
+  return {
+    ok: true,
+    dims: s.dims, fast: s.fast, mood: s.mood, baseline: s.baseline,
+    personaId: s.personaId || null, userFeeling: s.userFeeling || null,
+    fatigue: s.fatigue ? { stage: s.fatigue.stage || '' } : null,
+    proactivityMode: proactivityModeCache,
+    at: Date.now(),
+  };
+}
+async function refreshPetAffect() {
+  try {
+    const headers = { "X-Orb-Token": (typeof bridgeTokenSync === "function" ? bridgeTokenSync() : "") || "" };
+    const [affRes, proRes] = await Promise.all([
+      fetch(`http://127.0.0.1:${PORT}/api/companion/life/affect-state`, { headers }).catch(() => null),
+      fetch(`http://127.0.0.1:${PORT}/api/companion/life/proactivity`, { headers }).catch(() => null),
+    ]);
+    if (proRes && proRes.ok) {
+      const p = await proRes.json().catch(() => null);
+      if (p && p.mode) proactivityModeCache = String(p.mode);
+      /* AUTO 模式下按 20 分钟节奏宿主续签（快照 grants.active 为当前有效数）。
+         GRANT 30 分钟过期，不做这件事会出现「开关显示开、桥侧却已停投」。 */
+      const activeGrants = p && p.grants && Number(p.grants.active) || 0;
+      if (proactivityModeCache === 'auto' && activeGrants < 1
+          && Date.now() - lastProactiveGrantAt > PROACTIVE_GRANT_RENEW_MS) {
+        lastProactiveGrantAt = Date.now();
+        fetch(`http://127.0.0.1:${PORT}/api/companion/life/proactivity`, {
+          method: 'POST', headers: Object.assign({}, headers, { 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ action: 'grant' }),
+        }).catch(() => { lastProactiveGrantAt = 0; });
+      }
+    }
+    if (!affRes || !affRes.ok) return;
+    const snap = await affRes.json().catch(() => null);
+    const payload = petAffectPayload(snap);
+    if (!payload) return;
+    petAffectCache = payload;
+    /* 只有表演相关的字段才触发推送，避免 journal 等无关字段引发每 2 秒重算。 */
+    const sig = JSON.stringify([payload.dims, payload.fast, payload.mood,
+      payload.personaId, payload.userFeeling, payload.fatigue, payload.proactivityMode]);
+    if (sig !== lastPetAffectSig) {
+      lastPetAffectSig = sig;
+      sendToAvatar("pet-affect", payload);
+    }
+  } catch (e) { /* 桥未就绪时静默，下次 tick 再试，不影响桌宠渲染 */ }
+}
+function startPetAffectWatch() {
+  stopPetAffectWatch();
+  refreshPetAffect();
+  petAffectTimer = setInterval(refreshPetAffect, 2000);
+}
+function stopPetAffectWatch() {
+  if (petAffectTimer) { clearInterval(petAffectTimer); petAffectTimer = null; }
+}
+safeHandle("pet-affect-snapshot", async () => {
+  if (!petAffectCache) await refreshPetAffect();
+  return petAffectCache || { ok: false };
+}, { ok: false });
+
+/* ── 控制台 agent 决策动作（2026-12-03）─────────────────────────────────
+   交互动作与自主动作共用一套决策：收集四类上下文——心境 / 性格 / 对话背景 /
+   动作原语——交给控制台模型槽位（设置›视觉 primary/backup，与面板同一套），
+   由 agent 判定是否输出动作、输出什么动作。返回 null 表示"本次不动作"。
+   设计约束：
+     · 模型槽位 = activeLLMSlot()（用户选定"面板模型槽位"通道，同一份配置）；
+     · 失败一律静默降级为无动作，绝不阻断桌宠渲染或对话；
+     · 结果经 OrbImprov.validateMotionDsl 白名单校验后才下发；
+     · 并发去重：同类决策在途时跳过新请求（30s 自主 + 高频点击不会叠加）。 */
+let motionDecideInFlight = false;
+/* 2026-12-05 频率收敛：原只有"在途去重"，请求一返回下一次点击立刻又能决策，
+   连点/来回摸会连续打 LLM。业界桌宠（Coopanion/Desktop Pet）都用"每类动作的
+   冷却窗口"而不是纯并发去重。这里对交互触摸加 8s 最小间隔；自主 30s 定时不受
+   影响（reason 以 '自主:' 开头），保证活着感不丢。 */
+let lastInteractiveMotionAt = 0;
+const INTERACTIVE_MOTION_COOLDOWN = 8000;
+async function decideAvatarMotion(reason, zone){
+  if(motionDecideInFlight) return null;
+  if(String(reason || '').indexOf('自主:') !== 0){
+    const now = Date.now();
+    if(now - lastInteractiveMotionAt < INTERACTIVE_MOTION_COOLDOWN) return null;
+    lastInteractiveMotionAt = now;
+  }
+  /* 2026-12-03 修复「交互动作没生效」：
+     旧版只认 activeLLMSlot()（视觉槽位 baseUrl/apiKey），用户只配了后台 Agent（CLI
+     免 key）时它恒为 null → 所有交互/自主动作被静默跳过，日志里只有一次超时。
+     现改为走 bridge 的 /api/companion/motion-decide——它用主线路同一套模型
+     （自定义接口优先，退回 CLI），台词能跑它就能跑，不依赖视觉槽位 key。 */
+  motionDecideInFlight = true;
+  /* 动作决策本身也是一项能力：让桌宠显示"在想"，填补点击到 agent 回包之间的空档。
+     think 在桌宠页延迟 0.6s 才出，快速返回时会被 finally 的 clear 取消，不闪一下。 */
+  announceAvatarStatus('think', '在想动作');
+  try{
+    const ctx = (typeof loadOrbPrimsConfig === 'function') ? loadOrbPrimsConfig(false) : null;
+    if(!ctx || !ctx.ok || !Array.isArray(ctx.prims) || !ctx.prims.length) return null;
+    const primNames = ctx.prims.slice(0,80)
+      .map(p=>p.name+'（'+(p.label||p.name)+'）').join('、');
+    /* 2026-12-05 修复：8 个位置类手势已恢复到 orb.prims.json（deprecated=[]），
+       且当前 2.5D 引擎已新增基于 PSD 实测 pivot 的肩肘腕 FK 旋转通道
+       （shL/elL/wrL/shR/elR/wrR），这些手势在 anime25d 上已真实可达。
+       旧代码把 primLine 算出来却在下方 prompt 里没用（仍用 primNames），
+       还硬编码只对 rigby3 放开——导致 agent 永远选不到大幅手势，只输出
+       nod/greet/bounce 这类采样后幅度 <0.15 的微动作，用户完全看不见。
+       现在两种渲染器都放开，并直接把 primLine 用于 prompt。 */
+    /* 2026-12-05 用户决定：**放弃手臂与手部动作**。
+       原因：当前 2.5D 模型的手臂是原画整块贴片（无分段关节信息），任何
+       旋转/位移都会把边缘拉出第二层轮廓（重影，见用户截图）。
+       因此这里不再追加 8 个位置类手势，也不再放开 shL/elL/wrL/shR/elR/wrR。
+       动作能力集中在**表情、头部、身体、呼吸**这些有真实顶点权重的通道上。
+       手臂/手部的完整设计、pivot 实测与重新接入方式见
+       anime25d/handshapes/ARM_HAND_INTEGRATION.md。 */
+    const primLine = primNames;
+
+    /* ① 心境：主进程缓存的九维快照（每 2s 刷新，触摸后立即刷新）。 */
+    const af = petAffectCache || {};
+    const dims = af.dims || {}, fast = af.fast || {}, mood = af.mood || {};
+    const moodLabel = typeof mood==='string' ? mood : (mood.label||'');
+    const affectLine = [
+      '心境维度：'+JSON.stringify(dims),
+      '即时唤醒：'+JSON.stringify(fast),
+      '情绪基调：'+moodLabel,
+      'Persona id：'+(af.personaId||''),
+    ].join('；');
+
+    /* ② 性格 + ③ 对话背景 + 自主开口节律：从 bridge 只读快照取，取不到就留空，不阻断。
+       自主开口链路（proactivity）在这里被复用为"节律 + 授权 + 话头"来源：
+       · 它的 mode / grant 状态决定此刻是否适合主动表现（遵守同一套授权语义）；
+       · 它 drain 出的候选文本（若有）作为对话背景，让动作与即将说的话一致。
+       注意：这里只读快照，不执行 drain（drain 是消费动作，会抢走口播的文本）；
+       真正的 drain 仍由口播链路持有。动作决策只借它的状态，不夺它的内容。 */
+    let personaLine = '', chatLine = '', proactivityLine = '';
+    try{
+      const headers = { "X-Orb-Token": (typeof bridgeTokenSync==='function'?bridgeTokenSync():'')||'' };
+      const [lifeRes, recallRes, proRes] = await Promise.all([
+        fetch(`http://127.0.0.1:${PORT}/api/companion/life`,{headers}).catch(()=>null),
+        fetch(`http://127.0.0.1:${PORT}/api/companion/life/recall`,{headers}).catch(()=>null),
+        fetch(`http://127.0.0.1:${PORT}/api/companion/life/proactivity`,{headers}).catch(()=>null),
+      ]);
+      if(lifeRes&&lifeRes.ok){ const l=await lifeRes.json().catch(()=>null);
+        if(l){ personaLine = l.persona||l.personaId||''; } }
+      if(recallRes&&recallRes.ok){ const r=await recallRes.json().catch(()=>null);
+        if(r){ const items = r.items||r.memories||r.recall||[];
+          chatLine = items.slice(-3).map(x=>x.text||x.content||'').filter(Boolean).join(' / '); } }
+      if(proRes&&proRes.ok){ const pr=await proRes.json().catch(()=>null);
+        if(pr){ proactivityLine = [
+          '主动节律模式：'+(pr.mode||'observe'),
+          '宿主授权在场：'+(!!pr.granted||!!pr.resident),
+          '待开口候选数：'+(pr.pending||0),
+        ].join('；'); } }
+    }catch(_){}
+
+    const zoneLine = zone
+      ? '用户刚触碰了角色的【'+zone+'】部位，请据此挑一个贴切的反应（表情 + 头部/身体的细微姿态变化）。'
+      : '现在是空闲时刻，没有任何用户输入。';
+    const prompt = [
+      '你是 ORB 桌宠的动作导演。'+zoneLine,
+      '请根据下面的真实上下文，自行判断此刻**是否适合输出一个动作**；若不适合，只输出 JSON：{"skip":true}。',
+      '若适合，输出一个 1.2~4 秒的动作 JSON（只输出对象，不要解释、不要 Markdown 围栏）：',
+      '{"intent":"中文意图","expression":"happy","parts":[["原语名",幅度,开始秒,持续秒],...],"dur":总秒数}',
+      /* 2026-12-05：手臂/手部动作已从模型包切除 → 提示里要明确禁掉，
+         否则 agent 仍会挑 hands_on_hips 之类的原语（引擎已忽略，白费一次决策）。 */
+      '硬性限制：**禁止任何手臂 / 手部动作**（叉腰、抱胸、指向、捂脸、欢呼举手、托腮、比心、擦泪、挥手、伸手、摸手等）——当前 2.5D 模型的手臂是整块原画贴片，没有分段关节，任何手臂运动都会产生重影。请完全不要输出这类原语。',
+      '约束：parts 最多 3 项；幅度 0.8~1.6（2.5D 引擎会二次缩放，低于 0.8 肉眼完全看不见，务必用 0.8 以上，典型 1.0~1.4；可到 2.2 但需符合人体幅度）；'
+      + '把表现力集中在**表情 + 头部 + 身体**这三类通道上：表情走 expression（最有效、最自然）；头部走 turn/nod/tilt/shake 一类原语（角度可到 0.8~1.4）；身体走 body/breath/bounce 一类（幅度 0.8~1.6）。'
+      + '单纯的小幅 nod（<0.6）看不出效果，不要单独使用；宁可少一个原语，也要让每个都清晰可见；'
+      + 'expression 可同时指定表情神态（happy/excited/gentle/shy/think/sad/surprise/neutral/angry/fear/worried/disgust/contempt/smug/love/proud/curious/sleepy/focused/playful/relieved/awkward），限时生效后平滑回落到心境基准；不填则保持当前表情；'
+      + '你设置的表情会常驻，直到你下一次显式修改。原语只能从下面清单选；动作要贴合心境与性格，不要与对话背景冲突。',
+      '',
+      '【心境】'+affectLine,
+      '【性格】'+(personaLine||'（未取到，按温和默认）'),
+      '【对话背景】'+(chatLine||'（近期无对话）'),
+      '【主动开口节律】'+(proactivityLine||'（未启用）'),
+      '【可用动作原语】'+primLine,
+    ].join('\n');
+
+    /* 走 bridge 主线路（自定义接口优先 / CLI 兜底），不依赖视觉槽位 key。
+       失败返回 {ok:false}，由下面的 if 静默降级为无动作。 */
+    const headers = { "Content-Type": "application/json",
+      "X-Orb-Token": (typeof bridgeTokenSync==='function'?bridgeTokenSync():'')||'' };
+    const resp = await fetch(`http://127.0.0.1:${PORT}/api/companion/motion-decide`,{
+      method:'POST', headers,
+      body:JSON.stringify({prompt}), signal:AbortSignal.timeout(20000),
+    }).catch(()=>null);
+    if(!resp || !resp.ok) return null;
+    const j = await resp.json().catch(()=>null);
+    if(!j || j.ok===false) return null;
+    let text = j.text;
+    text = String(text||'').replace(/<think\b[^>]*>[\s\S]*?<\/think\s*>/gi,'')
+      .replace(/```(?:json)?\s*([\s\S]*?)```/gi,'$1').trim();
+    if(!text) return null;
+    const a=text.indexOf('{'), b=text.lastIndexOf('}');
+    if(a<0||b<=a) return null;
+    const obj = JSON.parse(text.slice(a,b+1));
+    if(obj && obj.skip===true) return null;
+    const checked = OrbImprov.validateMotionDsl(obj);
+    if(!checked.ok){ log('[motion-decide] agent 动作未过白名单：'+(checked.errors||[]).join(',')); return null; }
+    log('[motion-decide] '+reason+' → '+(obj.intent||'动作'));
+    return checked.dsl;
+  }catch(e){ log('[motion-decide] '+(e&&e.message||e)); return null; }
+  /* 2026-12-05 修复：原来 finally 无条件 clearAvatarStatus() 会清掉用户对话的
+     「在回复/在听你说」状态——每 30s 一次的自主决策恰好把对话状态抹掉，
+     看起来像「状态乱跳、只剩一个」。现在只清自己刚发的 think，对话/能力状态保留，
+     气泡页已支持多状态并存（各自独立 TTL）。 */
+  finally{ motionDecideInFlight = false; try { sendToAvatar("avatar-status", {kind:"think", clear:true}); } catch {} }
+}
+/* 决策完成后统一回传桌宠（与 panel 的 motion-dsl 走同一出口，双闸校验）。 */
+function dispatchAvatarMotion(dsl){
+  if(!dsl) return;
+  try{ sendToAvatar('motion-dsl', dsl); }catch(e){ log('[motion-decide] 下发失败：'+(e&&e.message||e)); }
+}
+/* 自主动作（2026-12-03 改造）：只要 2.5D 桌宠窗开着就计时，每 30 秒问一次
+   agent 判定是否动作、动作什么。去掉旧版全部门槛——不要求面板可见、不要求
+   距上次说话 24s、不要求特定模型槽位名、不检查 __selftest__。窗口关闭即停。 */
+let autoMotionTimer = null;
+function startAutoMotion(){
+  if(autoMotionTimer) return;
+  log('[motion-decide] 自主动作计时启动（30s）');
+  autoMotionTimer = setInterval(()=>{
+    if(!petWin || petWin.isDestroyed()){ stopAutoMotion(); return; }
+    decideAvatarMotion('自主:30s', null).then(dispatchAvatarMotion);
+  }, 30000);
+}
+function stopAutoMotion(){
+  if(!autoMotionTimer) return;
+  clearInterval(autoMotionTimer); autoMotionTimer = null;
+  log('[motion-decide] 自主动作计时停止');
+}
+/* ── 桌宠分部位实时交互 → 心境（2026-11-27）────────────────────────────
+   页面只上报白名单事件 id（pet.head / pet.hand / pet.body / pet.poke / pet.drag
+   / pet.neglect），绝不传 delta。这里二次校验后 POST 到 bridge 的 affect-state
+   入口，由 affectState.EFFECT 确定表改九维；前端没有直接改状态的权限。
+   伙伴形态 read-only 时 bridge 会拒绝，静默吞掉即可，不打断交互表现。 */
+const PET_TOUCH_EVENTS = new Set([
+  'pet.head', 'pet.hand', 'pet.body', 'pet.poke', 'pet.drag', 'pet.neglect',
+]);
+ipcMain.on("pet-touch", async (_e, payload) => {
+  try {
+    const ids = Array.isArray(payload && payload.events) ? payload.events : [payload && payload.event];
+    const valid = ids.filter((x) => typeof x === 'string' && PET_TOUCH_EVENTS.has(x));
+    if (!valid.length) { log('[pet-touch] 拒绝非白名单事件'); return; }
+    const headers = { "Content-Type": "application/json",
+      "X-Orb-Token": (typeof bridgeTokenSync === "function" ? bridgeTokenSync() : "") || "" };
+    for (const event of valid) {
+      await fetch(`http://127.0.0.1:${PORT}/api/companion/life/affect-state`, {
+        method: 'POST', headers, body: JSON.stringify({ event }),
+      }).catch(() => null);
+    }
+    /* 2026-12-03：模型交互纳入自主开口触发。触摸是真实发生的陪伴事件，
+       走 /api/companion/life/event 登记进 proactivity 候选，与 task.done 等
+       共用 M4 门控/预算/节律；是否真的开口由 proactivity 决定，不在这里抢话。
+       drag/neglect 是持续态，不作为"事件发生"，避免高频刷屏。 */
+    const zone = payload && payload.zone;
+    /* 2026-12-05 修复：原此处再 sendToAvatar("pet-micro") 一记，与桌宠页 onGesture
+       的本地即时微表情构成双重触发（同一次触摸闪两下、后一记覆盖前一记的 base）。
+       现已统一由桌宠页「手势 × 部位」单一路径产生微表情，主进程不再回推。
+       preload 的 onPetMicro 通道保留为兼容入口，但常规触摸不再走它。 */
+    if (zone && !valid.includes('pet.drag') && !valid.includes('pet.neglect')) {
+      fetch(`http://127.0.0.1:${PORT}/api/companion/life/event`, {
+        method: 'POST', headers,
+        body: JSON.stringify({ event: 'pet.touch', zone: zone, at: Date.now() }),
+      }).catch(() => null);
+    }
+    /* 立即刷新一次快照，让表情/神态/动作尽快反映触摸后的心境，不等下一轮 2s tick。 */
+    refreshPetAffect();
+    /* 2026-12-03：交互动作改为控制台 agent 决策。部位 + 心境 + 性格 + 对话背景
+       + 动作原语一起送模型槽位判定，产出特殊动作。替换桌宠页原来的本地硬编码 DSL。
+       drag/neglect 是持续态，不触发部位反应，避免拖动时刷屏式决策（并发去重也会挡）。 */
+    if (zone && !valid.includes('pet.drag') && !valid.includes('pet.neglect')) {
+      decideAvatarMotion('交互:'+zone, zone).then(dispatchAvatarMotion);
+    }
+  } catch (e) { log('[pet-touch] ' + (e && e.message || e)); }
+});
+/* ── 桌宠鼠标租约（Coopanion mouse-lease.cjs 同款）─────────────────────
+   全局窗口铺满桌面，默认整窗穿透，只有角色可见处才接管鼠标。链路：
+     主进程 15ms 盯光标 → 发 pet:cursor(窗口内坐标) → 页面判断是否在角色上
+     → 页面回 pet:interactive(bool) 续租 → 主进程据此切换 setIgnoreMouseEvents。
+   租约：页面 1.5s 不续租就自动失去鼠标（页面卡死也不会锁住桌面）；
+         拖拽期间强制接管；verdict 每 2s 重放（窗口映射会重置 ignore 状态）。 */
+let petHitTimer = null;
+let petIgnoreState = null;
+let petWantedMouse = false;      // 页面最近一次请求（是否接管）
+let petInteractiveAt = 0;        // 最近一次续租时间戳
+let petIgnoreAppliedAt = 0;
+const PET_LEASE_MS = 1500;       // 租约超时：页面停报即自动穿透
+const PET_REASSERT_MS = 30000;   // 仅作诊断时间戳；不再周期性重放（见 applyPetMouse）
+/* Windows 下 forward:true 会挂全局低级鼠标钩子（系统每个鼠标事件都过它），高频鼠标
+   会把窗口进程拖死。Coopanion 用 FORWARD_MOVES = platform!=='win32'，这里同款。 */
+const PET_FORWARD_MOVES = process.platform !== "win32";
+
+/* 应用鼠标 verdict：租约未过期 或 拖拽中 → 接管；否则穿透。状态去重 + 定期重放。 */
+let petMousePending = null, petMousePendingAt = 0;
+const PET_TOGGLE_DWELL_MS = 260;   // 只对"转回穿透"生效的迟滞
+function applyPetMouse(force = false) {
+  const now = Date.now();
+  const hold = !!(petDragBase || (petWantedMouse && now - petInteractiveAt < PET_LEASE_MS));
+  const want = !hold;                                   // true = 穿透
+  if (petIgnoreState === want) { petMousePending = null; return; }
+  /* 迟滞只加在"转回穿透"方向：光标贴着边缘抖时不会来回翻，DWM 不会反复清帧
+     （那正是"交互时出重影"的来源）。
+     "接管"方向必须**立刻**生效 —— 两边都迟滞 260ms 时，用户移到角色上就点，
+     单击会落在这 260ms 窗口里被穿透掉，表现就是"点了没反应/交互动作没成功"。 */
+  if (!force && want) {
+    if (petMousePending !== want) { petMousePending = want; petMousePendingAt = now; return; }
+    if (now - petMousePendingAt < PET_TOGGLE_DWELL_MS) return;
+  }
+  petMousePending = null;
+  petIgnoreState = want;
+  petIgnoreAppliedAt = now;
+  if (!petWin || petWin.isDestroyed()) return;
+  try { petWin.setIgnoreMouseEvents(want, { forward: PET_FORWARD_MOVES }); }
+  catch { /* 窗口正在销毁时忽略 */ }
+  /* 改完扩展样式强制整窗重绘一帧：分层透明窗口不主动 invalidate 时，
+     DWM 可能继续显示上一帧的像素（重影/闪烁的另一个来源）。 */
+  try { petWin.webContents.invalidate(); } catch { /* 老版本没有该方法就跳过 */ }
+}
+/* setPetIgnore 兼容旧调用点：force=true 时立刻应用（拖拽 begin/end）。 */
+function setPetIgnore(ignore, force = false) {
+  if (force) {
+    petWantedMouse = !ignore;
+    petInteractiveAt = Date.now();
+  }
+  applyPetMouse(force);
+}
+function stopPetHitWatch() {
+  if (petHitTimer) { clearInterval(petHitTimer); petHitTimer = null; }
+  stopPetAffectWatch();
+  petWantedMouse = false;
+  petInteractiveAt = 0;
+  petIgnoreState = null;
+  petDragBase = null;
+}
+function startPetHitWatch() {
+  stopPetHitWatch();
+  startPetAffectWatch();   // 心境快照每 2s 比对一次，变化才推给桌宠
+  /* Windows 取系统定时器分辨率 ~15ms，保证快速拖动时命中判定跟得上。 */
+  const CURSOR_MS = process.platform === "win32" ? 15 : 100;
+  petHitTimer = setInterval(() => {
+    try {
+      if (!petWin || petWin.isDestroyed()) { stopPetHitWatch(); return; }
+      const b = petWin.getBounds();
+      const p = screen.getCursorScreenPoint();
+      const inWin = p.x >= b.x && p.x < b.x + b.width && p.y >= b.y && p.y < b.y + b.height;
+      /* 光标窗口内坐标发给页面：命中判定 + 视线跟随都靠它（forward 已关）。 */
+      petWin.webContents.send("pet:cursor", inWin ? { x: p.x - b.x, y: p.y - b.y } : null);
+      applyPetMouse();   // 租约超时检查 + verdict 重放
+    } catch (e) {
+      stopPetHitWatch();
+      log("[pet] 鼠标租约监视异常，已停止:", (e && e.message) || String(e));
+    }
+  }, CURSOR_MS);
+}
+
+/* 页面每次收到 pet:cursor 后判断光标是否在角色上，回这里续租。
+   面板不再由悬停触发：改为角色身上单击左键，页面直接发 panel-open。 */
+ipcMain.on("pet-interactive", (_e, on) => {
+  petWantedMouse = !!on;
+  if (on) petInteractiveAt = Date.now();
+  applyPetMouse();
+});
+
 /* 读帧：外部渲染器模式下拉最新一帧。页面按 fps 轮询这里。 */
 safeHandle("character-frame", async (_e, id) => {
   await initCharacters();
   if (!charStore) return { ok: false, error: "角色包模块未就绪" };
   const f = charStore.latestFrame(String(id || ""));
   if (!f || !f.ok) return { ok: false, error: "还没有帧" };
-  return { ok: true, url: "data:" + f.mime + ";base64," + f.data.toString("base64"), etag: f.etag };
+  return { ok: true, url: "data:" + f.mime + ";base64," + f.data.toString("base64"), etag: f.etag, via: "file" };
 }, { ok: false, error: "读帧失败" });
+
+/* 帧总线连接信息：面板用它展示 ws:// 地址、token 与当前连接数。
+   token 这里必须给 —— 外部 host 没它连不上，而它本来就是本地 bridge 那份，
+   不是什么新密钥；CSP 只放行 127.0.0.1，面板拿到也出不去。 */
+safeHandle("character-stream-info", async () => {
+  await initCharacters();
+  if (!frameServer) await initFrameStream();
+  const st = frameServer ? frameServer.status() : { listening: false, port: 0, clients: 0, frameCount: 0, lastFrameAt: 0 };
+  return {
+    ok: !!st.listening,
+    url: st.listening ? "ws://127.0.0.1:" + st.port + "/api/frame-stream" : "",
+    token: bridgeTokenSync() || "",
+    clients: st.clients,
+    frameCount: st.frameCount,
+    lastFrameAt: st.lastFrameAt,
+    lastVia: lastWsFrame ? lastWsFrame.via : "",
+  };
+}, { ok: false, url: "", token: "", clients: 0 });
+
+/* 屏幕捕获：列可抓的窗口（复用 cap-sources 的枚举，这里只做筛选）。
+   面板拿它填「渲染宿主窗口」下拉框。 */
+safeHandle("host-cap-sources", async () => {
+  if (!await initHostCapture() || !hostCapMod) return { ok: false, windows: [] };
+  try {
+    const srcs = await desktopCapturer.getSources({ types: ["window"] });
+    const exclude = [app.getName ? app.getName() : "", "ORB"];
+    return { ok: true, windows: hostCapMod.listHostWindows(srcs, exclude) };
+  } catch (e) {
+    return { ok: false, windows: [], error: String((e && e.message) || e) };
+  }
+}, { ok: false, windows: [] });
+
+/* 开始 / 停止抓帧。selector 是 {id,name} 二选一，fps 限 1~30。 */
+safeHandle("host-cap-start", async (_e, opts) => {
+  const o = opts && typeof opts === "object" ? opts : {};
+  return startHostCapture(o.selector || o, o.fps);
+}, { ok: false, error: "启动抓帧失败" });
+
+safeHandle("host-cap-stop", async () => {
+  stopHostCapture();
+  return { ok: true };
+}, { ok: false });
+
+safeHandle("host-cap-status", async () => ({
+  ok: true,
+  active: !!hostCapTimer,
+  selector: hostCapSelector,
+  stats: hostCapGate ? hostCapGate.stats() : null,
+}), { ok: false });
+
+/* 色键配置：只影响截窗口路径，WS 推帧不经这里。
+   颜色是 0-255 三通道；autoColor=true 时略过 color、从窗口四角自动探测。 */
+safeHandle("host-cap-chroma", async (_e, cfg) => {
+  const c = cfg && typeof cfg === 'object' ? cfg : {};
+  const col = c.color && typeof c.color === 'object' ? c.color : {};
+  chromaCfg = {
+    enabled: c.enabled !== false,
+    autoColor: c.autoColor !== false,
+    color: {
+      r: Math.max(0, Math.min(255, Math.floor(Number(col.r) || 0))),
+      g: Math.max(0, Math.min(255, Math.floor(Number(col.g) || 0))),
+      b: Math.max(0, Math.min(255, Math.floor(Number(col.b) || 0))),
+    },
+    tolerance: Math.max(0, Math.min(255, Math.floor(Number(c.tolerance) || 24))),
+    feather: Math.max(0, Math.min(255, Math.floor(Number(c.feather) || 12))),
+    _probedColor: c.autoColor === false ? null : chromaCfg._probedColor,
+  };
+  return { ok: true, config: {
+    enabled: chromaCfg.enabled, autoColor: chromaCfg.autoColor, color: chromaCfg.color,
+    tolerance: chromaCfg.tolerance, feather: chromaCfg.feather,
+  }, lastStat: lastChromaStat };
+}, { ok: false });
+
+/* VMC/OSC：启用（端口 1024-65535，目标强制 127.0.0.1）、停用、状态查询。
+   test 只是构造一个包发到端口，用于面板「测试连通」——实际有没有宿主监听无所谓（UDP）。 */
+safeHandle("vmc-osc-config", async (_e, cfg) => {
+  const c = cfg && typeof cfg === 'object' ? cfg : {};
+  const want = c.enabled === true;
+  const port = Math.max(1024, Math.min(65535, Math.floor(Number(c.port) || 39539)));
+  if (!want) { vmcStop(); return { ok: true, enabled: false, port: vmcPort }; }
+  const mod = await initVmcOsc();
+  if (!mod) return { ok: false, error: "VMC 模块未就绪" };
+  vmcStop();
+  vmcPort = port;
+  try {
+    vmcSender = mod.createVmcSender({ port, log: (m) => log(m) });
+    vmcEnabled = true;
+    vmcSender.send([mod.okPacket(true), mod.timePacket(Date.now() / 1000)]);
+    log("[vmc-osc] 已启用 → 127.0.0.1:" + port);
+    return { ok: true, enabled: true, port, host: vmcSender.host };
+  } catch (e) {
+    return { ok: false, error: (e && e.message) || String(e) };
+  }
+}, { ok: false });
+
+safeHandle("vmc-osc-status", async () => ({
+  ok: true,
+  enabled: vmcEnabled,
+  port: vmcPort,
+  host: '127.0.0.1',
+  stats: vmcSender ? vmcSender.status() : null,
+}), { ok: false });
+
+safeHandle("vmc-osc-test", async () => {
+  if (!vmcEnabled || !vmcSender) return { ok: false, error: "VMC 通道未启用" };
+  const mod = await initVmcOsc();
+  try {
+    vmcSender.sendBlends({ Joy: 1 });
+    return { ok: true, sent: vmcSender.status().sent };
+  } catch (e) { return { ok: false, error: (e && e.message) || String(e) }; }
+}, { ok: false });
 
 /* 动图的真实循环时长：球要「只播一遍」就必须知道一张 GIF 转完一圈是多少毫秒。
    浏览器没有这个 API（currentTime / duration 都不给），所以只读 GIF 的块结构
@@ -3913,11 +5271,87 @@ function animMeta() {
   return out;
 }
 
+/* 动作包内相对路径 → 磁盘绝对路径。内置包资源随程序放在 desktop/，
+   其余包在 userData/characters/<id>/（与 packDirOf 同一套规则）。 */
+function packFilePath(id, rel) {
+  const clean = String(rel || "").replace(/^\/+/, "");
+  if (!clean) return "";
+  return id === builtinPackId
+    ? path.join(__dirname, clean)
+    : path.join(app.getPath("userData"), "characters", id, clean);
+}
+
+/* 每个动作的真实时长（毫秒）。桌宠「遇到情景播一遍」要播得完整，
+   就不能用固定 1.6s 猜：GIF 读延时表、WebP 读 ANMF 帧表。 */
+function packDurations(m) {
+  const out = {};
+  if (!m) return out;
+  for (const [k, rel] of Object.entries(m.expressions || {})) {
+    const abs = packFilePath(m.id, rel);
+    if (!abs) continue;
+    const meta = readGifMeta(abs);
+    if (meta.loopMs > 0) out[k] = meta.loopMs;
+  }
+  return out;
+}
+
 /* 「发出了一条任务」是独立于 busy 的信号：busy 要等 Agent 真的开始跑才来，
    那时头像已经在"思考"了，点头（收到任务）就只能被吞掉。 */
-ipcMain.on("task-sent", () => sendToBall("recv"));
+ipcMain.on("task-sent", () => {
+  sendToAvatar("recv");
+  announceAvatarStatus("chat", "收到任务");
+});
+/* 面板直连 bridge 的能力（检索 / 浏览器 / 工作流 / 专家团 / 外部网页等）
+   主进程拦不到 IPC，面板在动作开始时主动报一次 kind；8s 兜底由桌宠页收起。 */
+ipcMain.on("avatar-status-report", (_e, p) => {
+  const k = p && p.kind;
+  if (k === "idle" || k === null) return clearAvatarStatus();
+  if (!AVATAR_STATUS_KINDS.has(k)) return;
+  announceAvatarStatus(k, String((p && p.text) || ""));
+});
 /* 面板指定悬浮球播某张动图（陪伴层的专属行为用）。只转发 id，播放逻辑在球那边。 */
-ipcMain.on("gesture", (_e, id) => { if (typeof id === 'string') sendToBall("gesture", id); });
+ipcMain.on("gesture", (_e, id) => { if (typeof id === 'string') sendToAvatar("gesture", id); });
+/* 按对话内容驱动表演：不是音频波形，也不生成 TTS。面板把 Agent 已落定的
+   回复正文送过来，这里走同一套文本→表演解析，结果复用既有 character-expression
+   通道，球与桌宠同时收到；解析失败一律静默，绝不影响主流程。 */
+ipcMain.on("speech-performance", (_e, payload) => {
+  try {
+    const text = String((payload && payload.text) || '').slice(0, 4000);
+    if (!text.trim() || typeof OrbSpeech.compose !== 'function') return;
+    const perf = OrbSpeech.compose(text, {});
+    /* 通道 A：LLM 可以在正文里附隐藏 motion 标记；面板已剥掉给用户看，
+       主进程在这里做最终白名单校验，非法动作静默丢弃，不影响表情/口型。 */
+    let motionDsl = null;
+    if (payload && payload.motion) {
+      const checked = OrbImprov.validateMotionDsl(payload.motion);
+      if (checked.ok) motionDsl = checked.dsl;
+    }
+    sendToAvatar("character-expression", {
+      expression: perf.expression || '',
+      emotion: perf.emotion || '',
+      gesture: perf.gesture ? String(perf.gesture.gesture || '') : '',
+      lip: perf.lip,
+      motionDsl,
+      /* 原文随事件下发：Live2D 侧沿用 lip 开合序列，VRM 侧据此生成元音
+         viseme（aa/ih/ou/ee/oh）。不依赖音频/TTS，纯文字驱动。 */
+      text: text.slice(0, 4000),
+      at: Date.now(),
+      via: 'text',
+    });
+  } catch (e) {
+    log('[speech] 文本表演解析失败：' + ((e && e.message) || String(e)));
+  }
+});
+/* LLM 动作 DSL：独立通道，空闲自主动作（通道 B）与面板主动调用都走这里。
+   校验在主进程完成一遍，桌宠导演层仍会再校验一次，双闸防坏数据。 */
+ipcMain.on("motion-dsl", (_e, dsl) => {
+  try {
+    const checked = OrbImprov.validateMotionDsl(dsl);
+    if (checked.ok) sendToAvatar("motion-dsl", checked.dsl);
+    else log("[motion-dsl] 丢弃非法动作：" + (checked.errors || []).join(','));
+  } catch (e) { log("[motion-dsl] " + ((e && e.message) || String(e))); }
+});
+safeHandle("orb-prims-context", async () => loadOrbPrimsConfig(false), { ok: false, prims: [] });
 ipcMain.on("observe", (_e, on) => (on ? startObserve() : stopObserve()));
 ipcMain.on("open-external", (_e, url) => {
   /* 只放行 http/https：任何拿到 preload 白名单的窗口（面板、划词工具条）都能调
@@ -4201,8 +5635,10 @@ safeHandle("history-load", () => {
  * 是人物推演的产出来自对话，不是从历史文件里长出来的，delete 一码归一码。
  * 谈 degenerate 的「留痕」需求：只删列表 Entry，不做记忆清理。 */
 safeHandle("history-del", (_e, id) => {
-  // id 可能来自不安全的上下文：只能做白名单，不能额外给权限。
-  if (typeof id !== "string" || !/^[0-9a-fA-F]{32,64}$/.test(id)) {
+  /* id 白名单：面板会话 id 是 Date.now() 的 13 位十进制时间戳（见 panel.html newConv），
+     旧代码只认 32~64 位十六进制，导致行末删除按钮点了永远回「非法id」。
+     两种格式都放行，其余一律拒绝 —— 白名单仍然收口，不给额外权限。 */
+  if (typeof id !== "string" || !(/^\d{13,16}$/.test(id) || /^[0-9a-fA-F]{32,64}$/.test(id))) {
     try { log("[history] 非法会话 id：" + String(id ?? "").slice(0, 80)); } catch {}
     return { ok: false, error: "非法id" };
   }
@@ -4426,6 +5862,13 @@ let pickResolve = null;
 let pickTimer = null;
 let pickPhase = "idle";   // "rect" = 等框选 / "confirm" = 等确认 / "idle" = 没有在等
 let pickHiddenWins = [];
+/* 本轮取词落在哪块屏：追加区域要按同一块屏的比例抓图，不能重新去问光标在哪
+   （用户此刻的鼠标在覆盖层上，可能已经划到另一块屏去了）。 */
+let pickDisp = null;
+/* 整屏模式：OCR 会给「一」h=3 /「》」w=3 这类极扁框，撑到 10 CSS px 才点得到。
+   上限只防病态页面（实测满屏 14pt 小字 2137 块），不是常态。 */
+const PICK_MIN_HIT_H = 10;
+const MAX_FULL_CHARS = 4000;
 
 function createPickWin() {
   if (pickWin && !pickWin.isDestroyed()) return pickWin;
@@ -4470,8 +5913,10 @@ function restoreAfterPick() {
    只 hide 不复位的话：上一轮停在 'busy'（"识别中…"）或 'confirm'（旧底图 + 旧框），
    下一次 show 出来就是一团旧的定格画面，鼠标拖框被 `phase !== 'rect'` 挡掉 ——
    用户看到的正是"框选后立即卡住、点什么都没反应"。所以收尾一律复位。 */
-function resetPickPage() {
-  sendToPick("pick-reset", null);
+function resetPickPage(mode) {
+  /* 覆盖层是复用窗口，初始态必须显式下发：
+     region = 整屏压暗等拖框；fullscreen = 透明等整屏 OCR 结果。 */
+  sendToPick("pick-reset", { mode: mode === "fullscreen" ? "fullscreen" : "region" });
 }
 
 function closePickWin() {
@@ -4486,6 +5931,22 @@ function sendToPick(channel, payload) {
   return false;
 }
 
+/** 挂死兜底：用户切走了、忘了这层还压在屏幕上 → 60 秒自己撤。
+ *  抽成函数是因为「追加区域」会延长这一轮：每加一块都重新计时，
+ *  否则用户认真挑字挑到第 60 秒，覆盖层会连人带选区一起消失。 */
+function armPickTimer() {
+  clearTimeout(pickTimer);
+  pickTimer = setTimeout(() => {
+    pickTimer = null;
+    if (!pickResolve) return;
+    const r = pickResolve; pickResolve = null;
+    pickPhase = "idle";
+    closePickWin();
+    restoreAfterPick();
+    r(null);
+  }, 60000);
+}
+
 /** 起一次「等覆盖层回话」的等待，并挂上挂死兜底。 */
 function awaitPick(phase) {
   return new Promise((resolve) => {
@@ -4493,18 +5954,7 @@ function awaitPick(phase) {
     if (!win || win.isDestroyed()) { resolve(null); return; }
     pickPhase = phase;
     pickResolve = resolve;
-    /* 挂死兜底：用户切走了、忘了这层还压在屏幕上 → 60 秒自己撤。
-       没有它，整屏会一直盖着一层暗色，看起来就像死机。 */
-    clearTimeout(pickTimer);
-    pickTimer = setTimeout(() => {
-      pickTimer = null;
-      if (!pickResolve) return;
-      const r = pickResolve; pickResolve = null;
-      pickPhase = "idle";
-      closePickWin();
-      restoreAfterPick();
-      r(null);
-    }, 60000);
+    armPickTimer();
   });
 }
 
@@ -4514,12 +5964,18 @@ function pickRect(disp) {
   const win = createPickWin();
   if (!win || win.isDestroyed()) return Promise.resolve(null);
   win.setBounds({ x: disp.bounds.x, y: disp.bounds.y, width: disp.bounds.width, height: disp.bounds.height });
+  /* ⚠️ 顺序有讲究（2026-11-15 修竞态）：必须先 `awaitPick` 挂上 pickResolve，再 show。
+     反过来的话有一个真实窗口期 —— 窗口已经可见、鼠标已经能拖，但 `pickResolve` 还是
+     null，`pick-done` 进来时第一行 `if (!pickResolve) return;` 直接把这一框丢掉。
+     表现就是「框下去没反应，得再来一次」，也就是用户说的「第二次才划得动」。
+     先挂等待没有代价：60 秒兜底照旧，窗口还没 show 时不会有回话。 */
+  const p = awaitPick("rect");
   /* 开场先复位一次：万一上一轮是被强杀/异常收尾的，页面可能还停在 busy/confirm，
      那道 `phase !== 'rect'` 会让这一轮的拖框完全没反应。复位是无害的幂等动作。 */
-  resetPickPage();
+  resetPickPage("region");
   win.show();
   win.focus();
-  return awaitPick("rect");
+  return p;
 }
 
 /* 阶段二：把「抓下来的那块图 + 每行文字的框」发回覆盖层，让用户看着确认。
@@ -4531,13 +5987,31 @@ function pickRect(disp) {
  * @param {{dataUrl:string,kx:number,ky:number}} shot 抓下来的区域图与缩放比
  * @param {Array<{text:string,x:number,y:number,w:number,h:number}>} boxes 覆盖层窗口坐标（CSS px）
  */
-function confirmPick(shot, boxes, fullText) {
+function confirmPick(shot, boxes, fullText, extras) {
   const p = awaitPick("confirm");
-  if (!sendToPick("ocr-result", { img: shot.dataUrl, boxes, text: fullText || "" })) {
-    // 覆盖层没了（被关 / 创建失败）：别把流程卡死，按"整块都要"走
+  const ex = extras || {};
+  const full = ex.fullscreen === true;
+  /* 整屏模式三条与框选态刻意不同：
+     · 不铺底图 —— 字块直接叠在真实屏幕上，省掉几 MB 的整屏 PNG 过 IPC；
+     · 不画整行高亮框 —— 满屏几十行全亮等于把屏幕涂黄；
+     · 默认全不选 —— 由用户自己划出要哪些字，而不是把整屏文字塞进交付框。
+     boxes 行级 = 旧整行开关（仅框选态）；chars 字级 = 涂抹字层。 */
+  const payload = {
+    img: full ? "" : shot.dataUrl,
+    boxes: full ? [] : boxes,
+    text: fullText || "",
+    chars: ex.chars || [], rect: ex.rect || null,
+    /* 框选态保留 toCharBoxes 下发的 on:true（划出的范围即预取范围）；
+       整屏态由覆盖层按 fullscreen 强制全不选，不靠这个字段。 */
+    defaultOn: full ? false : true,
+    fullscreen: full,
+    truncated: ex.truncated === true,
+  };
+  if (!sendToPick("ocr-result", payload)) {
+    // 覆盖层没了（被关 / 创建失败）：别把流程卡死；整屏态不能默认带走全文
     clearTimeout(pickTimer); pickTimer = null;
     pickResolve = null; pickPhase = "idle";
-    return Promise.resolve({ text: fullText || "" });
+    return Promise.resolve({ text: full ? "" : (fullText || "") });
   }
   return p;
 }
@@ -4558,6 +6032,26 @@ ipcMain.on("pick-done", (_e, msg) => {
     const rect = msg.rect;
     const ok = rect && typeof rect.x === "number" && typeof rect.width === "number";
     r(ok ? rect : null);
+    return;
+  }
+  /* 整屏模式按 R 切回框选：不关窗、不恢复自家窗口，像「重框」一样再转一圈。
+     覆盖层自身会 finish() 清场，主进程用 resetPickPage("region") 重新进框选态。 */
+  if (kind === "mode") {
+    pickResolve = null;
+    pickPhase = "idle";
+    if (pickTimer) { clearTimeout(pickTimer); pickTimer = null; }
+    r({ switchMode: true, mode: String((msg && msg.mode) || "region") });
+    return;
+  }
+  /* 单击 = 点词：覆盖层里用户只是按了一下（见 pick.html commitRect）。
+     这一轮到此为止，把覆盖层收掉，交回上层走 UIA 点取词 —— 不再往下走截图 OCR。 */
+  if (kind === "point") {
+    pickResolve = null;
+    pickPhase = "idle";
+    if (pickTimer) { clearTimeout(pickTimer); pickTimer = null; }
+    closePickWin();
+    restoreAfterPick();
+    r({ point: true });
     return;
   }
   pickResolve = null;
@@ -4634,19 +6128,126 @@ async function ocrViaBridge(dataUrl) {
   return j && typeof j === "object" ? j : { ok: false, error: "桥返回了非 JSON" };
 }
 
-safeHandle("ocr-pick", async () => {
-  const t0 = Date.now();
+/* ---------- P2 可选：UIA 字符级精框 ----------
+ * OCR 的多字词是按字数等分的估算框；TextPattern 给的是控件排完版之后的真值。
+ * 只在 ORB_UIA_CHARS=1 时启用（多起一次 PowerShell，默认不想拖慢取词），
+ * 任何失败都静默回退到 OCR 均分框 —— 这条路永远不是主链路的必要条件。
+ * 坐标换算：UIA 给虚拟桌面绝对坐标，覆盖层用「相对该显示器左上角」的 CSS px。 */
+async function uiaCharBoxes(rect) {
+  if (process.env.ORB_UIA_CHARS !== "1" || !rect) return [];
+  let script;
+  try { script = fs.readFileSync(path.join(__dirname, "uia-chars.ps1"), "utf8"); }
+  catch { return []; }
+  const ox = pickDisp && pickDisp.bounds ? pickDisp.bounds.x : 0;
+  const oy = pickDisp && pickDisp.bounds ? pickDisp.bounds.y : 0;
+  const cx = Math.round(ox + rect.x + rect.width / 2);
+  const cy = Math.round(oy + rect.y + rect.height / 2);
+  /* 必须全局替换：脚本注释里也会提到占位符字样，String.replace 只换第一个的话，
+     数字会被塞进注释、真正取值那行原封不动，运行时 [double]'__X__' 直接抛异常。 */
+  const body = script.replace(/__X__/g, String(cx)).replace(/__Y__/g, String(cy));
+  const b64 = Buffer.from(body, "utf16le").toString("base64");
+  return new Promise((resolve) => {
+    execFile("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", b64],
+      { timeout: 3000, windowsHide: true, maxBuffer: 4 * 1024 * 1024 },
+      (err, stdout) => {
+        if (err) return resolve([]);
+        try {
+          const j = JSON.parse(String(stdout || "").replace(/^\uFEFF/, "").trim());
+          const list = j && j.ok ? (Array.isArray(j.chars) ? j.chars : [j.chars]) : [];
+          return resolve(list
+            .filter((c) => c && String(c.t || "").length)
+            .map((c) => ({
+              t: String(c.t),
+              x: Number(c.x) - ox, y: Number(c.y) - oy,
+              w: Number(c.w), h: Number(c.h),
+            }))
+            .filter((c) => [c.x, c.y, c.w, c.h].every(Number.isFinite) && c.w > 0 && c.h > 0));
+        } catch { return resolve([]); }
+      });
+  });
+}
+
+/* 追加区域：select 态里在**空白处**拖出第二块区域时用。
+ * 它不是一次结束、也不退回框选态：抓这一块 → OCR → 把新字块和这块底图回给覆盖层，
+ * 覆盖层把字块并入现有字层、另贴一张底图，已选中的字原封不动。
+ * 每加一块重新计一次挂死兜底，免得用户挑到第 60 秒被整层撤走。 */
+ipcMain.on("pick-append", async (_e, msg) => {
+  const r = msg && msg.rect;
+  const valid = r && ["x", "y", "width", "height"].every((k) => Number.isFinite(Number(r[k])))
+    && Number(r.width) >= 8 && Number(r.height) >= 8;
+  if (!valid || !pickDisp) {
+    sendToPick("ocr-append-result", { ok: false, error: "追加区域无效" });
+    return;
+  }
+  const rect = { x: Number(r.x), y: Number(r.y), width: Number(r.width), height: Number(r.height) };
+  armPickTimer();
   try {
-    /* 从**鼠标所在的**那块屏弹覆盖层：多屏时不能在别处弹。 */
+    const shot = await grabRegion(pickDisp, rect);
+    if (!shot || !shot.dataUrl) throw new Error("没拿到屏幕图像");
+    const ocr = await ocrViaBridge(shot.dataUrl);
+    const words = ocr && Array.isArray(ocr.words) ? ocr.words : [];
+    const lines = ocr && Array.isArray(ocr.lines) ? ocr.lines : [];
+    const built = charLayer.toCharBoxes({ words, lines }, rect, shot,
+      { minHitH: PICK_MIN_HIT_H });
+    const uia = await uiaCharBoxes(rect);
+    sendToPick("ocr-append-result", {
+      ok: true, img: shot.dataUrl, rect,
+      chars: uia.length ? charLayer.refineWithUia(built.chars, uia) : built.chars,
+      boxes: built.boxes, text: String((ocr && ocr.text) || "").trim(),
+    });
+  } catch (e) {
+    log("[pick] 追加区域失败:", (e && e.message) || String(e));
+    sendToPick("ocr-append-result", { ok: false, error: String((e && e.message) || e) });
+  }
+});
+
+safeHandle("ocr-pick", async (_e, opts) => {
+  const t0 = Date.now();
+  const o = opts && typeof opts === "object" ? opts : {};
+  /* 默认整屏（2026-11-15）：不框选，整屏 OCR 后由用户自己划字。
+     opts.mode === 'region' 或覆盖层里按 R 可切回旧的框选模式，
+     保住「追加区域 / 就地调整范围」那条已验收的链路。 */
+  let mode = o.mode === "region" ? "region" : "fullscreen";
+  try {
+    /* 从**鼠标所在的**那块屏弹覆盖层：多屏时不能在别处弹。
+       记下来给「追加区域」用：那时鼠标在覆盖层上，重新问屏幕会问错。
+       跨屏拼接需要虚拟桌面坐标换算，本轮按推荐只处理这一块屏。 */
     const disp = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
-    /* 整轮 = 框选 → 抓图 → OCR → 确认；点「重框」就再转一圈（覆盖层始终不关）。 */
+    pickDisp = disp;
     for (;;) {
+      if (mode === "fullscreen") {
+        hideForPick();
+        const win = createPickWin();
+        if (!win || win.isDestroyed()) return { ok: false, error: "取词覆盖层创建失败" };
+        win.setBounds({ x: disp.bounds.x, y: disp.bounds.y,
+          width: disp.bounds.width, height: disp.bounds.height });
+        /* 必须先复位再 show：复用窗口上一轮可能停在 select/done，
+           不复位的话整屏结果推过来会被 `phase !== ...` 挡掉。 */
+        resetPickPage("fullscreen");
+        win.show();
+        win.focus();
+        const fullRect = { x: 0, y: 0, width: disp.size.width, height: disp.size.height };
+        /* grabRegion 内部 beginShotShield 会把覆盖层从截图里排除，拍到的是真实屏幕。 */
+        const shot = await grabRegion(disp, fullRect);
+        if (!shot || !shot.dataUrl) {
+          log("[pick] 整屏失败：桌面捕获没拿到图像");
+          return { ok: false, error: "没拿到屏幕图像（桌面捕获失败）" };
+        }
+        const done = await ocrOnce(shot, fullRect, { fullscreen: true });
+        if (done.switchMode) { mode = done.mode === "fullscreen" ? "fullscreen" : "region"; continue; }
+        log("[pick] 整屏结束 " + (done.ok ? (done.text ? "拿到 " + done.text.length + " 字" : "没选中文字") : "未完成")
+          + "，整轮 " + (Date.now() - t0) + "ms");
+        return done;
+      }
+      /* region：整轮 = 框选 → 抓图 → OCR → 字符层挑选；点「重框」再转一圈。 */
       const rect = await pickRect(disp);
+      if (rect && rect.point) { log("[pick] 单击 = 点词，交回 UIA 通道"); return { ok: true, point: true }; }
       if (!rect) { log("[pick] 已取消（框选阶段）"); return { ok: false, cancelled: true }; }
       const shot = await grabRegion(disp, rect);
       if (!shot || !shot.dataUrl) { log("[pick] 失败：桌面捕获没拿到图像"); return { ok: false, error: "没拿到屏幕图像（桌面捕获失败）" }; }
       const done = await ocrOnce(shot, rect);
       if (done.redo) continue;
+      if (done.switchMode) { mode = done.mode === "fullscreen" ? "fullscreen" : "region"; continue; }
       log("[pick] 结束 " + (done.ok ? (done.text ? "拿到 " + done.text.length + " 字" : "没认出文字") : "未完成")
         + "，整轮 " + (Date.now() - t0) + "ms");
       return done;
@@ -4666,6 +6267,7 @@ safeHandle("ocr-pick", async () => {
      * 放在 finally 里，正常收尾重复调也无害：hide 幂等、restoreAfterPick 清空即空转。 */
     closePickWin();
     restoreAfterPick();
+    pickDisp = null;
   }
 }, () => ({ ok: false, error: "取词通道不可用" }));
 
@@ -4788,6 +6390,9 @@ safeHandle("screen-ocr-text", async (_e, opts) => {
   const h = Math.max(180, Math.min(900, Math.round(Number(o.height) || 720)));
   try {
     if (typeof ocrViaBridge !== "function") return { ok: false, layer: "ocr", reason: "no-ocr" };
+    /* 同样进全局捕获闸门。OCR 缓存 1500ms：证据预热约 4s 一次，正常不会命中；
+       命中只发生在「发送前补看」和「后台预热」撞到同一刻时，正好省掉第二次全屏捕获。 */
+    return await captureGate.recentFrame("ocr:" + w + "x" + h, 1500, async () => {
     const sources = await desktopCapturer.getSources({ types: ["screen"], thumbnailSize: { width: w, height: h } });
     if (!sources || !sources.length) return { ok: false, layer: "ocr", reason: "no-source" };
     let primary = "";
@@ -4806,34 +6411,48 @@ safeHandle("screen-ocr-text", async (_e, opts) => {
     const text = String((ocr && ocr.text) || "").replace(/\s+/g, " ").trim();
     if (!text) return { ok: false, layer: "ocr", reason: "no-text" };
     return { ok: true, layer: "ocr", text: text.slice(0, 900), chars: Math.min(text.length, 900) };
+    });
   } catch (e) {
     return { ok: false, layer: "ocr", reason: "error", error: String((e && e.message) || e) };
   }
 }, () => ({ ok: false, layer: "ocr", reason: "unavailable" }));
 
 /** 一次「抓图 → OCR → 确认」。返回 { ok, text?, dataUrl?, cancelled?, redo? }。 */
-async function ocrOnce(shot, rect) {
+async function ocrOnce(shot, rect, opts) {
+  const q = opts && typeof opts === "object" ? opts : {};
+  const full = q.fullscreen === true;
   const ocr = await ocrViaBridge(shot.dataUrl).catch((e) => ({ ok: false, error: String((e && e.message) || e) }));
     const text = String((ocr && ocr.text) || "").trim();
     /* 一个字都没认出来：没有可画的框，进确认台只是白点一次 —— 直接告诉用户。 */
     if (!text) return { ok: true, text: "", dataUrl: shot.dataUrl, empty: true };
 
-    /* 行坐标（图像像素）→ 覆盖层窗口坐标（CSS px，相对整屏窗口左上角） */
+    /* 图像像素 → 覆盖层窗口坐标（CSS px）。行框给旧确认台，字框给新涂抹字层。
+       两者都在 charLayer.js 里算，覆盖层加载的是同一份 UMD，不会出现两套几何。 */
     const lines = Array.isArray(ocr.lines) ? ocr.lines : [];
-    const boxes = lines.map((l) => ({
-      text: String(l.text || ""),
-      x: rect.x + (Number(l.x) || 0) / shot.kx,
-      y: rect.y + (Number(l.y) || 0) / shot.ky,
-      w: (Number(l.w) || 1) / shot.kx,
-      h: (Number(l.h) || 1) / shot.ky,
-    }));
-    if (!boxes.length) {   // 老环境没坐标：无从"筛选"，直接整块拿走
-      return { ok: true, text, dataUrl: shot.dataUrl };
+    const words = Array.isArray(ocr.words) ? ocr.words : [];
+    const built = charLayer.toCharBoxes({ words, lines }, rect, shot,
+      { minHitH: full ? PICK_MIN_HIT_H : 0 });
+    const boxes = built.boxes;
+    /* 老环境 / OCR 没给坐标：既没有行框也没有字框，无从"筛选"。
+       整屏态绝不能退化成「整块拿走」—— 那会把满屏文字一次性交付出去。 */
+    if (!boxes.length && !built.chars.length) {
+      return { ok: true, text: full ? "" : text, dataUrl: shot.dataUrl, empty: true };
+    }
+    /* UIA 精框是「光标点取词」那条路的字符级真值，整屏扫描用不上，跳过省一次 PowerShell。 */
+    const uia = full ? [] : await uiaCharBoxes(rect);
+    let chars = uia.length ? charLayer.refineWithUia(built.chars, uia) : built.chars;
+    let truncated = false;
+    if (full && chars.length > MAX_FULL_CHARS) {
+      log(`[pick] 整屏字块 ${chars.length} 超过上限 ${MAX_FULL_CHARS}，已截断（病态页面保护）`);
+      chars = chars.slice(0, MAX_FULL_CHARS);
+      truncated = true;
     }
 
-    const chosen = await confirmPick(shot, boxes, text);
+    const chosen = await confirmPick(shot, boxes, text,
+      { chars, rect, fullscreen: full, truncated });
     if (!chosen) return { ok: false, cancelled: true };
     if (chosen.redo) return { redo: true };
+    if (chosen.switchMode) return { switchMode: true, mode: chosen.mode || "region" };
     return { ok: true, text: String(chosen.text || "").trim(), dataUrl: shot.dataUrl };
 }
 
@@ -5037,6 +6656,11 @@ safeHandle("cap-region-pick", async (_e, opts) => {
 let camStageWin = null;
 let camStagePending = null;
 let camStageHiddenWins = [];
+/* 当前覆盖层的用途：'layout'（录制前摆位，旧行为）/ 'preview'（录制期间常驻预览）。
+   两种模式共用同一套窗口与 pending 容器，但生命周期完全不同：
+   layout 等 cam-stage-done → finishCamStage 关窗并 resolve；
+   preview 常驻，只由 cam-preview-close 显式收尾。 */
+let camStageMode = null;
 
 function hideForCamStage() {
   if (camStageHiddenWins.length) return;
@@ -5053,9 +6677,34 @@ function restoreAfterCamStage() {
   camStageHiddenWins = [];
 }
 
+/* 预览窗（或需要强制收掉的覆盖层）的统一收尾：幂等。
+   close() 触发的 closed 回调里 camStageWin 已被先置 null，不会递归进来。
+   layout 的 finishCamStage 不走这里 —— 它还得 resolve 摆位结果，语义不同。 */
+function closeCamStageWindow() {
+  const p = camStagePending;
+  camStagePending = null;
+  camStageMode = null;
+  if (p && p.timer) { clearTimeout(p.timer); p.timer = null; }
+  const win = camStageWin;
+  camStageWin = null;
+  if (win && !win.isDestroyed()) {
+    try {
+      /* 预览窗必须走正常卸载流程：destroy() 会跳过页面的 beforeunload/unload，
+         camstage.html 里挂的 stopCam() 就不会跑，摄像头 track 只能等渲染进程被杀
+         才被动释放。close() 保证卸载事件触发，stopCam 显式停流。
+         （layout 摆位层仍走 finishCamStage → destroy，那边没有摄像头要收。） */
+      win.close();
+    } catch { /* ignore */ }
+  }
+  restoreAfterCamStage();
+}
+
 function finishCamStage(msg) {
   const pending = camStagePending;
   if (!pending) return;
+  /* preview 是录制期间的常驻窗：不因摆位层的 done / timeout / loadfail 关闭，
+     也不 resolve 任何结果 —— 只由 cam-preview-close 收尾。 */
+  if (pending.mode === "preview") return;
   camStagePending = null;
   if (pending.timer) { clearTimeout(pending.timer); pending.timer = null; }
   const win = camStageWin;
@@ -5113,12 +6762,17 @@ function finishCamStage(msg) {
 
 safeHandle("cam-stage-init", () => {
   const p = camStagePending;
+  /* 正常流程返回 p.init（cam-stage-open 构造，必带 mode）；这两个兜底只在
+     "pending 已不在" 的异常场景返回，按 layout 处理 —— 同样把 mode 写全，
+     别让预览层的 boot() 拿到一个没有 mode 的对象。 */
   return p ? p.init : {
+    mode: "layout",
     cam: { shape: "round", ratio: "4:3", customRatio: "", bx: 0.76, by: 0.72, bw: 0.115, bh: 0.15 },
     dip: { w: 1, h: 1 },
     sf: 1,
   };
 }, () => ({
+  mode: "layout",
   cam: { shape: "round", ratio: "4:3", customRatio: "", bx: 0.76, by: 0.72, bw: 0.115, bh: 0.15 },
   dip: { w: 1, h: 1 },
   sf: 1,
@@ -5127,8 +6781,28 @@ safeHandle("cam-stage-init", () => {
 ipcMain.on("cam-stage-done", (_e, msg) => { finishCamStage(msg); });
 
 safeHandle("cam-stage-open", async (_e, opts) => {
-  if (camStagePending) return { ok: false, error: "已经有一个摆位层在显示了" };
   const o = opts && typeof opts === "object" ? opts : {};
+  /* 默认 layout（录制前摆位，旧行为）；mode === "preview" 是录制期间常驻的摄像头预览窗。 */
+  const mode = o.mode === "preview" ? "preview" : "layout";
+
+  /* preview 打开前若已有覆盖层（摆位层还开着 / 上一个预览窗没关），先收掉，
+     避免两层全屏透明窗叠在一起。摆位层的 invoke 还在等结果，必须用
+     finishCamStage 正确 resolve，别让它永远挂起。 */
+  if (mode === "preview" && camStageWin && !camStageWin.isDestroyed()) {
+    if (camStageMode === "layout") finishCamStage({ kind: "cancel" });
+    else closeCamStageWindow();
+  }
+  /* 摄像头小框开关的门控（2026-11-26）：recCam.enabled 此前只写不读，关掉后录屏
+     仍会建预览窗并 getUserMedia。这里做权威收口 —— 面板传来的 o.cam.enabled
+     不可信（旧版面板 / 状态不同步），只认主进程落盘的 state.recCam.enabled。
+     摆位层（layout）不受影响：那是用户主动进预览模式摆位置，另有 enabled 前置提示。 */
+  if (mode === "preview") {
+    normalizeRecCam();
+    if (!state.recCam.enabled) return { ok: true, skipped: true, reason: "cam-disabled" };
+  }
+  /* layout 的并发保护沿用原判据、原样返回（回归底线：摆位行为一字不改）。 */
+  if (camStagePending) return { ok: false, error: "已经有一个摆位层在显示了" };
+
   let disp;
   try { disp = screen.getPrimaryDisplay(); }
   catch (e) { return { ok: false, error: "拿不到主显示器信息：" + ((e && e.message) || String(e)) }; }
@@ -5148,6 +6822,8 @@ safeHandle("cam-stage-open", async (_e, opts) => {
   const rgOk = !!rgNum && rgNum.every((v) => Number.isFinite(v))
     && rgNum[2] > 0 && rgNum[3] > 0;
   const init = {
+    /* 覆盖层据此决定：摆位 UI（layout）还是真实摄像头预览（preview）。 */
+    mode,
     cam: {
       shape: src.shape || state.recCam.shape,
       ratio: src.ratio || state.recCam.ratio,
@@ -5196,34 +6872,83 @@ safeHandle("cam-stage-open", async (_e, opts) => {
     return { ok: false, error: "创建摆位窗口失败：" + ((e && e.message) || String(e)) };
   }
   camStageWin = win;
-  win.on("closed", () => { if (camStageWin === win) camStageWin = null; });
-
-  /* pending 必须先挂：页面一加载完就 invoke cam-stage-init（region 那边踩过这个坑） */
-  const result = new Promise((resolve) => {
-    camStagePending = {
-      resolve,
-      init,
-      timer: setTimeout(() => {
-        log("[camstage] 超时未操作，自动撤下摆位层");
-        finishCamStage({ kind: "timeout" });
-      }, 180000),
-    };
+  camStageMode = mode;
+  win.on("closed", () => {
+    if (camStageWin === win) {
+      camStageWin = null;
+      /* 预览窗被外部关掉（没走 cam-preview-close）时，把 pending / mode 一起复位 */
+      if (camStageMode === "preview") closeCamStageWindow();
+    }
   });
 
+  if (mode === "layout") {
+    /* ---- 原摆位流程：pending 必须先挂（页面一加载完就 invoke cam-stage-init） ---- */
+    const result = new Promise((resolve) => {
+      camStagePending = {
+        mode: "layout",
+        resolve,
+        init,
+        timer: setTimeout(() => {
+          log("[camstage] 超时未操作，自动撤下摆位层");
+          finishCamStage({ kind: "timeout" });
+        }, 180000),
+      };
+    });
+
+    try {
+      win.setBounds(disp.bounds);
+      win.setAlwaysOnTop(true, "screen-saver");
+      await win.loadFile(path.join(__dirname, "camstage.html"));
+      pushThemeVars();
+    } catch (e) {
+      finishCamStage({ kind: "loadfail" });
+      return { ok: false, error: "摆位层加载失败：" + ((e && e.message) || String(e)) };
+    }
+
+    hideForCamStage();
+    try { win.show(); win.focus(); } catch { /* ignore */ }
+    return result;
+  }
+
+  /* ---- preview：常驻，不挂 180 秒超时、不 hideForCamStage、不走 finishCamStage ----
+     pending 仍挂一个（不带 timer / 不带 resolve），纯粹为了让 cam-stage-init 把 init
+     （含 mode / deviceId / region）交给页面；它只由 cam-preview-close 清。 */
+  camStagePending = { mode: "preview", init };
   try {
     win.setBounds(disp.bounds);
     win.setAlwaysOnTop(true, "screen-saver");
     await win.loadFile(path.join(__dirname, "camstage.html"));
     pushThemeVars();
   } catch (e) {
-    finishCamStage({ kind: "loadfail" });
-    return { ok: false, error: "摆位层加载失败：" + ((e && e.message) || String(e)) };
+    closeCamStageWindow();
+    return { ok: false, error: "预览层加载失败：" + ((e && e.message) || String(e)) };
   }
-
-  hideForCamStage();
-  try { win.show(); win.focus(); } catch { /* ignore */ }
-  return result;
+  /* 录屏期间的 setCaptureShield(true) 早于窗口创建：这里补一次排除，
+     否则预览窗会被抓进主画面，和后期合成的摄像头画面重影。 */
+  if (captureShieldOn) shieldWin(win, "camStage", true);
+  /* ⚠️ 2026-11-21 修「开整屏预览后全屏按钮点不动」：
+     preview 是一张铺满整屏、alwaysOnTop=screen-saver 的透明窗，页面里所有 UI
+     都 display:none / pointer-events:none（它只显示一个不可交互的摄像头小框）。
+     但 pointer-events 只管页面内的 DOM，Electron **窗口本身**默认仍吃整屏的
+     鼠标命中 —— 于是这张常驻透明窗把下层所有软件的点击全吞了，用户看到的就是
+     「录屏开一会儿之后，屏幕上所有按钮、连录制条都点不动」。
+     layout（录制前摆位）不能穿透：用户要拖框、拖手柄、回车确认 —— 那条分支保持
+     可交互，这里只处理 preview。preview 不需要任何鼠标交互（Enter/Esc/右键在
+     camstage.html 里都被禁用），整窗设成忽略鼠标即可，forward:false 连 mousemove
+     都不转 —— 避免无谓转发，也避免悬停状态被这张窗搅乱。 */
+  try { win.setIgnoreMouseEvents(true, { forward: false }); } catch { /* 老版本兜底：忽略 */ }
+  try { win.show(); } catch { /* ignore */ }
+  return { ok: true };
 }, (_e, opts) => ({ ok: false, error: "摆位通道不可用" }));
+
+/* 录制结束 / 放弃 / 失败时由面板调用：显式撤下常驻预览窗。
+   layout 摆位层不受影响 —— 它仍由 cam-stage-done → finishCamStage 收尾。 */
+safeHandle("cam-preview-close", () => {
+  if (camStageMode === "preview" || (camStagePending && camStagePending.mode === "preview")) {
+    closeCamStageWindow();
+  }
+  return { ok: true };
+}, () => ({ ok: true }));
 
 /* ---------------- Snipaste（截屏） ----------------
  * 三条通道都只做「一件具体的事」，不暴露 fs、不暴露通用 spawn：
@@ -5948,10 +7673,18 @@ const VIDX_PURGE_EVERY = 6 * 60 * 60 * 1000;
      ② 面板侧拿不到录屏会话 id，也就无法顺带拿到其它帧 —— 授权面越小越好；
      ③ 桥那边没有保存像素的地方（screenAware 只算分），所以这一帧的生命周期就在这一次 IPC 里。
    macOS 需要用户在「系统设置 › 隐私与安全性 › 屏幕录制」里给本应用授权，Windows 无需额外操作。 */
+/* 屏幕捕获串行闸门（2026-11-21）：所有 getSources 走同一把锁，
+   消除观察帧 / OCR / 毛玻璃三个调用者同时全屏捕获造成的卡顿尖峰。 */
+const captureGate = require("./captureGate");
+/* 观察帧新鲜度窗口：桥侧 screenAware 有 500ms 去重，这里 600ms 内复用上一帧，
+   连锁都不进。fetch 回来的像素本来就只在本次 IPC 生命周期内有效。 */
+const CAP_FRAME_TTL_MS = 600;
 safeHandle("cap-frame", async (_e, opts) => {
   const o = opts && typeof opts === "object" ? opts : {};
   const w = Math.max(64, Math.min(1280, Math.round(Number(o.width) || 320)));
   const h = Math.max(36, Math.min(720, Math.round(Number(o.height) || 180)));
+  const key = "cap:" + w + "x" + h;
+  return captureGate.recentFrame(key, CAP_FRAME_TTL_MS, async () => {
   const sources = await desktopCapturer.getSources({
     types: ["screen"],
     thumbnailSize: { width: w, height: h },
@@ -5971,6 +7704,7 @@ safeHandle("cap-frame", async (_e, opts) => {
     bgra: buf.toString("base64"),
     ref: String(src.display_id || ""),
   };
+  });
 }, () => ({ ok: false, error: "抓帧失败（详见 .orbdata/orb.log）" }));
 
 safeHandle("cap-sources", async () => {
@@ -6322,7 +8056,10 @@ ipcMain.on("rec-cmd-to-bar", (_e, payload) => {
         resetRecbarInteractive(win);
         win.showInactive();
         win.show();
-        win.setAlwaysOnTop(true);
+        /* screen-saver 是 Electron 最高置顶级：普通 alwaysOnTop 会被全屏应用
+           （全屏游戏 / 视频 / PPT）盖掉，录制条就"消失"了 —— 与 ball / panel /
+           subWin / borderWin 同级。用户报的就是收起后被全屏窗口挡住。 */
+        win.setAlwaysOnTop(true, "screen-saver");
       } catch (e) { log("[recbar] 显示失败:", (e && e.message) || String(e)); }
     } else if (type === "pause" || type === "resume") {
       // 控制条没建（理论上 start 之后一定在）就丢掉：事件没有意义
@@ -6505,8 +8242,10 @@ safeHandle("set-sub-theme", (_e, patch) => {
   const colorRaw = typeof p.color === "string" ? p.color.trim().toLowerCase() : "";
   const fontColor = colorRaw === "" || /^#[0-9a-f]{6}$/.test(colorRaw) ? colorRaw : (state.subFontColor || "");
   const enabled = typeof p.enabled === "boolean" ? p.enabled : state.subEnabled;
+  /* 字号缺省时保留原值（patch 语义），给了但非法则回落 14 —— 与主进程下发同一口径。 */
+  const fontSize = p.fontSize === undefined || p.fontSize === null ? subFontSizeOf(state.subFontSize) : subFontSizeOf(p.fontSize);
   normalizeThemePrefs();
-  saveState({ subSkin: skin, subBorderColor: borderColor, subFontColor: fontColor, subEnabled: enabled });
+  saveState({ subSkin: skin, subBorderColor: borderColor, subFontSize: fontSize, subFontColor: fontColor, subEnabled: enabled });
   sendSubCfg();                       // 字幕窗开着就当场生效
   return { ok: true, sub: subCfg() };
 }, { ok: false, error: "保存字幕窗偏好失败" });
@@ -6961,6 +8700,240 @@ function findFfmpeg() {
   return ffmpegPathCache;
 }
 
+/* ---------- 音频驱动摇摆：ffmpeg 解码 → RMS 包络 + BPM → 推给桌宠导演层 ----------
+   B 线 pet_anime25d.html 消费 audio-level / music-beats 两个事件，驱动 cam.body
+   与 angleX（保全 L.depth 视差）。这里给定真实音频文件作为能量源；MEE 离线引擎
+   不可用时（本机 numpy 装不上）用它做同样的能量分析，零 Python 依赖。 */
+let audioSwayTimer = null, audioSwayProc = null;
+function estimateBpm(envelope, fps) {
+  /* 能量包络自相关找 BPM（0.33~1s 周期）。要点：先减均值再做归一化自相关，
+     否则直流分量会让所有 lag 都高分；并对倍频歧义做修正——若最佳落在 60~85，
+     检查其 2 倍频是否也在高分位，是则取 2 倍（120 拍常被测成 60）。 */
+  if (!envelope || envelope.length < fps) return 0;
+  let mean = 0;
+  for (const v of envelope) mean += v;
+  mean /= envelope.length;
+  const scoreOf = (bpm) => {
+    const lag = Math.round((60 / bpm) * fps);
+    if (lag < 2 || lag >= envelope.length / 2) return -1;
+    let num = 0, den = 0, n = 0;
+    for (let i = 0; i + lag < envelope.length; i += 2) {
+      const a = envelope[i] - mean, b = envelope[i + lag] - mean;
+      num += a * b; den += a * a + b * b; n++;
+    }
+    return n && den > 0 ? num / den : -1;
+  };
+  let best = 0, bestScore = -1;
+  for (let bpm = 70; bpm <= 180; bpm++) {
+    const s = scoreOf(bpm);
+    if (s > bestScore) { bestScore = s; best = bpm; }
+  }
+  /* 倍频修正：60~88 若 2 倍频(120~176)得分接近，翻倍 */
+  if (best >= 70 && best <= 88) {
+    const dbl = scoreOf(best * 2);
+    if (dbl > bestScore * 0.85) { best *= 2; }
+  }
+  return best;
+}
+safeHandle("audio-sway-file", async (_e, filePath) => {
+  /* 停止：清掉定时器和子进程 */
+  if (audioSwayTimer) { clearInterval(audioSwayTimer); audioSwayTimer = null; }
+  if (audioSwayProc) { try { audioSwayProc.kill(); } catch {} audioSwayProc = null; }
+  try { sendToAvatar("audio-level", 0); } catch {}
+  if (!filePath) return { ok: true, stopped: true };
+
+  const abs = path.resolve(String(filePath));
+  if (!fs.existsSync(abs)) return { ok: false, error: "音频文件不存在" };
+  const exe = findFfmpeg();
+  if (!exe) return { ok: false, error: "未找到 ffmpeg（PATH 中）" };
+
+  /* 解码为 16kHz 单声道 f32le，最多 120 秒，避免大文件占内存。 */
+  const SR = 16000, MAX_SEC = 120;
+  const buf = await new Promise((resolve) => {
+    const chunks = [];
+    let proc;
+    try {
+      proc = spawn(exe, ["-v", "error", "-i", abs, "-t", String(MAX_SEC),
+        "-ac", "1", "-ar", String(SR), "-f", "f32le", "pipe:1"], { windowsHide: true });
+    } catch (err) { resolve({ error: String(err && err.message || err) }); return; }
+    audioSwayProc = proc;
+    proc.stdout.on("data", (d) => chunks.push(d));
+    let errBuf = "";
+    proc.stderr.on("data", (d) => { errBuf = (errBuf + d.toString()).slice(-2000); });
+    proc.on("error", (e) => resolve({ error: String(e && e.message || e) }));
+    proc.on("close", () => {
+      audioSwayProc = null;
+      if (!chunks.length) { resolve({ error: errBuf || "无音频数据" }); return; }
+      resolve({ pcm: Buffer.concat(chunks) });
+    });
+  });
+  if (buf.error) return { ok: false, error: buf.error };
+
+  const pcm = buf.pcm, samples = pcm.length / 4;
+  const FRAME = Math.round(SR * 0.04);            // 40ms 一帧，与桌宠心跳一致
+  const frames = Math.floor(samples / FRAME);
+  const env = new Array(frames);
+  let peak = 1e-6;
+  for (let f = 0; f < frames; f++) {
+    let s = 0;
+    const base = f * FRAME;
+    for (let i = 0; i < FRAME; i += 2) { const v = pcm.readFloatLE((base + i) * 4); s += v * v; }
+    const rms = Math.sqrt(s / (FRAME / 2));
+    env[f] = rms; if (rms > peak) peak = rms;
+  }
+  /* 归一化到 0..1，做轻度压缩提升弱段可见度 */
+  for (let f = 0; f < frames; f++) env[f] = Math.min(1, Math.pow(env[f] / peak, 0.7));
+  const bpm = estimateBpm(env, 25); // 25 fps (40ms)
+
+  /* 推节拍网格（BPM 卡点） */
+  try { sendToAvatar("music-beats", { bpm: bpm || 100, gain: 1, beats: null }); } catch {}
+  /* 按真实时间推电平包络，播完自动停止 */
+  let idx = 0;
+  const totalMs = frames * 40;
+  const startAt = Date.now();
+  if (audioSwayTimer) { clearInterval(audioSwayTimer); audioSwayTimer = null; }
+  audioSwayTimer = setInterval(() => {
+    const el = Date.now() - startAt;
+    idx = Math.min(frames - 1, Math.floor(el / 40));
+    try { sendToAvatar("audio-level", env[idx]); } catch {}
+    if (el >= totalMs) {
+      clearInterval(audioSwayTimer); audioSwayTimer = null;
+      try { sendToAvatar("audio-level", 0); } catch {}
+      try { sendToAvatar("music-beats", { bpm: bpm || 100, gain: 0, beats: null }); } catch {}
+    }
+  }, 40);
+  log("[audio-sway] 已加载:", path.basename(abs), "时长", (totalMs / 1000).toFixed(1) + "s", "BPM", bpm);
+  return { ok: true, bpm, frames, durationSec: totalMs / 1000 };
+});
+
+/* ---------- 系统任意声音驱动摇摆：WASAPI loopback 常驻电平 ----------
+   借用录屏/字幕模块同款 pyaudiowpatch（asr/venv），抓系统正在播的任意声音
+   （音乐/视频/游戏），不需要指定文件、不需要虚拟声卡。子进程 stdout 每行一个
+   0~1 电平，主进程读它推给桌宠。与 audio-sway-file 互斥（共用停止语义）。 */
+let audioLiveProc = null;
+function findAsrPython() {
+  /* 开发态：仓库根的 asr/venv；打包态：resources/asr/venv。
+     与 bridge.mjs 的 asrVenvPy() 同一约定，用户一键安装后即可用。 */
+  const roots = [
+    path.join(__dirname, "..", "asr", "venv", "Scripts", "python.exe"),
+    path.join(process.resourcesPath || "", "asr", "venv", "Scripts", "python.exe"),
+  ];
+  for (const p of roots) {
+    try { if (p && fs.existsSync(p)) return p; } catch {}
+  }
+  return null;
+}
+safeHandle("audio-sway-live", async (_e, arg) => {
+  const opts = arg && typeof arg === "object" ? arg : {};
+  /* 停止 */
+  if (opts.stop) {
+    if (audioLiveProc) { try { audioLiveProc.kill(); } catch {} audioLiveProc = null; }
+    if (audioSwayTimer) { clearInterval(audioSwayTimer); audioSwayTimer = null; }
+    if (audioSwayProc) { try { audioSwayProc.kill(); } catch {} audioSwayProc = null; }
+    try { sendToAvatar("audio-level", 0); } catch {}
+    return { ok: true, stopped: true };
+  }
+  /* 与文件模式互斥 */
+  if (audioSwayTimer) { clearInterval(audioSwayTimer); audioSwayTimer = null; }
+  if (audioSwayProc) { try { audioSwayProc.kill(); } catch {} audioSwayProc = null; }
+  if (audioLiveProc) { try { audioLiveProc.kill(); } catch {} audioLiveProc = null; }
+
+  const py = findAsrPython();
+  const script = path.join(__dirname, "anime25d", "lib", "audio_level.py");
+  if (!py) return { ok: false, error: "未找到 asr/venv（实时字幕一键安装后才有 WASAPI 采集环境）" };
+  if (!fs.existsSync(script)) return { ok: false, error: "audio_level.py 不存在" };
+
+  const env = { ...process.env };
+  if (opts.mock) env.ORB_LEVEL_SOURCE = "mock";   // 沙盒验证桥接用
+  let proc;
+  try {
+    proc = spawn(py, [script], { windowsHide: true, stdio: ["pipe", "pipe", "pipe"], env });
+  } catch (err) { return { ok: false, error: String(err && err.message || err) }; }
+  audioLiveProc = proc;
+
+  /* 推一个默认 BPM 网格：loopback 给的是能量包络，节拍由桌宠导演层按 BPM 生成，
+     这里给中速默认值；若以后 MEE 接入可再覆盖为精准 beat 时间轴。 */
+  try { sendToAvatar("music-beats", { bpm: opts.bpm || 100, gain: 1, beats: null }); } catch {}
+
+  let lineBuf = "";
+  let levelCount = 0;
+  let errBuf = "";
+  proc.stdout.on("data", (d) => {
+    lineBuf += d.toString();
+    let i;
+    while ((i = lineBuf.indexOf("\n")) >= 0) {
+      const line = lineBuf.slice(0, i).trim();
+      lineBuf = lineBuf.slice(i + 1);
+      const v = Number(line);
+      if (isFinite(v) && v >= 0 && v <= 1) {
+        levelCount++;
+        try { sendToAvatar("audio-level", v); } catch {}
+      }
+    }
+  });
+  proc.stderr.on("data", (d) => { errBuf = (errBuf + d.toString()).slice(-1000); });
+  proc.on("error", (e) => { log("[audio-sway-live] 子进程错误:", e && e.message); });
+  proc.on("close", () => {
+    if (audioLiveProc === proc) audioLiveProc = null;
+    try { sendToAvatar("audio-level", 0); } catch {}
+    if (levelCount === 0) log("[audio-sway-live] 未收到电平，退出码:", errBuf || "(无错误输出)");
+    else log("[audio-sway-live] 已停止，累计电平帧:", levelCount);
+  });
+  log("[audio-sway-live] 已启动 WASAPI loopback 电平采集", opts.mock ? "(mock)" : "");
+  return { ok: true, live: true, py: path.basename(path.dirname(path.dirname(py))) };
+});
+
+/* ---------- MEE 精准节拍：离线分析音频 → beat 时间轴推给桌宠 ----------
+   与 audio-sway-file（ffmpeg 粗估 BPM）互补：MEE 给出更准的 BPM + beat 时间点，
+   桌宠导演层按 beats 数组做精准卡点（强弱拍左右交替）。MEE 不可用时静默降级。
+   依赖 asr/venv（已装 MEE + librosa 等）；分析是离线的，耗时数秒，非逐帧回路。 */
+safeHandle("audio-sway-mee", async (_e, filePath) => {
+  if (!filePath) {
+    try { sendToAvatar("music-beats", { bpm: 100, gain: 0, beats: null }); } catch {}
+    return { ok: true, stopped: true };
+  }
+  const abs = path.resolve(String(filePath));
+  if (!fs.existsSync(abs)) return { ok: false, error: "音频文件不存在" };
+  const py = findAsrPython();
+  const script = path.join(__dirname, "anime25d", "lib", "mee_beats.py");
+  if (!py || !fs.existsSync(script)) {
+    return { ok: false, error: "MEE 环境不可用（需 asr/venv 装好 MEE）" };
+  }
+  const result = await new Promise((resolve) => {
+    let proc;
+    try { proc = spawn(py, [script, abs], { windowsHide: true, stdio:["ignore","pipe","pipe"] }); }
+    catch (err) { resolve({ ok:false, error:String(err && err.message || err) }); return; }
+    let out = "", errBuf = "";
+    proc.stdout.on("data", (d) => { out += d.toString(); });
+    proc.stderr.on("data", (d) => { errBuf = (errBuf + d.toString()).slice(-1000); });
+    proc.on("error", (e) => resolve({ ok:false, error:String(e && e.message || e) }));
+    proc.on("close", () => {
+      try {
+        const line = out.split("\n").map(s=>s.trim()).find(s=>s.startsWith("{"));
+        if (!line) { resolve({ ok:false, error: errBuf || "MEE 无输出" }); return; }
+        resolve(JSON.parse(line));
+      } catch (e) { resolve({ ok:false, error:"解析 MEE 输出失败: " + (e && e.message) }); }
+    });
+  });
+  if (!result.ok) {
+    log("[audio-sway-mee] 失败，降级:", result.error);
+    return result;
+  }
+  /* 推精准节拍时间轴。beats 是相对音频起点的秒数组，桌宠导演层按播放进度查表。 */
+  try {
+    sendToAvatar("music-beats", {
+      bpm: result.bpm || 100,
+      gain: 1,
+      beats: result.beats && result.beats.length ? result.beats : null,
+      durationSec: result.duration,
+      confidence: result.confidence,
+    });
+  } catch {}
+  log("[audio-sway-mee] 分析完成: BPM", result.bpm, "beats", (result.beats||[]).length,
+    "置信度", result.confidence);
+  return result;
+});
+
 safeHandle("sub-burn", async (_e, payload) => {
   const p = payload && typeof payload === "object" ? payload : {};
   const rec = state.lastRecording && typeof state.lastRecording === "object" ? state.lastRecording : null;
@@ -7099,14 +9072,29 @@ safeHandle("pdf-page", async (_e, p) => {
   } catch (e2) { return { ok: false, note: (e2 && e2.message) || String(e2) }; }
 }, { ok: false, note: "PDF 取图失败" });
 
+/* 思考程度专用写通道（2026-11-19）：只接受四档白名单，不开放任意 state 写入。
+   面板改档 → 这里落盘；桥侧由面板紧接着打 /api/thinking，运行期生效。
+   回传的是落盘后的值，前端不自己猜成功没有。 */
+safeHandle("set-thinking-level", async (_e, level) => {
+  const v = safeThinkLevel(level);
+  saveState({ thinkingLevel: v });
+  return { ok: true, thinkingLevel: v };
+}, { ok: false });
+
 ipcMain.handle("get-state", () => ({
   pinned: state.pinned,
+  /* 桌面动画组：面板首帧据此画三态选中态。 */
+  animGroup: ["q", "sprite", "pack"].includes(state.animGroup) ? state.animGroup : "q",
   coordMode: state.coordMode,
   border: state.border,
+  /* 思考程度：助理 / 伙伴共用的那一档。白名单收窄后再下发，
+     免得 orb-state.json 被手工改坏后前端拿到一个没有按钮对应的值。 */
+  thinkingLevel: safeThinkLevel(state.thinkingLevel),
   /* 这两个字段一个读磁盘（头像可能是几 MB 的图）、一个访问 screen ——
      任一个抛了就会让整个 get-state reject，面板拿不到任何初始状态。
      它们都不是关键字段，失败就给空值，别拖垮整帧状态。 */
-  avatar: (() => { try { return avatarDataUrl(); } catch { return ""; } })(),
+  /* 标题栏 / 悬浮球 / 面板共用的头像：20×20 / 74×74 的小图标位。 */
+  avatar: (() => { try { return characterSyncPayload().ballAvatar; } catch { return ""; } })(),
   /* 悬浮控制条偏好：设置 › 录屏 里的皮肤 / 能量条 / 自选描边色 */
   rec: recCfg(),
   /* 录屏音频来源与摄像头小框（设置 › 录屏）：none/system/mic/mix 与形状/比例/摆位 */
@@ -7146,6 +9134,13 @@ ipcMain.handle("get-state", () => ({
     backup: slotInfo(state.vision?.backup, "backup"),
   },
   visionPresets: VISION_PRESETS,
+  /* 绘图模型：enabled 默认 false，key 只回布尔。渲染层据此决定要不要放开生图入口。 */
+  image: {
+    enabled: state.image?.enabled === true,
+    primary: imageSlotInfo(state.image?.primary, "primary"),
+    backup: imageSlotInfo(state.image?.backup, "backup"),
+  },
+  imagePresets: IMAGE_PRESETS,
   /* 首跑向导：firstRun 由 envWizardDone 反算；渲染层据此决定要不要自动弹一次，
      看完之后调用 set-wizard-done 把 envWizardDone 落盘。 */
   firstRun: !!state.firstRun,
@@ -7177,6 +9172,15 @@ function slotInfo(s, slot) {
   };
 }
 
+function imageSlotInfo(s, slot) {
+  return {
+    provider: s?.provider ?? "custom",
+    baseUrl: s?.baseUrl ?? "",
+    model: s?.model ?? "",
+    hasKey: !!(s && s.apiKey) || !!vault.hasImageKey(slot),
+  };
+}
+
 /* 密钥单独走通道：只在需要发起请求时取。slot 为 "primary" | "backup" */
 /* ---------- 自定义模型（人格台词用） ----------
  * 存在 userData/custom-model.json，**只服务于 persona_bundle 这条轻链路**。
@@ -7194,42 +9198,113 @@ function slotInfo(s, slot) {
 function cmFile() {
   return path.join(app.getPath("userData"), "custom-model.json");
 }
+
+/* 翻译模型配置（设置 › 通道 › 翻译模型）：单条 OpenAI 兼容接口。
+   明文 key 直接写进这个文件，桥读文件发请求 —— 不经渲染层、不进 HTTP。
+   留空（未填全）时桥自动跟随控制台主线路模型。 */
+function translationFile() {
+  return path.join(app.getPath("userData"), "translation-model.json");
+}
+function translationRead() {
+  let raw = {};
+  try { raw = JSON.parse(fs.readFileSync(translationFile(), "utf8")) || {}; } catch { raw = {}; }
+  return {
+    baseUrl: String(raw.baseUrl || "").trim().slice(0, 300),
+    model: String(raw.model || "").trim().slice(0, 120),
+    key: String(raw.key || ""),
+  };
+}
+const TM_MASK = "••••";
 const CM_MASK = "••••";
 
-function cmRead() {
+/* ---------- 自定义模型：支持多条（2026-11-15 用户要求） ----------
+ * 以前只存一条：{name, baseUrl, model, key}。用户配了第二个接口就没地方放，
+ * 删除键还只能挂在外面——因为它只可能删「那一条」。
+ * 现在文件是 {v:2, activeId, models:[...]}，每条自带 id，删哪条删哪条。
+ * 老格式（没有 models 数组）在**读**的时候就地升级成一条，第一次写盘时落地。 */
+function cmGenId() {
   try {
-    const o = JSON.parse(fs.readFileSync(cmFile(), "utf8")) || {};
-    return {
-      name: String(o.name || ""),
-      baseUrl: String(o.baseUrl || ""),
-      model: String(o.model || ""),
-      key: String(o.key || ""),
-      /* 缺字段按 true：老配置是在「只用来生成台词」那一版写的，没有这个字段，
-         但它对应的接口多半支持 function calling；真不支持的用户可以在弹窗里关掉。 */
-      supportsToolCall: o.supportsToolCall !== false,
-    };
-  } catch {
-    return { name: "", baseUrl: "", model: "", key: "", supportsToolCall: true };
-  }
+    if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+      return "cm-" + crypto.randomUUID().slice(0, 8);
+    }
+  } catch { /* 老内核没有 randomUUID */ }
+  return "cm-" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
 }
-
+function cmNormOne(o, fallbackId) {
+  const r = o && typeof o === "object" ? o : {};
+  return {
+    id: String(r.id || fallbackId || cmGenId()),
+    name: String(r.name || "").slice(0, 40),
+    baseUrl: String(r.baseUrl || "").trim().slice(0, 300),
+    model: String(r.model || "").trim().slice(0, 120),
+    key: String(r.key || ""),
+    /* 缺字段按 true：老配置是在「只用来生成台词」那一版写的，没有这个字段，
+       但它对应的接口多半支持 function calling；真不支持的用户可以在弹窗里关掉。 */
+    supportsToolCall: r.supportsToolCall !== false,
+  };
+}
+/** 读全部：返回 { models:[…], activeId }。任何读失败都当「一条都没有」，绝不抛。 */
+function cmReadAll() {
+  let raw = {};
+  try { raw = JSON.parse(fs.readFileSync(cmFile(), "utf8")) || {}; } catch { raw = {}; }
+  let models = [];
+  if (Array.isArray(raw.models)) {
+    models = raw.models.map((m) => cmNormOne(m)).filter((m) => m.baseUrl || m.model || m.key || m.name);
+  } else if (raw && (raw.baseUrl || raw.model || raw.key)) {
+    /* 老格式：整份文件就是一条。id 固定成 cm-legacy —— 不能每次读都随机生成一个，
+       否则「设为当前 / 删除」拿到的 id 和下一次读出来的对不上。 */
+    models = [cmNormOne(raw, "cm-legacy")];
+  }
+  let activeId = String(raw.activeId || "");
+  if (!models.some((m) => m.id === activeId)) activeId = models.length ? models[0].id : "";
+  return { models, activeId };
+}
+function cmWriteAll(all) {
+  const next = {
+    v: 2,
+    activeId: all.activeId || "",
+    models: (all.models || []).map(cmNormOne),
+  };
+  fs.mkdirSync(path.dirname(cmFile()), { recursive: true });
+  fs.writeFileSync(cmFile(), JSON.stringify(next), "utf8");
+  try { fs.chmodSync(cmFile(), 0o600); } catch { /* Windows 下可能不支持，忽略 */ }
+}
+/** 当前生效的那一条（桥只认这个：台词与后台任务都用它）。 */
 safeHandle("cm-get", () => {
-  const c = cmRead();
+  const all = cmReadAll();
+  const models = all.models.map((m) => ({
+    id: m.id,
+    name: m.name,
+    baseUrl: m.baseUrl,
+    model: m.model,
+    hasKey: !!m.key,
+    keyMask: m.key ? CM_MASK + m.key.slice(-4) : "",
+    supportsToolCall: m.supportsToolCall !== false,
+    active: m.id === all.activeId,
+  }));
+  const act = models.find((m) => m.active) || null;
   return {
     ok: true,
-    name: c.name,
-    baseUrl: c.baseUrl,
-    model: c.model,
-    hasKey: !!c.key,
-    keyMask: c.key ? CM_MASK + c.key.slice(-4) : "",
-    supportsToolCall: c.supportsToolCall !== false,
+    models,
+    activeId: all.activeId,
+    /* 兼容字段：仍代表「当前生效的那一条」，老调用点不用改。 */
+    name: act ? act.name : "",
+    baseUrl: act ? act.baseUrl : "",
+    model: act ? act.model : "",
+    hasKey: !!(act && act.hasKey),
+    keyMask: act ? act.keyMask : "",
+    supportsToolCall: act ? act.supportsToolCall : true,
   };
 }, { ok: false });
 
 safeHandle("cm-set", (_e, patch) => {
-  const cur = cmRead();
+  const all = cmReadAll();
   const p = patch && typeof patch === "object" ? patch : {};
+  const wantId = String(p.id || "");
+  const idx = wantId ? all.models.findIndex((m) => m.id === wantId) : -1;
+  const cur = idx >= 0 ? all.models[idx] : cmNormOne({}, cmGenId());
   const next = {
+    id: cur.id,
     name: String(p.name ?? cur.name).slice(0, 40),
     baseUrl: String(p.baseUrl ?? cur.baseUrl).trim().slice(0, 300),
     model: String(p.model ?? cur.model).trim().slice(0, 120),
@@ -7238,14 +9313,26 @@ safeHandle("cm-set", (_e, patch) => {
     /* 只有显式传 false 才关掉：这个开关决定它能不能接管后台任务 */
     supportsToolCall: p.supportsToolCall === undefined ? cur.supportsToolCall !== false : p.supportsToolCall !== false,
   };
+  if (idx >= 0) all.models[idx] = next;
+  else all.models.push(next);
+  /* 新增 / 显式切换都把它设为生效项；显式 makeActive:false 时保持原来那条。 */
+  if (p.makeActive !== false || !all.activeId) all.activeId = next.id;
   try {
-    fs.mkdirSync(path.dirname(cmFile()), { recursive: true });
-    fs.writeFileSync(cmFile(), JSON.stringify(next), "utf8");
-    try { fs.chmodSync(cmFile(), 0o600); } catch { /* Windows 下可能不支持，忽略 */ }
-    return { ok: true, hasKey: !!next.key, supportsToolCall: next.supportsToolCall };
+    cmWriteAll(all);
+    return { ok: true, id: next.id, activeId: all.activeId, hasKey: !!next.key, supportsToolCall: next.supportsToolCall };
   } catch (e) {
     return { ok: false, error: String((e && e.message) || e) };
   }
+}, { ok: false });
+
+/** 切换「当前使用哪一条」。不写别的东西，只改 activeId。 */
+safeHandle("cm-active", (_e, id) => {
+  const all = cmReadAll();
+  const want = String(id || "");
+  if (!all.models.some((m) => m.id === want)) return { ok: false, error: "没有这条配置" };
+  all.activeId = want;
+  try { cmWriteAll(all); return { ok: true, activeId: want }; }
+  catch (e) { return { ok: false, error: String((e && e.message) || e) }; }
 }, { ok: false });
 
 /* 清本地配置：只删文件，不碰别的，留给「取消」类操作。 */
@@ -7254,14 +9341,67 @@ safeHandle("cm-clear", () => {
   return { ok: true };
 }, { ok: false });
 
-/* 删除自定义模型：清掉 custom-model.json（面板再读时看到未配置），
-   并把桥注册进 CLI 模型清单的 ORB 条目撤回——它指向的接口已经不存在了，
-   留在清单里只会让 base url 无法解析。 */
-safeHandle("cm-del", () => {
+/* 翻译模型配置（单接口）：key 明文写文件由桥读，面板只回掩码。
+   configured = 地址+模型名+key 三者齐全，桥才走独立接口；否则跟随主线路。 */
+safeHandle("translation-get", () => {
+  const c = translationRead();
+  return {
+    ok: true,
+    baseUrl: c.baseUrl,
+    model: c.model,
+    hasKey: !!c.key,
+    keyMask: c.key ? TM_MASK + c.key.slice(-4) : "",
+    configured: !!(c.baseUrl && c.model && c.key),
+  };
+}, { ok: false });
+
+safeHandle("translation-set", (_e, patch) => {
+  const cur = translationRead();
+  const p = patch && typeof patch === "object" ? patch : {};
+  const next = {
+    baseUrl: String(p.baseUrl ?? cur.baseUrl).trim().slice(0, 300),
+    model: String(p.model ?? cur.model).trim().slice(0, 120),
+    /* key 传 null / 空 / 不传 = 保持原值，与绘图/自定义模型一致：改地址不必重填 key。 */
+    key: typeof p.key === "string" && p.key.trim() ? p.key.trim() : cur.key,
+  };
   try {
-    cliModelsDelOrb();
-    fs.unlinkSync(cmFile());
-    return { ok: true };
+    fs.mkdirSync(path.dirname(translationFile()), { recursive: true });
+    fs.writeFileSync(translationFile(), JSON.stringify(next), "utf8");
+    try { fs.chmodSync(translationFile(), 0o600); } catch {}
+    return {
+      ok: true,
+      configured: !!(next.baseUrl && next.model && next.key),
+      hasKey: !!next.key,
+    };
+  } catch (e) {
+    return { ok: false, error: String((e && e.message) || e) };
+  }
+}, { ok: false });
+
+safeHandle("translation-clear", () => {
+  try { fs.unlinkSync(translationFile()); } catch { /* 本来就没有 */ }
+  return { ok: true };
+}, { ok: false });
+
+/* 删除自定义模型（2026-11-15 支持按条删）：传 id 只删那一条，删到最后一条才清文件。
+   同时撤回桥注册进 CLI 模型清单的 ORB 条目 —— 它指向的接口已经不存在了，
+   留在清单里只会让 base url 无法解析。 */
+safeHandle("cm-del", (_e, id) => {
+  try {
+    const all = cmReadAll();
+    const want = String(id || "");
+    const rest = want ? all.models.filter((m) => m.id !== want) : [];
+    if (!want || !rest.length) {
+      /* 没指定 / 删完最后一条：整份清掉，并把 CLI 清单里的 ORB 条目撤回 */
+      cliModelsDelOrb();
+      try { fs.unlinkSync(cmFile()); } catch { /* 本来就没有 */ }
+      return { ok: true, removed: want || "", remaining: 0, activeId: "" };
+    }
+    const nextActive = all.activeId === want ? rest[0].id : all.activeId;
+    cmWriteAll({ models: rest, activeId: nextActive });
+    /* 生效项变了 → CLI 清单里那条旧注册也要撤，避免指向已删的接口 */
+    if (all.activeId === want) { try { cliModelsDelOrb(); } catch { /* 清单坏了也别挡删除 */ } }
+    return { ok: true, removed: want, remaining: rest.length, activeId: nextActive };
   } catch (e) {
     return { ok: false, error: String((e && e.message) || e) };
   }
@@ -7582,6 +9722,51 @@ safeHandle("set-vision", (_e, patch) => {
     },
   };
 }, () => ({ ok: false, error: "视觉设置保存失败（详见 .orbdata/orb.log）" }));
+
+/* 绘图模型 key：只在本进程内存里出现（面板拿去调 /api/companion/image-gen）。
+   vault 优先，state 回退（本机不支持加密迁移没跑时仍能工作）。 */
+safeHandle("get-image-key", (_e, slot) => {
+  const k = slot === "backup" ? "backup" : "primary";
+  return vault.getImageKey(k) || (state.image?.[k]?.apiKey ?? "");
+}, "");
+
+/* 绘图模型配置写入。语义与 set-vision 一致，额外约束 enabled：
+   enabled 只有显式 true 才开，默认恒 false —— 生图会外发 prompt，
+   面板的开关就是用户授权入口，绝不默认打开。 */
+safeHandle("set-image", (_e, patch) => {
+  const next = {
+    enabled: patch?.enabled === true,
+    primary: { ...(state.image?.primary || makeImageSlot("custom")) },
+    backup: { ...(state.image?.backup || makeImageSlot("custom")) },
+  };
+  for (const slot of ["primary", "backup"]) {
+    const p = patch?.[slot];
+    if (!p || typeof p !== "object") continue;
+    const merged = { ...next[slot], ...p };
+    const preset = IMAGE_PRESETS[merged.provider];
+    if (preset && merged.provider !== "custom") {
+      if (!("baseUrl" in p)) merged.baseUrl = preset.baseUrl;
+      if (!("model" in p)) merged.model = preset.model;
+      if (!("extra" in p)) merged.extra = preset.extra ? { ...preset.extra } : {};
+    }
+    if ("apiKey" in p && p.apiKey !== null) {
+      const r = vault.setImageKey(slot, typeof p.apiKey === "string" ? p.apiKey : "");
+      if (!r.ok) return { ok: false, error: "API Key 保存失败：" + (r.error || "未知原因") };
+    }
+    delete merged.apiKey;
+    next[slot] = merged;
+  }
+  saveState({ image: next });
+  return {
+    ok: true,
+    image: {
+      enabled: next.enabled,
+      primary: imageSlotInfo(next.primary, "primary"),
+      backup: imageSlotInfo(next.backup, "backup"),
+    },
+  };
+}, () => ({ ok: false, error: "绘图设置保存失败（详见 .orbdata/orb.log）" }));
+
 safeHandle("bridge-token", () => {
   /* 桥每次启动都会换令牌。原来只在启动时读一次就缓存住 ——
      桥中途被重启（手动 / 崩溃后由 start.cmd 拉起）之后，
@@ -7887,8 +10072,9 @@ async function maxModeTest(pngPath) {
         found: true, text: b.textContent.trim(), on: b.classList.contains('on'),
         aria: b.getAttribute('aria-pressed'), title: b.title,
         /* 几何留给验收：按钮该紧贴滑轨右侧（间距 6px），
-           间距异常说明 flex 布局被别的东西撑开了。 */
-        route: rect(document.getElementById('routeSlider')), max: rect(b),
+           间距异常说明 flex 布局被别的东西撑开了。
+           2026-11-19：原 routeSlider 已换成 thinkSlider（思考程度滑轨）。 */
+        think: rect(document.getElementById('thinkSlider')), max: rect(b),
         stored: (() => { try { return localStorage.getItem('orb.maxMode'); } catch { return null; } })(),
       } : { found: false };
     })()`;

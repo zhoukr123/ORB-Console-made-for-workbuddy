@@ -13,6 +13,7 @@ import { createTimingGate, createBudget, INTENT } from './timingGate.mjs';
 import { createExpressionMap } from './expressionMap.mjs';
 import { createRecallIndex } from './recallIndex.mjs';
 import { createAffectVault } from './affectVault.mjs';
+import { checkWriteback } from './memoryWriteGate.mjs';
 
 export const MODULES = Object.freeze({
   M1: 'companionMode.mjs', M2: 'temporalStore.mjs', M3: 'capabilityFlow.mjs',
@@ -29,6 +30,11 @@ export function createDigitalLife(opts = {}) {
   const flow = createCapabilityFlow();
   const budget = createBudget({ max: Number.isFinite(Number(opts.emitMax)) ? Number(opts.emitMax) : 3 });
   const timing = createTimingGate({ budget });
+  /* 2026-12-05 桌宠触摸独立预算：用户亲手摸模型是「我在陪你」的直接信号，
+     不该和节律型主动搭话抢 10 分钟 3 次额度（实测连摸 4 次就被 budget-exhausted 全拒）。
+     单独一个 10 分钟 60 次的预算 + 更短窗口，节流交给 lifeProactivity 的部位冷却去做。 */
+  const touchBudget = createBudget({ max: 60, windowMs: 10 * 60 * 1000 });
+  const touchTiming = createTimingGate({ budget: touchBudget });
   const expression = createExpressionMap();
   const recall = createRecallIndex();
   const vault = createAffectVault({ dir: typeof opts.affectDir === 'string' ? opts.affectDir : null });
@@ -63,14 +69,27 @@ export function createDigitalLife(opts = {}) {
   /* 主动表达链：M4 纯逻辑判定 → 放行才交给 M5 白名单映射。零模型调用。 */
   function chain(event, ctx = {}) {
     const c = ctx && typeof ctx === 'object' ? ctx : {};
-    const decision = timing.decide({
+    /* 触摸走独立 M4 判定 + 独立预算：只认 host 透传的 pet.touch 标记，
+       HTTP body 里的同名标记不会被采信（由 bridge 在 handler 里按事件白名单写入）。 */
+    const isTouch = c.touch === true && String(event || '') === 'pet.touch';
+    const gate = isTouch ? touchTiming : timing;
+    const decision = gate.decide({
       /* event 当等待账的 key：同一件事被压下多少次、等了多久，由它记账。 */
-      key: String(event || ''),
+      key: String(event || '') + (isTouch ? ':' + String(c.zone || 'body') : ''),
       intent: c.intent || INTENT.AMBIENT,
       value: c.value, interruption: c.interruption,
       userState: c.userState, decisionRequired: c.decisionRequired === true,
+      /* 开口频率档位（2026-11-22）：由宿主从 affectGate 读当前档位后透传，
+         digitalLife 本身不 import affectGate，仍是纯逻辑、零副作用。
+         触摸不吃「安静档」的 threshold=0.55 / budgetMax=1，用宽松的固定值，
+         节流仍由 lifeProactivity 的区域冷却 + 勿扰形态把关。 */
+      threshold: isTouch ? 0.22 : c.threshold,
+      budgetMax: isTouch ? 60 : c.budgetMax,
     });
-    const expr = decision.emit ? expression.map(event, { allowed: true }) : null;
+    /* 开场问候的多样性（2026-11-16）：上游可以从内建候选里挑一句传下来，
+       M5 会做白名单校验 —— 表里没有的字符串一律忽略，退回默认那句。
+       校验放在 M5 而不是这里，是因为「什么能当台词」只有一处说了算。 */
+    const expr = decision.emit ? expression.map(event, { allowed: true, bubble: c.bubble }) : null;
     return freeze({
       ok: true, event: String(event || ''),
       admitted: decision.emit, decision, expression: expr,
@@ -89,6 +108,14 @@ export function createDigitalLife(opts = {}) {
     const sink = o.kind === KIND.SOUL || o.kind === KIND.PRINCIPLE ? SINKS.PERSONA_WRITE : SINKS.MEMORY_APPEND;
     const g = writeAllowed(sink, o, !!(o.provenance && o.provenance.untrusted));
     if (!g.ok) return freeze({ ok: false, code: g.code, reason: g.reason });
+    /* 写回判据闸门：权限过了不代表值得长期记。超量 / 一次性内容一律明确拒写并给理由，
+       不是静默丢掉。放在 store.append 之前，拒绝时一个字节都不落盘。 */
+    const w = checkWriteback(o, opts.writeLimits);
+    if (!w.ok) {
+      return freeze({ ok: false, code: w.code, reason: w.reason, writeback: freeze({
+        lines: w.lines, bytes: w.bytes, items: w.items, limit: w.limit,
+      }) });
+    }
     return store.append(o);
   }
 

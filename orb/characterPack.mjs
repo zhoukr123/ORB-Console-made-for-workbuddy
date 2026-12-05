@@ -6,6 +6,11 @@
  *   即使个人零营收也需逐作品审核签约，小规模豁免不适用；而 ORB 会对外开源分发。
  *   所以这条路改走**零第三方 SDK**：把 ORB 已有的角色表情系统开放成包。
  *
+ * 2026-11-21 补 Live2D 档：口径仍然是「只做接口契约，不碰 SDK」——
+ * Live2D 官方 Cubism SDK 要求逐作品授权，ORB 不能内嵌；但包契约与 SDK 无关，
+ * 所以把 .moc3 / .model3.json 作为一类「模型档」接进来，魔数校验 + 体积分档 +
+ * external 写帧通道全部复用 VRM 那套，渲染仍然交给外部 host。
+ *
  * 关键发现（决定了本模块的形态）：
  *   ball.html 早就有完整的角色系统 —— GIF_SRC 七张内置动图、IDLE_POOL 待机抽签袋、
  *   AFFINITY 六种人格的偏好映射、onAvatar 换底图、onCharacter 传开关与时长表。
@@ -43,10 +48,14 @@ export const RENDERER = Object.freeze({
   EXTERNAL: 'external',
   /* VRM 模型包：契约先行，渲染外置。不装 three.js，不跑 WebGL。 */
   VRM: 'vrm',
+  /* Live2D 模型包：同样契约先行。.moc3 只认魔数、不碰 Cubism SDK；
+     渲染交给外部 host 写帧，ORB 只显示最新一帧。 */
+  LIVE2D: 'live2d',
 });
 
-/* 受支持的全部模型扩展名，与 checkEntry 的 MODEL_EXT 同源。 */
-export const MODEL_KEYS = Object.freeze(['.vrm']);
+/* 模型档全部扩展名：.vrm 是单文件容器；.moc3 是 Live2D 核心二进制；
+   .model3.json 是 Cubism 的模型描述入口（ORB 不解析它，只把它当清单路径认）。 */
+export const MODEL_KEYS = Object.freeze(['.vrm', '.moc3', '.model3.json']);
 
 /** 表情键。前七个与 ball.html 内置的完全同名，这样用户包可以只覆盖其中几张。 */
 export const EXPR = Object.freeze([
@@ -62,7 +71,7 @@ export const LIMITS = Object.freeze({
      全屏待机 GIF 压实后常在 4~6MB，卡 4MB 会让正经的包装不上。 */
   maxEntryBytes: 8 * 1024 * 1024,
   maxTotalBytes: 24 * 1024 * 1024,
-  /* VRM 单独一档：一个 .vrm 连带内嵌贴图常在 20~60MB，塞进 8MB 等于把这条路封死。
+  /* 模型单独一档（VRM 的 .vrm / Live2D 的 .moc3 连带贴图）：常在 20~60MB，塞进 8MB 等于把这条路封死。
      整包上限也随之抬高 —— 但只在这个包里真有 .vrm 时才用高的一档，
      纯图片包仍然受 24MB 约束，不给它顺带放宽的机会。 */
   maxModelBytes: 64 * 1024 * 1024,
@@ -90,8 +99,37 @@ export const DENY = Object.freeze({
 const IMG_EXT = new Set(['.png', '.gif', '.webp', '.jpg', '.jpeg', '.bmp', '.avif']);
 /* 3D 模型：目前只认 VRM（glTF 2.0 的扩展容器）。不做别的格式 ——
    多一种格式就多一套解析器，而我们连 VRM 自己都不解析，只校验魔数。 */
-const MODEL_EXT = new Set(['.vrm']);
+const MODEL_EXT = new Set(['.vrm', '.moc3']);
 const MANIFEST_NAMES = ['orb.character.json', 'character.json'];
+
+/* 每种模型档的 model 入口：VRM 指向 .vrm 容器，Live2D 指向 .model3.json
+   （Cubism 标准入口，内部再引用 .moc3 与贴图）。其余档位不许写 model。 */
+const MODEL_ENTRY_EXT = Object.freeze({ [RENDERER.VRM]: '.vrm', [RENDERER.LIVE2D]: '.model3.json' });
+const modelEntryExt = (renderer) => MODEL_ENTRY_EXT[renderer] || '';
+const hasEntryExt = (name, ext) => ext === '.model3.json'
+  ? /\.model3\.json$/i.test(String(name))
+  : path.extname(String(name)).toLowerCase() === ext;
+
+/* VRM 1.0 的 VRMC_vrm.meta 里这些许可标志是机器可读的。ORB 不解析模型内部，
+   但允许包作者在清单里显式声明一份，供分发前核对。只保留认识的值，
+   未知值丢弃（向前兼容新版本规范），不为难包作者。 */
+const LICENSE_ENUM = Object.freeze({
+  avatarPermission: ['onlyAuthor', 'onlySeparatelyLicensedPerson', 'everyone'],
+  commercialUsage: ['personalNonProfit', 'personalProfit', 'corporation'],
+  creditNotation: ['required', 'unnecessary'],
+  allowRedistribution: ['required', 'unnecessary'],
+  modification: ['prohibited', 'allowModification', 'allowModificationRedistribution'],
+});
+function normalizeLicense(raw) {
+  const out = {};
+  for (const [k, allowed] of Object.entries(LICENSE_ENUM)) {
+    const v = str(raw[k]);
+    if (allowed.includes(v)) out[k] = v;
+  }
+  const url = str(raw.otherLicenseUrl);
+  if (/^https?:\/\//i.test(url) && url.length <= 500) out.otherLicenseUrl = url;
+  return out;
+}
 
 /* 一旦出现就直接判整包不可装：不是"忽略这个文件"，是"这个包不可信"。
    理由：一个正经角色包没有理由携带可执行内容，出现了就不是手滑。 */
@@ -143,7 +181,7 @@ export function checkEntry(rel, bytes) {
     return { ok: false, code: DENY.SCRIPT, reason: '角色包不允许携带可执行内容（' + ext + '）：' + p };
   }
   const size = num(bytes);
-  /* VRM 是 glTF 二进制容器，本身是数据不是可执行体，但一个模型连带内嵌贴图
+  /* 模型本体（VRM 的 .vrm / Live2D 的 .moc3）是数据不是可执行体，但连带贴图
      轻松 20~60MB —— 拿图片的 8MB 卡它就是"正经包一律装不上"。所以单独一档。 */
   const isModel = MODEL_EXT.has(ext);
   const cap = isModel ? LIMITS.maxModelBytes : LIMITS.maxEntryBytes;
@@ -265,19 +303,36 @@ export function parseManifest(raw) {
     expressions[k] = p;
   }
 
-  /* model：VRM 包必填，其余档位不许写 —— 写了就是"说着是图片包却带了 3D 模型"，
+  /* model：VRM / Live2D 包必填，其余档位不许写 —— 写了就是"说着是图片包却带了模型"，
      这种含糊状态会让渲染分支判不清到底听谁的。 */
   const modelRaw = m.model == null ? '' : String(m.model).trim();
   const model = modelRaw ? safeRel(modelRaw) : '';
   if (modelRaw && !model) return { ok: false, code: DENY.BAD_PATH, reason: 'model 路径不安全' };
-  if (model && !MODEL_EXT.has(path.extname(model).toLowerCase())) {
-    return { ok: false, code: DENY.BAD_EXT, reason: 'model 只支持 ' + MODEL_KEYS.join('/') + '，收到：' + model };
+  const wantExt = modelEntryExt(renderer);
+  if (wantExt) {
+    if (!model) {
+      return { ok: false, code: DENY.BAD_FIELD, reason: 'renderer 是 ' + renderer + ' 就必须给 model（' + wantExt + ' 文件）' };
+    }
+    if (!hasEntryExt(model, wantExt)) {
+      return { ok: false, code: DENY.BAD_EXT, reason: 'model 只支持 ' + wantExt + '，收到：' + model };
+    }
+  } else if (model) {
+    return { ok: false, code: DENY.BAD_FIELD, reason: '只有 vrm / live2d 档才能带 model（收到：' + model + '）' };
   }
-  if (renderer === RENDERER.VRM && !model) {
-    return { ok: false, code: DENY.BAD_FIELD, reason: 'renderer 是 vrm 就必须给 model（.vrm 文件）' };
+
+  /* moc：Live2D 必填，指向 .moc3 核心二进制；ORB 不解析它，只在 validate 时查魔数。
+     其余档位写了就拒 —— 跟 model 同理，不许出现"半个模型"的含糊包。 */
+  const mocRaw = m.moc == null ? '' : String(m.moc).trim();
+  const moc = mocRaw ? safeRel(mocRaw) : '';
+  if (mocRaw && !moc) return { ok: false, code: DENY.BAD_PATH, reason: 'moc 路径不安全' };
+  if (renderer === RENDERER.LIVE2D && !moc) {
+    return { ok: false, code: DENY.BAD_FIELD, reason: 'renderer 是 live2d 就必须给 moc（.moc3 文件）' };
   }
-  if (model && renderer !== RENDERER.VRM) {
-    return { ok: false, code: DENY.BAD_FIELD, reason: '包里带了 .vrm，renderer 必须写成 "vrm"' };
+  if (moc && renderer !== RENDERER.LIVE2D) {
+    return { ok: false, code: DENY.BAD_FIELD, reason: '只有 live2d 档才能带 moc（收到：' + moc + '）' };
+  }
+  if (moc && path.extname(moc).toLowerCase() !== '.moc3') {
+    return { ok: false, code: DENY.BAD_EXT, reason: 'moc 只支持 .moc3，收到：' + moc };
   }
 
   /* 至少要有一个能显示的东西，否则装上去是个空壳。
@@ -285,13 +340,20 @@ export function parseManifest(raw) {
      vrm 同样例外，但要求更明确 —— ORB 不渲染模型，所以必须给出**看得见的东西**：
      要么一张 base 占位图，要么声明 external 让它接受外部写帧。两者都没有就拒，
      理由写清楚，别让用户装完盯着一个空白的球猜。 */
+  /* EXTERNAL 档无条件拿写帧通道（没写 external 也给默认约定）；
+     VRM / Live2D 必须显式声明 external 才借这条通道 —— 它们默认走 base 占位图。 */
   const wantsExternalChannel = renderer === RENDERER.EXTERNAL
-    || (renderer === RENDERER.VRM && m.external && typeof m.external === 'object');
+    || ((renderer === RENDERER.VRM || renderer === RENDERER.LIVE2D)
+      && m.external && typeof m.external === 'object');
   const hasSomething = !!base || Object.keys(expressions).length > 0 || wantsExternalChannel;
   if (!hasSomething) {
     if (renderer === RENDERER.VRM) {
       return { ok: false, code: DENY.NO_ENTRY,
         reason: 'VRM 包要给出显示方式：要么一张 base 占位图，要么声明 external 接受外部渲染器写帧（ORB 不自带 3D 引擎）' };
+    }
+    if (renderer === RENDERER.LIVE2D) {
+      return { ok: false, code: DENY.NO_ENTRY,
+        reason: 'Live2D 包要给出显示方式：要么一张 base 占位图，要么声明 external 接受外部渲染器写帧（ORB 不自带 Live2D SDK）' };
     }
     return { ok: false, code: DENY.NO_ENTRY, reason: '包内既没有 base 也没有 expressions，装上会是一个空壳' };
   }
@@ -321,6 +383,8 @@ export function parseManifest(raw) {
   /* external：用户自己的渲染器。这里只存"约定"，不执行任何东西。
      VRM 包可以借这条通道 —— 这正是"只做接口"的落点：模型交给外部 host 渲染成帧。 */
   const extIn = m.external && typeof m.external === 'object' ? m.external : {};
+  /* 许可声明：VRM / Live2D 模型包可附，其余档位忽略。只做契约记录，不解析模型内部。 */
+  const licenseIn = m.license && typeof m.license === 'object' ? m.license : null;
   const external = wantsExternalChannel
     ? {
       pattern: str(extIn.pattern) || 'frame.png',
@@ -334,7 +398,7 @@ export function parseManifest(raw) {
     ok: true,
     manifest: Object.freeze({
       schema: SCHEMA,
-      id, name, renderer, base, model,
+      id, name, renderer, base, model, moc,
       version: str(m.version).slice(0, 20),
       author: str(m.author).slice(0, 40),
       note: str(m.note).slice(0, 120),
@@ -343,6 +407,12 @@ export function parseManifest(raw) {
       affinity: Object.freeze(affinity),
       loopMs: Object.freeze(loopMs),
       external: external ? Object.freeze(external) : null,
+      /* 许可声明：只做契约记录，不解析模型内部。分发前可据此核对。 */
+      license: licenseIn ? Object.freeze(normalizeLicense(licenseIn)) : null,
+      /* 模型版本标记：装包时从模型文件探测写入，供面板提示宿主兼容性。
+         VRM：'0.x' / '1.0' / 'unknown'；Live2D：4（Cubism 主版本）。 */
+      vrmVersion: ['0.x', '1.0'].includes(str(m.vrmVersion)) ? str(m.vrmVersion) : '',
+      cubism: num(m.cubism) === 4 ? 4 : 0,
       /* 装进来的包一律标 user：以后要区分"内置"与"用户装的"，靠这个字段。 */
       origin: 'user',
     }),
@@ -358,6 +428,7 @@ export function checkCompleteness(manifest, files) {
   const missing = [];
   if (manifest.base && !set.has(manifest.base)) missing.push(manifest.base);
   if (manifest.model && !set.has(manifest.model)) missing.push(manifest.model);
+  if (manifest.moc && !set.has(manifest.moc)) missing.push(manifest.moc);
   for (const k of Object.keys(manifest.expressions || {})) {
     const p = manifest.expressions[k];
     if (!set.has(p)) missing.push(p);
@@ -379,6 +450,7 @@ export function builtinManifest() {
     name: 'ORB 原生',
     renderer: RENDERER.ANIM,
     base: 'icon.png',
+    model: '', moc: '',
     version: '1',
     author: 'ORB',
     note: '',
@@ -402,6 +474,8 @@ export function builtinManifest() {
     }),
     loopMs: Object.freeze({}),
     external: null,
+    license: null,
+    vrmVersion: '', cubism: 0,
     origin: 'builtin',
   });
 }
@@ -414,6 +488,8 @@ export function summaryOf(m) {
     version: m.version, author: m.author,
     base: m.base ? true : false,
     model: m.model ? true : false,
+    moc: m.moc ? true : false,
+    license: !!m.license,
     expressions: Object.keys(m.expressions || {}).length,
     idlePool: (m.idlePool || []).length,
     hasExternal: !!m.external,
@@ -432,8 +508,107 @@ export function looksLikeVrm(buf) {
     && buf.readUInt32LE(4) === 2;          // glTF 版本 2（VRM 0.x / 1.0 都基于它）
 }
 
+/**
+ * Live2D .moc3 魔数校验：Cubism 核心模型二进制前 4 字节是 ASCII "MOC3"。
+ * 跟 VRM 一样只查这一个字段 —— 不解析模型、不碰 SDK、不渲染。
+ */
+export function looksLikeMoc3(buf) {
+  return Buffer.isBuffer(buf) && buf.length >= 4
+    && buf.readUInt32LE(0) === 0x33434f4d;  // "MOC3" little-endian
+}
+
+/**
+ * 解析 Cubism 模型描述文件（*.model3.json）里 FileReferences 的资源引用。
+ *
+ * 为什么需要：市面主流 Live2D 包全是「一个 .model3.json + 一堆贴图/物理/动作」，
+ * 入口 JSON 通过相对路径引用它们。以前 ORB 只查清单里显式列的 base/model/moc，
+ * 于是「清单写了 model3.json、但里面引用的 3 张贴图根本没打进包」这种包会装成功，
+ * 到外部 host 那边白屏 —— 用户完全不知道该往哪查。现在装机前就把引用对账一遍。
+ *
+ * 边界：只读这份描述性 JSON，不碰 .moc3 二进制、不解析动作曲线、不引 Cubism SDK。
+ * 每个引用都过 safeRel，因此不能借 .. 逃出包目录；只收相对路径，绝对/网络路径一律拒。
+ *
+ * @returns {{ok:true, refs:string[]} | {ok:false, code:string, reason:string}}
+ */
+export function parseModel3Refs(buf) {
+  let doc;
+  try {
+    doc = JSON.parse(Buffer.isBuffer(buf) ? buf.toString('utf8') : String(buf || ''));
+  } catch {
+    return { ok: false, code: DENY.BAD_FIELD, reason: '模型描述文件不是合法 JSON' };
+  }
+  if (!doc || typeof doc !== 'object' || Array.isArray(doc)) {
+    return { ok: false, code: DENY.BAD_FIELD, reason: '模型描述文件必须是对象' };
+  }
+  const refs = [];
+  const seen = new Set();
+  const add = (raw) => {
+    const s = str(raw);
+    if (!s) return;
+    /* Cubism 4 用 FileReferences；Cubism 3 也有同名结构，两者字段名一致。 */
+    const safe = safeRel(s);
+    if (!safe) return;   // 非法路径不进 refs，交给外层按"引用缺失"拒绝
+    if (!seen.has(safe)) { seen.add(safe); refs.push(safe); }
+  };
+  const fr = doc.FileReferences;
+  if (!fr || typeof fr !== 'object' || Array.isArray(fr)) {
+    return { ok: false, code: DENY.BAD_FIELD, reason: '模型描述文件缺少 FileReferences' };
+  }
+  add(fr.Moc);
+  if (Array.isArray(fr.Textures)) fr.Textures.forEach(add);
+  add(fr.Physics);
+  add(fr.Pose);
+  add(fr.Display);   // cdi3.json 是显示辅助文件，写了就要求包里有
+  /* Motions 是「动作组名 -> 动作对象数组」，Expressions 是对象数组。 */
+  for (const val of Object.values(fr.Motions && typeof fr.Motions === 'object' ? fr.Motions : {})) {
+    if (!Array.isArray(val)) continue;
+    for (const it of val) if (it && typeof it === 'object') add(it.File);
+  }
+  if (Array.isArray(fr.Expressions)) {
+    for (const it of fr.Expressions) if (it && typeof it === 'object') add(it.File);
+  }
+  return { ok: true, refs };
+}
+
+/**
+ * 从 VRM 的 glTF 二进制容器里读版本标记。
+ *
+ * glTF 2.0 容器布局：12 字节头（magic/version/length）+ 若干 chunk，
+ * 每个 chunk = 4 字节长度 + 4 字节类型（'JSON' 或 'BIN\0'）+ 数据。
+ * 只读第一个 JSON chunk 的 extensionsUsed / extensionsRequired 两个字符串数组，
+ * 判断声明的是 VRM 0.x（"VRM"）还是 VRM 1.0（"VRMC_vrm"），不解析骨骼/材质/表情。
+ * 拿不到就返回 ''（未知），不因此拒绝装包 —— 版本提示是给用户看的，不是闸门。
+ */
+export function detectVrmVersion(buf) {
+  if (!looksLikeVrm(buf)) return '';
+  try {
+    const total = buf.readUInt32LE(8);
+    if (total < 20 || total > buf.length) return '';
+    let off = 12;
+    while (off + 8 <= Math.min(total, buf.length)) {
+      const len = buf.readUInt32LE(off);
+      const type = buf.toString('ascii', off + 4, off + 8);
+      const start = off + 8;
+      if (!len || start + len > Math.min(total, buf.length)) break;
+      if (type === 'JSON') {
+        const doc = JSON.parse(buf.toString('utf8', start, start + len));
+        const flags = [].concat(
+          Array.isArray(doc.extensionsUsed) ? doc.extensionsUsed : [],
+          Array.isArray(doc.extensionsRequired) ? doc.extensionsRequired : [],
+        ).map(str);
+        if (flags.includes('VRMC_vrm')) return '1.0';
+        if (flags.includes('VRM')) return '0.x';
+        return '';
+      }
+      off = start + len;
+    }
+  } catch { /* 容器损坏就当版本未知，不拦包 */ }
+  return '';
+}
+
 export default {
   SCHEMA, RENDERER, EXPR, EXPR_IDS, EXPR_OPTIONAL, LIMITS, DENY, MODEL_KEYS,
   safeRel, checkEntry, checkPack, locateManifest, namesHaveManifest, parseManifest,
-  checkCompleteness, builtinManifest, summaryOf, looksLikeVrm,
+  checkCompleteness, builtinManifest, summaryOf, looksLikeVrm, looksLikeMoc3,
+  parseModel3Refs, detectVrmVersion,
 };

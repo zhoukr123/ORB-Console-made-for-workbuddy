@@ -100,6 +100,26 @@ export const PRESSURE_WEIGHT = 0.40;
 export const JUST_SPOKE_MS = 8 * 60 * 1000;
 export const JUST_SPOKE_PENALTY = 0.20;
 
+/* ── 事件型独立口径（2026-11-14，主动开口改造第 3 条）─────────────────────
+ * 之前所有事件共用一条曲线：value 主要来自「沉默压力」（按 awayMs 累积）、
+ * interruption 由 awayMs 压低。于是「刚交互过但恰好发生了正事」永远过不了
+ * M4 的 0.35 阈值 —— 伙伴只能干等空闲，这是「不像真人」的根因。
+ *
+ * 现在分两条：
+ *   · ambient 三件套（time.tick / time.period-change / user.idle-long）：
+ *     **完全保留**原公式（awayMs → idle → cost，pressureTerm 抬 value），
+ *     既有的首句时点 / 人格 / 深夜契约一个字都不动；
+ *   · 内容事件（user.return / task.milestone / task.done / affect.mood-shift）：
+ *     awayMs 完全不参与。value 由事件先验 × 接受率 × 人格 + 新鲜度加成，
+ *     interruption 由 userState / 时段 / 刚说过话 / 事件是否陈旧决定。
+ *     说一件正事的基础打断成本比闲聊低（0.30 vs 0.55），但事过境迁会涨回去。
+ * 所有硬闸（quiet / dnd / JUST_SPOKE / decision-required / M4 预算）一视同仁。 */
+export const AMBIENT_EVENTS = freeze(['time.tick', 'time.period-change', 'user.idle-long']);
+export const EVENT_FRESH_MS = 2 * 60 * 1000;    // 2 分钟内的事件算「刚发生」
+export const EVENT_BASE_COST = 0.30;
+export const EVENT_STALE_COST = 0.15;           // 陈旧事件再提，额外打扰
+export const EVENT_FRESH_BONUS = 0.15;          // 新鲜事件的价值加成
+
 export function createConsequenceModel(opts = {}) {
   const clock = typeof opts.clock === 'function' ? opts.clock : () => Date.now();
   let forecasts = 0;
@@ -137,6 +157,10 @@ export function createConsequenceModel(opts = {}) {
     const g = prior ? prior.gain : 0.30;
     const baseAccept = prior ? prior.accept : 0.35;
     const lossSilent = decisionRequired ? DECISION_LOSS_SILENT : (prior ? prior.lossSilent : 0.05);
+    /* 只有「真实发生的内容事件」走新口径；未知事件 / ambient 一律走旧曲线。 */
+    const eventDriven = !!prior && !AMBIENT_EVENTS.includes(event);
+    const freshnessMs = Math.max(0, num(o.freshnessMs, 0));
+    const fresh = clamp01(1 - freshnessMs / EVENT_FRESH_MS);
 
     /* 历史实测接受率：样本 ≥3 才混，且只占四成 —— 少量样本不该推翻先验。 */
     const hist = o.history && typeof o.history === 'object' ? o.history : null;
@@ -150,7 +174,12 @@ export function createConsequenceModel(opts = {}) {
        与「等几分钟就该有反应」的直觉差了一个量级。 */
     const awayMin = Math.max(0, num(sense.awayMs, 0) / 60000);
     const idle = clamp01((awayMin - 3) / 4);         // 离开 3min 起算，7min 达满
-    let cost = quiet ? 0.90 : (0.55 - 0.45 * idle);
+    /* 事件型不看「安静了多久」：说一件正事的成本只取决于时段 / 用户状态 /
+       刚说过话 / 这件事是不是还新鲜。事过境迁再提，成本涨回去。 */
+    let cost;
+    if (quiet) cost = 0.90;
+    else if (eventDriven) cost = EVENT_BASE_COST + EVENT_STALE_COST * (1 - fresh);
+    else cost = 0.55 - 0.45 * idle;
     if (dnd) cost = 1;
     const sinceSpoke = lastSpokeAt ? Math.max(0, at - lastSpokeAt) : Infinity;
     if (sinceSpoke < JUST_SPOKE_MS) cost = clamp01(cost + JUST_SPOKE_PENALTY);
@@ -162,22 +191,25 @@ export function createConsequenceModel(opts = {}) {
       Math.max(0, num(sense.awayMs, PRESSURE_FULL_MS)),
     );
     const pressure = Number.isFinite(sinceContact) ? clamp01(sinceContact / PRESSURE_FULL_MS) : 1;
+    /* 事件型不靠「沉默压力」抬价值：有事说事，不是憋久了才说。 */
+    const effectivePressure = eventDriven ? 0 : pressure;
 
     /* G4 动机偏差：-1（完全不想说）→ +1（很想说），只挪 ±0.12，动机不能覆盖后果。 */
     const bias = Math.max(-1, Math.min(1, num(o.motive && o.motive.bias, 0)));
     /* 人格因子：谁在说，影响「说出来值多少」与「打扰感多重」，不动任何硬闸。 */
     const personaId = String(o.persona || '').trim();
     const profile = personaProfile(personaId);
-    const pressureTerm = PRESSURE_WEIGHT * pressure * (1 + 0.3 * bias) * profile.gain;
+    const pressureTerm = PRESSURE_WEIGHT * effectivePressure * (1 + 0.3 * bias) * profile.gain;
 
     const expectedGain = g * accept * profile.gain;
     const costEff = clamp01(cost * profile.cost);
     const regretSpeak = expectedGain - costEff * (1 - accept);
     const regretSilent = -lossSilent;
 
-    /* 折回 M4 的两个输入：value 是「说出来值多少（含沉默压力）」，
-       interruption 就是代价。M4 的 score = value − 0.6*interruption 仍是最终裁判。 */
-    const value = clamp01(expectedGain + pressureTerm);
+    /* 折回 M4 的两个输入：value 是「说出来值多少（ambient 含沉默压力，
+       事件型含新鲜度加成）」，interruption 就是代价。
+       M4 的 score = value − 0.6*interruption 仍是最终裁判。 */
+    const value = clamp01(expectedGain + (eventDriven ? EVENT_FRESH_BONUS * fresh : pressureTerm));
     const interruption = costEff;
 
     let verdict = VERDICT.HOLD;
@@ -202,7 +234,9 @@ export function createConsequenceModel(opts = {}) {
       lossSilent: round(lossSilent),
       regretSpeak: round(regretSpeak), regretSilent: round(regretSilent),
       regret: round(regretSpeak - regretSilent),
-      pressure: round(pressure), pressureTerm: round(pressureTerm),
+      pressure: round(effectivePressure), pressureTerm: round(pressureTerm),
+      /* 口径可审计：是不是事件型、事件多新鲜、以及 awayMs 有没有参与。 */
+      eventDriven, freshnessMs, freshness: round(fresh), awayMsUsed: !eventDriven,
       motiveBias: round(bias),
       confidence: observed == null ? 'prior-only' : 'prior+history',
       samples: hist && Number.isFinite(Number(hist.samples)) ? Number(hist.samples) : 0,
@@ -230,4 +264,5 @@ const round = (v) => Math.round(v * 1000) / 1000;
 export default {
   createConsequenceModel, PRIOR, EVENT_IDS, VERDICT, REASON,
   DECISION_LOSS_SILENT, PRESSURE_FULL_MS, PRESSURE_WEIGHT,
+  AMBIENT_EVENTS, EVENT_FRESH_MS, EVENT_BASE_COST, EVENT_STALE_COST, EVENT_FRESH_BONUS,
 };

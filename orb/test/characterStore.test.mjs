@@ -10,7 +10,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { createCharacterStore, mimeOf, BUILTIN_ID, STAGING_DIR } from '../characterStore.mjs';
+import { createCharacterStore, mimeOf, BUILTIN_ID, BUILTIN_ANIME25D_ID, STAGING_DIR } from '../characterStore.mjs';
 import { SCHEMA, RENDERER, DENY } from '../characterPack.mjs';
 
 const tmpRoot = () => fs.mkdtempSync(path.join(os.tmpdir(), 'orb-char-'));
@@ -46,9 +46,10 @@ test('CS-1 装机成功并在列表里带上内置包', () => {
     assert.equal(r.summary.expressions, 0);
 
     const list = store.list();
-    assert.equal(list.length, 2, '内置 + 用户各一条');
+    assert.equal(list.length, 3, '两个内置 + 用户一条');
     assert.equal(list[0].id, BUILTIN_ID, '内置永远排第一，用户不该看到空列表');
-    assert.equal(list[1].id, 'cute-cat');
+    assert.equal(list[1].id, BUILTIN_ANIME25D_ID, '第二内置包紧跟其后');
+    assert.equal(list[2].id, 'cute-cat');
     assert.equal(store.exists('cute-cat'), true);
     assert.ok(fs.existsSync(path.join(root, 'cute-cat', 'face.png')));
   } finally { fs.rmSync(root, { recursive: true, force: true }); }

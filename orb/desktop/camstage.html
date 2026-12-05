@@ -69,6 +69,22 @@
     font-size: 10.5px; color: rgba(255, 255, 255, .55); white-space: nowrap;
     pointer-events: none;
   }
+  /* ---------- 真实摄像头预览（preview 模式）----------
+     默认隐藏，只有 getUserMedia 成功才显示。镜像只作用这一层（摆位剪影不翻）。
+     object-fit:cover 铺满框不留黑边；圆角由 render() 按当前形状同步写内联。
+     pointer-events:none —— 不抢 frame 上的拖动 / 手柄事件。 */
+  #camLive {
+    position: absolute; left: 0; top: 0; width: 100%; height: 100%;
+    display: none; object-fit: cover; transform: scaleX(-1);
+    pointer-events: none;
+  }
+  /* preview 模式：只留一个干净的摄像头小框。工具条 / 操作条 / 手柄 / 范围框 /
+     字幕框这些摆位 UI 全部收起；frame 仍可拖动（沿用现有 pointerdown → startMove），
+     但手柄没了就不能缩放，也不会再回传 cam-stage-done。
+     用 !important 压住 renderScope() 在 resize 时可能重新写回的 display:block。 */
+  body.preview #bar, body.preview #acts, body.preview #scope,
+  body.preview #scopeLb, body.preview #subFrame,
+  body.preview #frame .hd { display: none !important; }
   /* 框太小时把剪影与标签藏掉，免得糊成一团 */
   #frame.tiny .sil, #frame.tiny .tag { display: none; }
 
@@ -220,6 +236,7 @@
   <div id="scopeLb">录制范围（小框只能摆在这块里）</div>
 
   <div id="frame" tabindex="0" role="application" aria-label="摄像头小框：拖动移动，拖四边四角调大小">
+    <video id="camLive" autoplay muted playsinline></video>
     <div class="sil">
       <svg width="46" height="46" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="12" cy="7.6" r="3.3"/><path d="M4.6 20.6c0-3.5 3.3-5.8 7.4-5.8s7.4 2.3 7.4 5.8v.4H4.6Z"/></svg>
     </div>
@@ -258,6 +275,10 @@
   var sizeTx = document.getElementById('sizeTx');
   var infoEl = document.getElementById('info');
   var subFrameEl = document.getElementById('subFrame');
+  var camLiveEl = document.getElementById('camLive');
+
+  var previewMode = false;   /* init.mode === 'preview'：录制期间的常驻摄像头预览 */
+  var camStream = null;      /* getUserMedia 拿到的流，stopCam() 负责停 track */
 
   var MIN = 28;              /* 再小就没法抓手柄了 */
   var SNAP = 12;             /* 贴边吸附距离（CSS px） */
@@ -325,7 +346,11 @@
     frameEl.style.top = box.t + 'px';
     frameEl.style.width = box.w + 'px';
     frameEl.style.height = box.h + 'px';
-    frameEl.style.borderRadius = shape === 'circle' ? '50%' : (shape === 'round' ? '16px' : '3px');
+    var radius = shape === 'circle' ? '50%' : (shape === 'round' ? '16px' : '3px');
+    frameEl.style.borderRadius = radius;
+    /* video 自己按同一形状裁切：frame 不能用 overflow:hidden（手柄贴在框外），
+       只能让预览层自己带圆角。layout 模式下 video 隐藏，写它也无害。 */
+    if (camLiveEl) camLiveEl.style.borderRadius = radius;
     frameEl.classList.toggle('circle', shape === 'circle');
     frameEl.classList.toggle('tiny', box.w < 90 || box.h < 70);
 
@@ -509,6 +534,9 @@
   /* ---------------- 收尾 ---------------- */
   function finish(kind) {
     if (done) return;
+    /* preview 常驻窗不回传结果：Enter / Esc / 右键 / 完成按钮统统无效，
+       避免误触覆盖 recCam（主进程还有一道忽略 preview 的兜底）。 */
+    if (previewMode) return;
     if (kind === 'ok') {
       if (box.w < 8 || box.h < 8) return;
       done = true;
@@ -540,6 +568,69 @@
     }
     done = true;
     window.orb.done({ kind: 'cancel' });
+  }
+
+  /* ---------------- 真实摄像头预览（preview 模式）---------------- */
+
+  /** 停掉所有 track 并断开 video。窗口关闭（beforeunload / pagehide / unload）
+      与 cam-preview-close 导致的窗口销毁都会走到这里，摄像头指示灯不会常亮。 */
+  function stopCam() {
+    try {
+      if (camStream && camStream.getTracks) {
+        camStream.getTracks().forEach(function (t) { try { t.stop(); } catch (e) {} });
+      }
+    } catch (e) {}
+    camStream = null;
+    try {
+      if (camLiveEl) {
+        if (camLiveEl.pause) { try { camLiveEl.pause(); } catch (e) {} }
+        camLiveEl.srcObject = null;
+      }
+    } catch (e) {}
+  }
+
+  /** 取流 / 权限失败时优雅降级：停流、藏 video、恢复原来的剪影 + 一句简短提示。
+      绝不抛未捕获异常，也绝不留白屏。 */
+  function showFallback(hint) {
+    stopCam();
+    if (camLiveEl) camLiveEl.style.display = 'none';
+    var sil = frameEl.querySelector('.sil');
+    var tag = document.getElementById('camTag');
+    /* 内联 display 覆盖 #frame.tiny .sil/.tag 的 display:none，保证降级看得见 */
+    if (sil) sil.style.display = 'block';
+    if (tag) { tag.style.display = 'block'; tag.textContent = hint || '摄像头画面（取流失败）'; }
+  }
+
+  async function startCam(s) {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      showFallback('当前环境不支持摄像头预览'); return;
+    }
+    var id = String((s && s.deviceId) || '');
+    var video = { width: 640, height: 480 };
+    if (id) video.deviceId = { exact: id };   /* 没选设备就走系统默认 */
+    try {
+      var stream = await navigator.mediaDevices.getUserMedia({ video: video, audio: false });
+      camStream = stream;
+      camLiveEl.srcObject = stream;
+      camLiveEl.style.display = 'block';
+      /* 真实画面到位后才藏剪影 / 标签：取流失败时它们还要负责兜底显示 */
+      var sil = frameEl.querySelector('.sil');
+      var tag = document.getElementById('camTag');
+      if (sil) sil.style.display = 'none';
+      if (tag) tag.style.display = 'none';
+      try { await camLiveEl.play(); } catch (e) {}   /* autoplay 被拦也不致白屏 */
+    } catch (e) {
+      showFallback('摄像头画面（权限未开或设备被占用）');
+    }
+  }
+
+  /** 进入 preview 模式：收起摆位 UI，启动真实画面，挂上卸载清理。 */
+  function enterPreviewMode(s) {
+    document.body.classList.add('preview');
+    startCam(s);
+    window.addEventListener('beforeunload', stopCam);
+    window.addEventListener('pagehide', stopCam);
+    window.addEventListener('unload', stopCam);
   }
 
   /* ---------------- 事件 ---------------- */
@@ -666,6 +757,7 @@
     H = document.documentElement.clientHeight || window.innerHeight;
     var p = (window.orb && window.orb.init) ? window.orb.init() : Promise.resolve(null);
     Promise.resolve(p).then(function (s) {
+      previewMode = !!(s && s.mode === 'preview');
       sf = (s && Number(s.sf)) > 0 ? Number(s.sf) : (window.devicePixelRatio || 1);
       /* 设备名由面板经 IPC 传入（这一页仍不采集摄像头），让用户确认摆的是哪颗。 */
       var camTag = document.getElementById('camTag');
@@ -733,6 +825,7 @@
 
       render();
       frameEl.focus();
+      if (previewMode) enterPreviewMode(s);
     });
   }
   boot();

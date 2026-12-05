@@ -247,6 +247,30 @@ test('OT-16 两条对话出口都登记「我答应的事」，只登记不催',
   assert.match(src, /thread: thSlot/);
 });
 
+test('OT-19 流式出口的线程登记不得引用只存在于非流式作用域的 chatText', () => {
+  /* 2026-11-14 修的真实 bug：流式出口写的是 `title: chatText || guarded.text`，
+     而 chatText 只在非流式那个 handler 里声明过 —— ReferenceError 被外层 catch 吞掉，
+     于是**默认路径**（面板默认走 SSE）从来没登记过一次「我答应的事」，
+     用户听到「我这就去查」之后账本永远是空的。这类错误静态审查看不见，只能靠断言锁。 */
+  const src = read('bridge.mjs');
+  const lines = src.split('\n');
+  /* 必须定位真正的路由声明行：12758 行的注释里也提到了这个路径字符串，
+     用裸 includes 会命中注释、把整个非流式 handler 切进来，误判 title: chatText。 */
+  const streamLine = lines.findIndex((l) => l.includes('if (url.pathname === "/api/companion/chat/stream"'));
+  assert.ok(streamLine >= 0, '找不到流式路由');
+  /* 按语义边界切到下一个路由，而非固定行数 —— handler 里每加一段逻辑都不该让断言漂移。 */
+  let streamEnd = lines.length;
+  for (let i = streamLine + 1; i < lines.length; i += 1) {
+    if (lines[i].includes('if (url.pathname ===')) { streamEnd = i; break; }
+  }
+  const streamBody = lines.slice(streamLine, streamEnd).join('\n');
+  assert.match(streamBody, /let thSlot = null;/, '流式出口要有线程槽位');
+  assert.doesNotMatch(streamBody, /title:\s*chatText\b/,
+    '流式作用域没有 chatText，引用会抛 ReferenceError 并被 catch 吞掉');
+  assert.match(streamBody, /title: String\(\(b && b\.text\) \|\| ""\)/,
+    '线程标题要取请求体里的用户原话');
+});
+
 test('OT-17 端点齐全：GET 查账本，POST 才能改；清空必须显式 confirm', () => {
   const src = read('bridge.mjs');
   assert.match(src, /url\.pathname === "\/api\/companion\/life\/threads" && req\.method === "GET"/);

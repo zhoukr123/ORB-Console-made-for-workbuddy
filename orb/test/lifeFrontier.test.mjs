@@ -9,7 +9,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { describe as describeGap, dayPart, gapBand, humanize } from '../temporalGap.mjs';
+import { describe as describeGap, dayPart, gapBand, humanize, clock, CLOCK_RULE } from '../temporalGap.mjs';
 import { valenceOf, moodDelta, debias, DEBIAS_AT } from '../moodCongruence.mjs';
 import { choose as chooseRegulation, FAMILY, RUMINATION_TURNS } from '../emotionRegulation.mjs';
 import { plan as planWander, quotaLeft, ENGINE, POLICY } from '../mindWander.mjs';
@@ -73,6 +73,77 @@ test('TG-3 一天八段各有行为含义，不把凌晨当白天', () => {
   assert.equal(dayPart(at(14)).id, 'afternoon');
   assert.equal(dayPart(at(23)).id, 'late-night');
   assert.match(dayPart(at(3)).note, /凌晨|不是常态|还醒着/);
+});
+
+/* TG-4~6（2026-11-16，用户截图实测）：系统托盘 00:35，Orb 却说「凌晨四点」。
+   根因是注入段只给「后半夜」这种标签、没有绝对钟点，模型自己换算错了。 */
+test('TG-4 绝对时钟固定 UTC+8：给钟点真源，不依赖宿主 TZ', () => {
+  /* 2026-11-15T16:35:00Z = 北京时间 11-16 00:35 */
+  const t = Date.parse('2026-11-15T16:35:00Z');
+  const c = clock(t);
+  assert.equal(c.hhmm, '00:35');
+  assert.equal(c.date, '2026-11-16');
+  assert.equal(c.weekday, '周一');
+  assert.equal(c.hour, 0);
+  assert.equal(c.minute, 35);
+  assert.match(c.text, /2026 年 11 月 16 日（周一）00:35/);
+  assert.match(c.text, /后半夜/);
+  assert.match(c.text, /UTC\+8/);
+  /* 同一个时间戳，无论宿主 TZ 怎么设，结果都一样（用 UTC 方法算的）。 */
+  assert.equal(clock(t).text, c.text);
+});
+
+test('TG-5 首次对话也带时钟，并有「不许自行换算」的硬约束', () => {
+  const t = Date.parse('2026-11-15T16:35:00Z');
+  const first = describeGap({ now: t, lastChatAt: 0 });
+  assert.equal(first.firstTalk, true);
+  assert.equal(first.clock.hhmm, '00:35');
+  assert.match(first.note, /\[本地时钟\]/);
+  assert.match(first.note, /00:35/);
+  assert.match(first.note, /不要自行换算/);
+  assert.match(first.note, /凌晨四点/, '反例要写进禁令里，模型才知道不能这么说');
+  /* 原有的首次禁令不能丢。 */
+  assert.match(first.note, /不要说「好久不见」/);
+
+  const again = describeGap({ now: t, lastChatAt: t - 20 * MIN });
+  assert.equal(again.clock.hhmm, '00:35');
+  assert.match(again.note, /\[本地时钟\]/);
+  assert.match(again.note, /00:35/);
+  assert.match(again.note, /距上次对话 20 分钟/);
+  assert.match(CLOCK_RULE, /不要自行换算/);
+});
+
+test('TG-6 桥的注入链路：两条聊天出口都带本地时钟，主动开口也有', () => {
+  const bridge = read('bridge.mjs');
+  /* import 必须是 clock + CLOCK_RULE，不能只用 dayPart。 */
+  assert.match(bridge, /import \{ describe as describeGap, clock as clockNow, CLOCK_RULE \} from "\.\/temporalGap\.mjs";/);
+  /* 用户发话路径：groundingForChat 里的 timeBlock 来自 describeGap。 */
+  assert.match(bridge, /const gap = describeGap\(\{ now: Date\.now\(\), lastChatAt, prevChatAt \}\);/);
+  assert.match(bridge, /timeBlock = '\[会话时间 · 事实\] ' \+ gap\.note/);
+  /* 主动开口路径：此前完全没有时间块，单独补一条带 CLOCK_RULE 的。 */
+  assert.match(bridge, /const clockBlock = '\[本地时钟 · 事实\] ' \+ clk\.text \+ '。' \+ CLOCK_RULE/);
+  /* 2026-12-05：开口理由 proactiveContext 钉首位防尾部截断，clockBlock 跟在其后。 */
+  assert.match(bridge, /const gb = \[proactiveContext\(it, proactiveDecision\), clockBlock, st\.block/);
+});
+
+/* TG-7（2026-11-18 用户截图实测）：本地 13:00 发消息，模型说「下午三点半」。
+   根因是 system 只给数字钟点 13:31，模型自己做 24h→12h 换算时按「13→三点」猜错。
+   修法：clock() 直接给可照抄的中文口语说法，并把这两类实测错例写进禁令。 */
+test('TG-7 绝对时钟带口语钟点真源：13:31 → 下午一点三十一分，不许换算成三点半', () => {
+  const t131 = Date.parse('2026-11-18T05:31:00Z');   // 北京时间 13:31
+  const c = clock(t131);
+  assert.equal(c.hhmm, '13:31');
+  assert.equal(c.spoken, '下午一点三十一分');
+  assert.match(c.text, /13:31（下午一点三十一分）/);
+  /* 整点 / 凌晨 / 晚上三界都要对，防止口语换算在边界翻车。 */
+  assert.equal(clock(Date.parse('2026-11-18T05:00:00Z')).spoken, '下午一点整');
+  assert.equal(clock(Date.parse('2026-11-18T04:00:00Z')).spoken, '中午十二点整');
+  assert.equal(clock(Date.parse('2026-11-18T11:00:00Z')).spoken, '晚上七点整');
+  assert.equal(clock(Date.parse('2026-11-15T16:35:00Z')).spoken, '凌晨十二点三十五分');
+  /* 禁令里必须有这两条实测错例，模型才知道不能那么说。 */
+  assert.match(CLOCK_RULE, /下午三点半/);
+  assert.match(CLOCK_RULE, /凌晨四点/);
+  assert.match(CLOCK_RULE, /不要自行换算/);
 });
 
 /* ---------------- 心境一致性检索 ---------------- */

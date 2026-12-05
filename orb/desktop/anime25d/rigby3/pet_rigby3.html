@@ -1,0 +1,336 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>ORB · 2.5D 骨骼版（2D 父子层级 FK / 原色手臂）</title>
+<style>
+  html,body{margin:0;background:transparent;overflow:hidden;width:100vw;height:100vh;}
+  #stage{position:absolute;inset:0;}
+  canvas{display:block;}
+</style>
+</head>
+<body>
+<div id="stage"></div>
+<script src="pixi.min.js"></script>
+<script>
+/* ============================================================
+   ORB 2.5D 骨骼版（第三引擎 / L3 自由肢体）
+   2026-12-04 重写：从「手工整层图 + 坏骨架 world 矩阵反算」改为
+     · 精确 pivot 的 2D 父子层级 FK（肩→肘→腕，等同 Spine 的骨骼
+       world transform 层级驱动，符合官方运行时附件渲染规范）
+     · 6 段原色素材（白泡泡袖 + 肤色），颜色直接取原画，不反转
+     · drawOrder 由父子层级 + 插入位置控制（前发盖住低位手臂）
+     · 静止时与原始 1024 立绘逐像素对齐
+   不再加载 rigby 骨架数据做姿态反算——那份 autorig 的 setup 姿态
+   本身错乱（脸眼分离/手臂朝上）+ IK 把手臂拉回，是错乱根因。
+   精确 pivot 保留自 rigby_fk_table.json（已标定验证）。
+   ============================================================ */
+(function(){
+  'use strict';
+  var W=1024,H=1024,CX=512,CY=512,D2R=Math.PI/180;
+  var app, bodyLayer, ready=false;
+  var fullSprites={}, hairFrontSprite=null;
+  var arm={};                       // arm[side] = {sh,el,wr,us,fs,hs}
+  var target={rot:0,dx:0,dy:0}, cur={rot:0,dx:0,dy:0};
+  var armTarget={l:{u:0,f:0,h:0},r:{u:0,f:0,h:0}};
+  var armCur={l:{u:0,f:0,h:0},r:{u:0,f:0,h:0}};
+  var timers=[], lastGesture='', exprTilt=0, energy=0.5;
+  var t0=performance.now();
+  /* 阻尼弹簧状态：{v} 为角速度。肩→肘→腕用不同刚度形成错峰传导，过渡柔和。 */
+  var armVel={l:{u:0,f:0,h:0},r:{u:0,f:0,h:0}};
+  var SPRING={u:{k:0.16,d:0.72},f:{k:0.13,d:0.76},h:{k:0.11,d:0.80}};
+
+  /* 精确关节 pivot（画布 y↓），来自 rigby_fk_table.json */
+  var PIV={
+    l:{u:[501.1,225.1],f:[510.7,329.1],h:[540.6,459.1]},
+    r:{u:[379.9,219.6],f:[356.3,330.5],h:[315.6,455.6]}
+  };
+  /* 素材交叉绑定：骨骼 l 在画面右(x≈501)→arm_r 素材；r 在画面左(x≈380)→arm_l */
+  var FILE={l:'arm_r',r:'arm_l'};
+
+  function clamp(v,a,b){return v<a?a:(v>b?b:v);}
+  function lerp(a,b,t){return a+(b-a)*t;}
+  function num(v,d){v=Number(v);return isFinite(v)?v:d;}
+
+  /* ---------- 手势角度表（rigby_fk_table.json，已标定；符号由层级 FK 取反） ---------- */
+  var GESTURES={
+    rest:            {side:'-',sh:0,el:0},
+    cheer_l:         {side:'l',sh:-70,el:-98},
+    cheer:           {side:'l',sh:-70,el:-98},
+    point_front:     {side:'r',sh:-38,el:-70},
+    hands_on_hips_l: {side:'l',sh:36,el:6},
+    hands_on_hips_r: {side:'r',sh:-36,el:-8},
+    hands_on_hips:   {side:'b',sh:36,el:6},
+    arms_cross_l:    {side:'l',sh:100,el:-120},
+    arms_cross_r:    {side:'r',sh:-94,el:120},
+    arms_cross:      {side:'b',sh:100,el:-120},
+    facepalm:        {side:'r',sh:-66,el:-146},
+    hand_cheek:      {side:'l',sh:36,el:126},
+    hand_heart:      {side:'r',sh:32,el:-140},
+    wipe_tear:       {side:'r',sh:-48,el:-140},
+    cover_mouth:     {side:'r',sh:6,el:-162},
+    hair_tuck:       {side:'r',sh:-64,el:-120}
+  };
+  /* 原语 → 手势：agent 只输出语义原语，这里做白名单映射，不硬编码互动触发。 */
+  var PRIM_GESTURE={
+    wave_l:'cheer_l', arm_r_wave:'cheer_l', arm_l:'cheer_l', arm_r:'cheer_l',
+    arm_both:'cheer', arm_small:'cheer_l', clap:'cheer', cheer:'cheer',
+    point_front:'point_front', hands_on_hips:'hands_on_hips', arms_cross:'arms_cross',
+    facepalm:'facepalm', hand_cheek:'hand_cheek', hand_heart:'hand_heart',
+    wipe_tear:'wipe_tear', cover_mouth:'cover_mouth', hair_tuck:'hair_tuck'
+  };
+  var EMOTION={
+    happy:{tilt:2}, excited:{tilt:4}, gentle:{tilt:-1}, shy:{tilt:-4},
+    think:{tilt:3}, sad:{tilt:-3}, surprise:{tilt:5}, neutral:{tilt:0}
+  };
+  var LOW_GESTURES={rest:1,hands_on_hips:1,hands_on_hips_l:1,hands_on_hips_r:1,arms_cross:1,arms_cross_l:1,arms_cross_r:1};
+
+  async function load(){
+    var doc={};
+    try{var res=await fetch('project.json');if(res.ok)doc=await res.json();}catch(e){}
+
+    app=new PIXI.Application();
+    await app.init({width:W,height:H,backgroundAlpha:0,antialias:true,resolution:1});
+    document.getElementById('stage').appendChild(app.canvas);
+    fitCanvas(); window.addEventListener('resize',fitCanvas);
+    bodyLayer=new PIXI.Container();
+    app.stage.addChild(bodyLayer);
+
+    /* 主体全画布图层（原立绘，静止逐像素对齐）；小附件隐藏。 */
+    var images=(doc.images||[]).map(function(im){return im.name;});
+    if(!images.length){images=['hair back','leg','skirt','torso','neck','head','eye white','pupil','eyelash','brow','mouth close','hair front'];}
+
+    /* 需要的全画布大图：head/hair 等；其余小件跳过。 */
+    var want={};
+    images.forEach(function(n){want[n]=true;});
+    var order=['hair back','leg','skirt','torso','neck','head','eye white','pupil','eyelash','brow','mouth close','hair front'];
+    var jobs=order.map(function(n){return PIXI.Assets.load('images/'+n+'.png').then(function(t){return {n:n,t:t};}).catch(function(){return null;});});
+    var loaded=(await Promise.all(jobs)).filter(Boolean);
+    loaded.forEach(function(o){
+      var sp=new PIXI.Sprite(o.t);sp.anchor.set(0,0);
+      bodyLayer.addChild(sp);fullSprites[o.n]=sp;
+    });
+    hairFrontSprite=fullSprites['hair front']||null;
+
+    /* 6 段原色手臂：2D 父子层级 FK。 */
+    /* 关节垫：从原素材实心区采样的圆形羽化贴图，覆盖刚体旋转的切口缝隙，
+       按 Spine「圆形收尾」原则让肩/肘/腕过渡圆润。side l 在画面右→joint_r*。 */
+    var jointNames=['joint_ru','joint_rf','joint_rh','joint_lu','joint_lf','joint_lh'];
+    var texJobs=[];
+    ['l','r'].forEach(function(side){
+      ['upperarm','forearm','hand'].forEach(function(seg){
+        texJobs.push(PIXI.Assets.load('arms/'+FILE[side]+'_'+seg+'.png'));
+      });
+    });
+    jointNames.forEach(function(n){texJobs.push(PIXI.Assets.load('arms/'+n+'.png'));});
+    var tex=(await Promise.all(texJobs));
+    var armTex=tex.slice(0,6), jointTex={};
+    jointNames.forEach(function(n,i){jointTex[n]=tex[6+i];});
+    var ti=0;
+    ['l','r'].forEach(function(side){
+      var p=PIV[side], jp=(side==='l'?'r':'l');
+      var sh=new PIXI.Container();sh.position.set(p.u[0],p.u[1]);
+      /* 肩垫：不随上臂旋转，留在肩 pivot 覆盖肩接缝 */
+      var ju=new PIXI.Sprite(jointTex['joint_'+jp+'u']);ju.anchor.set(0.5);sh.addChild(ju);
+      var us=new PIXI.Sprite(armTex[ti++]);us.pivot.set(p.u[0],p.u[1]);sh.addChild(us);
+      var el=new PIXI.Container();el.position.set(p.f[0]-p.u[0],p.f[1]-p.u[1]);sh.addChild(el);
+      var jf=new PIXI.Sprite(jointTex['joint_'+jp+'f']);jf.anchor.set(0.5);el.addChild(jf);
+      var fs=new PIXI.Sprite(armTex[ti++]);fs.pivot.set(p.f[0],p.f[1]);el.addChild(fs);
+      var wr=new PIXI.Container();wr.position.set(p.h[0]-p.f[0],p.h[1]-p.f[1]);el.addChild(wr);
+      var jh=new PIXI.Sprite(jointTex['joint_'+jp+'h']);jh.anchor.set(0.5);wr.addChild(jh);
+      var hs=new PIXI.Sprite(armTex[ti++]);hs.pivot.set(p.h[0],p.h[1]);wr.addChild(hs);
+      arm[side]={sh:sh,el:el,wr:wr,us:us,fs:fs,hs:hs};
+    });
+    reorderArms('behind');
+
+    app.ticker.add(render);
+    ready=true; window.__rigby3Ready=true;
+    try{
+      var qs=new URLSearchParams(location.search);
+      var gq=qs.get('gesture'); if(gq) setGesture(gq);
+      var aq=qs.get('arm'); if(aq){var ap=aq.split(':');setArm(ap[0]||'l',{u:ap[1],f:ap[2],h:ap[3]||0});}
+      if(qs.get('test')==='1') window.__rigby3Test={rot:0,dx:0,dy:0};
+      if(qs.get('debug')==='1'){
+        var d=document.createElement('pre');
+        d.style.cssText='position:fixed;left:8px;top:8px;z-index:99;background:#000b;color:#0f0;font:12px monospace;white-space:pre;';
+        document.body.appendChild(d);
+        setInterval(function(){d.textContent=JSON.stringify(debugState(),null,1);},160);
+      }
+    }catch(e){}
+    window.__rigby3={
+      app:app, layer:bodyLayer, setGesture:setGesture, clearGesture:clearGesture, setArm:setArm,
+      poseArm:poseArm, turn:turn, reset:reset, playDsl:playDsl, state:debugState
+    };
+    document.dispatchEvent(new CustomEvent('rigby3:ready'));
+  }
+
+  function fitCanvas(){
+    if(!app)return;
+    var c=app.canvas, vw=innerWidth, vh=innerHeight, s=Math.min(vw/W,vh/H);
+    c.style.position='absolute';
+    c.style.left=((vw-W*s)/2)+'px'; c.style.top=((vh-H*s)/2)+'px';
+    c.style.width=(W*s)+'px'; c.style.height=(H*s)+'px';
+  }
+
+  /* drawOrder：低位手势手臂在前发之后（被头发盖住）；抬手/触脸提到最前。 */
+  function reorderArms(mode){
+    if(!bodyLayer) return;
+    var chains=[];
+    ['l','r'].forEach(function(side){chains.push(arm[side]&&arm[side].sh);});
+    chains=chains.filter(Boolean);
+    chains.forEach(function(sh){
+      if(sh.parent===bodyLayer) bodyLayer.removeChild(sh);
+    });
+    var idx=mode==='above'
+      ? bodyLayer.children.length
+      : (hairFrontSprite&&hairFrontSprite.parent===bodyLayer?bodyLayer.getChildIndex(hairFrontSprite):bodyLayer.children.length);
+    chains.forEach(function(sh){
+      bodyLayer.addChildAt(sh,clamp(idx,0,bodyLayer.children.length)); idx++;
+    });
+  }
+
+  function setArm(side,angles){
+    if(!armTarget[side]) return;
+    armTarget[side].u=clamp(num(angles.u,0),-150,150);
+    armTarget[side].f=clamp(num(angles.f,0),-160,160);
+    armTarget[side].h=clamp(num(angles.h,0),-90,90);
+  }
+
+  function setGesture(name,opts){
+    name=String(name||'rest');
+    var g=GESTURES[name]||GESTURES.rest;
+    lastGesture=name;
+    var sh=num(opts&&opts.sh,g.sh), el=num(opts&&opts.el,g.el);
+    var both=(g.side==='b'), amp=num(opts&&opts.amp,1);
+    var l=(g.side==='l'||both)?{u:sh*amp,f:el*amp,h:0}:{u:0,f:0,h:0};
+    var r=(g.side==='r'||both)?{u:sh*amp,f:el*amp,h:0}:{u:0,f:0,h:0};
+    if(both){r={u:-sh*amp,f:-el*amp,h:0};}
+    setArm('l',l); setArm('r',r);
+    reorderArms(LOW_GESTURES[name]?'behind':'above');
+  }
+  function clearGesture(){
+    lastGesture='';
+    setArm('l',{u:0,f:0,h:0}); setArm('r',{u:0,f:0,h:0});
+    reorderArms('behind');
+  }
+  function clearTimers(){
+    for(var i=0;i<timers.length;i++) clearTimeout(timers[i]);
+    timers=[];
+  }
+  /* agent 的 motion-dsl 只给语义原语；这里按时窗映射到骨骼角度。 */
+  function playDsl(dsl){
+    if(!dsl||!Array.isArray(dsl.parts)) return;
+    clearTimers();
+    var exp=String(dsl.expression||'').toLowerCase();
+    if(EMOTION[exp]) exprTilt=EMOTION[exp].tilt;
+    var picked=null;
+    dsl.parts.forEach(function(p){
+      var name=Array.isArray(p)?p[0]:(p&&p.prim);
+      var g=PRIM_GESTURE[String(name||'')];
+      if(!g) return;
+      var amp=Array.isArray(p)?num(p[1],1):num(p&&p.amp,1);
+      var at=clamp(num(Array.isArray(p)?p[2]:(p&&(p.at!==undefined?p.at:p.start)),0),0,3.5);
+      var dur=clamp(num(Array.isArray(p)?p[3]:(p&&(p.dur!==undefined?p.dur:p.duration)),1.5),0.4,4);
+      if(!picked||at<picked.at) picked={g:g,amp:amp,at:at,dur:dur};
+    });
+    if(!picked) return;
+    timers.push(setTimeout(function(){setGesture(picked.g,{amp:picked.amp});},picked.at*1000));
+    timers.push(setTimeout(function(){clearGesture();},(picked.at+picked.dur)*1000+60));
+  }
+
+  function setPose(name,delta){
+    if(delta&&typeof delta.rot==='number') target.rot=clamp(delta.rot*0.6,-20,20);
+    if(name&&GESTURES[name]) setGesture(name);
+  }
+  function poseArm(side,deg){
+    var s=String(side||'').toLowerCase();
+    s=(s.charAt(0)==='r')?'r':'l';
+    var d=clamp(num(deg,0),-90,90);
+    setArm(s,{u:-d*0.6,f:-d*0.3,h:0});
+  }
+  function turn(ax){ target.rot=clamp(ax*14,-14,14); }
+  function reset(){ clearTimers(); target.rot=0; target.dx=0; target.dy=0; clearGesture(); }
+
+  function debugState(){
+    return {
+      ready:ready, gesture:lastGesture,
+      armTarget:JSON.parse(JSON.stringify(armTarget)),
+      armCur:JSON.parse(JSON.stringify(armCur)),
+      bodyRot:cur.rot
+    };
+  }
+
+  function render(){
+    if(!ready) return;
+    if(window.__rigby3Test){
+      var q=window.__rigby3Test;
+      target.rot=num(q.rot,0); target.dx=num(q.dx,0); target.dy=num(q.dy,0);
+      if(q.arm){ setArm('l',q.arm.l||{u:0,f:0,h:0}); setArm('r',q.arm.r||{u:0,f:0,h:0}); }
+    }else{
+      var t=(performance.now()-t0)/1000;
+      var IMP=window.OrbImprov||null;
+      var mic=IMP&&IMP.microLayer?IMP.microLayer(t,{micro:1,weight:0.6,energy:energy,following:false}):null;
+      var sway=mic?(mic.ParamAngleZ||0):0.18*Math.sin(t*0.43);
+      var breath=mic?(mic.ParamBreath||0):Math.sin(t*1.2);
+      target.rot=clamp(exprTilt+sway*6,-14,14);
+      target.dy=breath*1.5;
+    }
+    cur.rot=lerp(cur.rot,target.rot,0.12);
+    cur.dx=lerp(cur.dx,target.dx,0.12);
+    cur.dy=lerp(cur.dy,target.dy,0.12);
+    bodyLayer.pivot.set(CX,CY);
+    bodyLayer.position.set(CX+cur.dx,CY+cur.dy);
+    bodyLayer.rotation=cur.rot*D2R;
+
+    ['l','r'].forEach(function(side){
+      ['u','f','h'].forEach(function(seg){
+        var s=SPRING[seg], c=armCur[side][seg], tgt=armTarget[side][seg];
+        var v=armVel[side][seg]+(tgt-c)*s.k;
+        v*=s.d;                                  // 阻尼，抑制过冲
+        armVel[side][seg]=v;
+        armCur[side][seg]=c+v;
+      });
+      var a=arm[side], c=armCur[side];
+      if(!a) return;
+      /* 层级 FK：肩→肘→腕；角度取反（rigby_fk_table 视觉角 → PIXI 旋转方向）。 */
+      a.sh.rotation=-c.u*D2R;
+      a.el.rotation=-c.f*D2R;
+      a.wr.rotation=-c.h*D2R;
+    });
+  }
+
+  /* ---------- 与主进程的事件桥：动作由控制台 agent 决定，页面只执行 ---------- */
+  var ORB=(typeof orb!=='undefined'&&orb)?orb:null;
+  if(ORB&&typeof ORB.onMotionDsl==='function') ORB.onMotionDsl(function(dsl){ playDsl(dsl); });
+  if(ORB&&typeof ORB.onGesture==='function') ORB.onGesture(function(id){
+    var g=String(id||'');
+    if(GESTURES[g]) setGesture(g);
+    else if(PRIM_GESTURE[g]) setGesture(PRIM_GESTURE[g]);
+  });
+  (function(){
+    if(ORB&&typeof ORB.onCharacterExpression==='function'){
+      ORB.onCharacterExpression(function(ev){
+        if(!ev) return;
+        var e=EMOTION[ev.expression]||EMOTION.neutral; exprTilt=e.tilt;
+      });
+    }
+    if(ORB&&typeof ORB.onPetAffect==='function'){
+      ORB.onPetAffect(function(s){
+        if(!s||typeof s!=='object') return;
+        var a=Number(s.arousal); if(isFinite(a)) energy=clamp(0.5+a*0.4,0.2,1);
+      });
+    }
+  })();
+
+  load().catch(function(e){
+    window.__rigby3Err=e.message;
+    console.error('[rigby3]',e);
+    var d=document.createElement('pre');
+    d.style.cssText='position:fixed;left:8px;top:8px;z-index:99;background:#000b;color:#f44;font:13px monospace;white-space:pre-wrap;max-width:90vw;';
+    d.textContent='[rigby3] '+e.message+'\n'+(e.stack||'');
+    document.body.appendChild(d);
+  });
+})();
+</script>
+</body>
+</html>

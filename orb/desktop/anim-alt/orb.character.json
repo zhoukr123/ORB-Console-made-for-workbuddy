@@ -1,0 +1,27 @@
+{
+  "schema": "orb-character/1",
+  "id": "seqframe-hailunna",
+  "name": "娘化版",
+  "renderer": "anim",
+  "base": "static/pet_idle.png",
+  "model": "",
+  "moc": "",
+  "version": "1",
+  "author": "ORB",
+  "note": "透明序列帧娘化版；助理/伙伴共用。",
+  "expressions": {
+    "greet": "anim/1795494037367.webp",
+    "think": "anim/1795494041306.webp",
+    "shy": "anim/1795494048787.webp",
+    "done": "anim/1795494057343.webp",
+    "loading": "anim/1795494061618.webp",
+    "sleep": "anim/1795504175933.webp",
+    "nod": "anim/1795505110563.webp"
+  },
+  "idlePool": [
+    "greet",
+    "loading",
+    "shy",
+    "sleep"
+  ]
+}

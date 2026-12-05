@@ -151,6 +151,22 @@ test("不存在的文件：如实说明，不抛异常", async () => {
   assert.match(r.note, /读不到/);
 });
 
+test("网页链接：识别为 url，不当本地文件报『文件被删』", async () => {
+  /* 用户贴 B 站视频链接，旧代码拿 fsp.stat("https://…BV1t7…") 读盘，
+     失败后报「文件读不到（可能已被删除或无权限）」，误导用户以为文件丢了。
+     链接必须走网页读取通道，探针只识别、不读盘、不误报。 */
+  for (const url of [
+    "https://www.bilibili.com/video/BV1t7DFBzE6z?vd_source=43b01ee187d0f3fdf8f1aac413888f9",
+    "http://example.com/page",
+  ]) {
+    const r = await probe(url);
+    assert.equal(r.kind, "url", url);
+    assert.equal(r.readable, false);
+    assert.doesNotMatch(r.note, /已被删除|无权限/);
+    assert.match(r.note, /网页链接/);
+  }
+});
+
 test("批量：顺序与数量稳定", async () => {
   const dir = tmp();
   const files = ["1.txt", "2.txt", "3.txt"].map((n) => {

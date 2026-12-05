@@ -60,10 +60,18 @@ test("新栏目控件齐全，API Key 输入框是 password 且默认关闭说�
   }
   assert.match(pane, /<input id="st-key" type="password"/);
   assert.match(pane, /<select id="st-provider"/);
-  assert.match(pane, /结构化搜索|独立于浏览器通道/);
+  /* 用户 2026-11-16 明确要求删掉这几句：它们是内部实现口径，
+     不是所有用户都需要知道的东西。浏览器通道那条已有自己的说明，
+     检索工具不再重复「结构化搜索 · 独立于浏览器通道」。 */
+  for (const banned of [
+    '独立于浏览器通道',
+    '不读取本机 dsh 凭据库',
+    '供「搜一下',
+    '形状对不上会如实返回空结果',
+  ]) {
+    assert.ok(!pane.includes(banned), `检索工具栏目不应再出现内部口径：${banned}`);
+  }
   assert.match(pane, /保存后需重启 ORB 控制台生效/);
-  assert.match(pane, /不读取本机 dsh 凭据库/);
-  assert.match(pane, /零外发、零计费/);
   for (const provider of ["anysearch", "deepseek", "zhipu", "baidu", "custom"]) {
     assert.ok(pane.includes(`value="${provider}"`), `缺少服务商 ${provider}`);
   }
@@ -92,8 +100,11 @@ test("AnySearch 排服务商第一位，且选项标签不再夹带额度宣传"
   for (const banned of ["每日免费", "2000", "免 Key", "匿名", "次/天", "QPS"]) {
     assert.ok(!pane.includes(banned), `栏目里不应再出现额度/免 Key 宣传：${banned}`);
   }
-  assert.match(PANEL, /ks\.textContent = v\.hasKey \? \('已保存 ' \+ \(v\.keyMask \|\| '••••'\)\) : '未保存'/,
-    "Key 状态只如实说保存没保存");
+  /* 用户 2026-11-16 再次确认：没必要把 Key 展示出来（连「••••0f8a」都不要）。
+     状态文案只回答「存没存」，掩码本身也是凭据线索，不该出现在面板上。 */
+  assert.match(PANEL, /ks\.textContent = v\.hasKey \? '已保存' : '未保存'/,
+    "Key 状态只如实说保存没保存，不展示掩码");
+  assert.ok(!/keyMask/.test(PANEL), "面板不该再消费 keyMask");
 });
 
 test("测试按钮：与视觉模型同一套入口，真发一次请求但不把 Key 交给桥", () => {

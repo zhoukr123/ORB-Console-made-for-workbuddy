@@ -40,6 +40,14 @@ export const ARTIFACT_ORIGINS = Object.freeze({
 
 export const ACCEPTANCE_SECTIONS = Object.freeze(["what", "entry", "how"]);
 
+/* 候选语义（2026-11-17 P1-1）：只给现有闸门一个具名状态，不新建候选模块/闸门。
+ * generated / imported 在人工确认前一律 candidate_ready，不能注册为可执行能力。 */
+export const CANDIDATE_STATUS = Object.freeze({
+  NONE: "",
+  READY: "candidate_ready",
+  ADOPTED: "adopted",
+});
+
 export const GATE_CODES = Object.freeze({
   BAD_ARTIFACT: "bad-artifact",
   BAD_ORIGIN: "bad-origin",
@@ -53,6 +61,7 @@ export const GATE_CODES = Object.freeze({
   RESTART_REQUIRED: "restart-required",
   RESTART_NOT_REVERIFIED: "restart-not-reverified",
   NOT_ALLOWLISTED: "not-allowlisted",
+  CANDIDATE_NOT_ADOPTED: "candidate-not-adopted",
 });
 
 const DANGEROUS_CAPABILITIES = Object.freeze([
@@ -101,7 +110,7 @@ export function createArtifactGate(opts = {}) {
   // 单调递增计数器，仅通过 stats() 以快照形式对外暴露。
   const state = { validated: 0, accepted: 0, failed: 0, restartPending: 0 };
 
-  function failure(checks, reasons, code, needsRestart = false) {
+  function failure(checks, reasons, code, needsRestart = false, candidate = {}) {
     state.failed += 1;
     if (code === GATE_CODES.RESTART_REQUIRED) state.restartPending += 1;
     return {
@@ -110,6 +119,7 @@ export function createArtifactGate(opts = {}) {
       checks: { ...checks },
       needsRestart,
       reasons: reasons.slice(),
+      ...candidate,
     };
   }
 
@@ -134,6 +144,19 @@ export function createArtifactGate(opts = {}) {
     const originObj = isPlainObject(origin) ? origin : null;
     const originKind =
       typeof origin === "string" ? origin : originObj ? origin.kind : undefined;
+
+    /* 只有 generated / imported 是外部候选；builtin 随包发布，天然已生效。
+       adoptedBy 必须来自明确的人工确认，危险能力审批 approvedBy 不在此偷偷复用。 */
+    const needsCandidate = originKind === ARTIFACT_ORIGINS.GENERATED ||
+      originKind === ARTIFACT_ORIGINS.IMPORTED;
+    const adoptedBy = String(c.candidateApprovedBy || "").trim();
+    const candidateFields = Object.freeze({
+      candidateState: needsCandidate
+        ? (adoptedBy ? CANDIDATE_STATUS.ADOPTED : CANDIDATE_STATUS.READY)
+        : CANDIDATE_STATUS.NONE,
+      executable: !needsCandidate || adoptedBy.length > 0,
+      adoptedBy: adoptedBy || "",
+    });
 
     // 三段验收：做什么 / 入口在哪 / 如何验收（每项含 name + expect）
     checks.what = specOk && isNonEmptyString(spec.what);
@@ -186,27 +209,27 @@ export function createArtifactGate(opts = {}) {
     // 判定：前者优先；checks 已完整反映各项真实结果。
     if (!obj || !isNonEmptyString(id)) {
       reasons.push("artifact 必须是对象且含非空字符串 id");
-      return failure(checks, reasons, GATE_CODES.BAD_ARTIFACT);
+      return failure(checks, reasons, GATE_CODES.BAD_ARTIFACT, false, candidateFields);
     }
     if (!kindOk) {
       reasons.push("origin.kind 必须是 builtin / generated / imported 之一");
-      return failure(checks, reasons, GATE_CODES.BAD_ORIGIN);
+      return failure(checks, reasons, GATE_CODES.BAD_ORIGIN, false, candidateFields);
     }
     if (needsHash && !hasHash) {
       reasons.push("generated / imported 必须带非空 origin.sourceHash");
-      return failure(checks, reasons, GATE_CODES.MISSING_ORIGIN_HASH);
+      return failure(checks, reasons, GATE_CODES.MISSING_ORIGIN_HASH, false, candidateFields);
     }
     if (acceptanceGone) {
       reasons.push("三段验收（what / entry / how）整体缺失");
-      return failure(checks, reasons, GATE_CODES.MISSING_ACCEPTANCE);
+      return failure(checks, reasons, GATE_CODES.MISSING_ACCEPTANCE, false, candidateFields);
     }
     if (!checks.entry) {
       reasons.push("entry 段缺失或畸变：入口在哪未声明");
-      return failure(checks, reasons, GATE_CODES.BAD_ENTRY);
+      return failure(checks, reasons, GATE_CODES.BAD_ENTRY, false, candidateFields);
     }
     if (!acceptanceFull) {
       reasons.push("三段验收不完整：what / how 缺失或畸变");
-      return failure(checks, reasons, GATE_CODES.INCOMPLETE_ACCEPTANCE);
+      return failure(checks, reasons, GATE_CODES.INCOMPLETE_ACCEPTANCE, false, candidateFields);
     }
     if (!capsOk) {
       reasons.push(
@@ -214,19 +237,19 @@ export function createArtifactGate(opts = {}) {
           ? "硬红线：生成物不得携带 api_call_register（不得直接注册进 /api/call）"
           : "危险能力需显式 ctx.approvedBy 审批后才放行",
       );
-      return failure(checks, reasons, GATE_CODES.DANGEROUS_CAPABILITY);
+      return failure(checks, reasons, GATE_CODES.DANGEROUS_CAPABILITY, false, candidateFields);
     }
     if (!epochOk) {
       reasons.push("generated 必须带与当前世代一致的 epoch");
-      return failure(checks, reasons, GATE_CODES.EPOCH_REQUIRED);
+      return failure(checks, reasons, GATE_CODES.EPOCH_REQUIRED, false, candidateFields);
     }
     if (!allowlisted) {
       reasons.push("artifact.id 不在 ctx.allowlist 内");
-      return failure(checks, reasons, GATE_CODES.NOT_ALLOWLISTED);
+      return failure(checks, reasons, GATE_CODES.NOT_ALLOWLISTED, false, candidateFields);
     }
     if (restart) {
       reasons.push("配置已保存未激活：需重启同 profile 后 reverify 复验");
-      return failure(checks, reasons, GATE_CODES.RESTART_REQUIRED, true);
+      return failure(checks, reasons, GATE_CODES.RESTART_REQUIRED, true, candidateFields);
     }
 
     return {
@@ -234,11 +257,13 @@ export function createArtifactGate(opts = {}) {
       checks: { ...checks },
       needsRestart: false,
       reasons: [],
+      ...candidateFields,
     };
   }
 
   async function accept(artifact, ctx = {}) {
-    const v = validate(artifact, ctx);
+    const c = ctx && typeof ctx === "object" ? ctx : {};
+    const v = validate(artifact, c);
     if (!v.ok) return v; // 透传校验失败，不实跑、不签发 receipt
 
     const cases = artifact.spec.how;
@@ -267,6 +292,9 @@ export function createArtifactGate(opts = {}) {
         reasons: runner
           ? ["声明式验收未全部通过"]
           : ["未注入 runner，无法实跑验收用例"],
+        candidateState: v.candidateState,
+        executable: false,
+        adoptedBy: v.adoptedBy,
       };
     }
 
@@ -284,8 +312,17 @@ export function createArtifactGate(opts = {}) {
       acceptedAt: now(),
       checksCount: cases.length,
       verified: true,
+      candidateState: v.candidateState,
+      executable: v.executable,
+      adoptedBy: v.adoptedBy,
     };
-    return { ok: true, receipt };
+    return {
+      ok: true,
+      candidateState: v.candidateState,
+      executable: v.executable,
+      adoptedBy: v.adoptedBy,
+      receipt,
+    };
   }
 
   async function reverify(artifact, ctx = {}) {
@@ -300,7 +337,13 @@ export function createArtifactGate(opts = {}) {
     }
     const result = await accept(artifact, c);
     if (!result.ok) return result;
-    return { ok: true, reverified: true, receipt: result.receipt };
+    return {
+      ok: true, reverified: true,
+      candidateState: result.candidateState,
+      executable: result.executable,
+      adoptedBy: result.adoptedBy,
+      receipt: result.receipt,
+    };
   }
 
   function assertNoApiCallRegistration(bridgeSource) {

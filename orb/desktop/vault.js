@@ -61,7 +61,7 @@ function errText(e) {
 function empty() {
   /* search：设置 › 通道 › 检索工具的 API Key（密文）。单独一个字段，
      不与 vision 两个槽位混用，避免「换视觉模型」时顺手把检索 key 覆盖掉。 */
-  return { version: 1, sites: [], vision: {}, search: "" };
+  return { version: 1, sites: [], vision: {}, search: "", image: {} };
 }
 
 /* safeStorage 是 ready-gated API：只在调用点取，绝不在模块顶层解构。
@@ -107,6 +107,15 @@ function read() {
       vision: (o.vision && typeof o.vision === "object") ? o.vision : {},
       /* 必须带上：否则任何一次 addSite/updateSite 的读改写都会把检索 key 抹掉。 */
       search: typeof o.search === "string" ? o.search : "",
+      /* 绘图模型 key（primary/backup 两槽）。同理，读改写绝不能把它抹掉。
+         只保留两个已知槽位，其它键一律丢弃——防旧密文混入脏数据。 */
+      image: (() => {
+        const im = (o.image && typeof o.image === "object") ? o.image : {};
+        const out = {};
+        if (typeof im.primary === "string") out.primary = im.primary;
+        if (typeof im.backup === "string") out.backup = im.backup;
+        return out;
+      })(),
     };
   } catch (e) {
     /* 解密失败最常见的原因是换了机器/换了 Windows 账户 —— 这时旧密文再也解不开。
@@ -281,6 +290,31 @@ function setSearchKey(key) {
   return write(d);
 }
 
+/* ---------------- 绘图模型 API Key ----------------
+ * 设置 › 通道 › 绘图模型：用户自己填的生图接口 key。
+ * 与视觉槽、检索工具同样走 safeStorage 密文，但独立字段 d.image ——
+ * 换视觉模型不会覆盖它，清视觉/检索也不会动它。不导出任何列表类方法。 */
+function getImageKey(slot) {
+  const s = String(slot || "primary");
+  const d = read();
+  return String((d.image && d.image[s === "backup" ? "backup" : "primary"]) || "");
+}
+
+function hasImageKey(slot) {
+  return !!getImageKey(slot);
+}
+
+function setImageKey(slot, key) {
+  const k = String(slot || "primary");
+  if (k !== "primary" && k !== "backup") return { ok: false, error: "未知槽位" };
+  const d = read();
+  if (!d.image) d.image = {};
+  const v = typeof key === "string" ? key.trim() : "";
+  if (v) d.image[k] = v;
+  else delete d.image[k];
+  return write(d);
+}
+
 module.exports = {
   init,
   isAvailable,
@@ -295,6 +329,9 @@ module.exports = {
   getSearchKey,
   hasSearchKey,
   setSearchKey,
+  getImageKey,
+  hasImageKey,
+  setImageKey,
   /* 仅供自检/诊断用，不接任何 IPC */
   _read: read,
 };

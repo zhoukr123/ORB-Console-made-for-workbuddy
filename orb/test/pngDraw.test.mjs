@@ -146,3 +146,21 @@ test('PD-11 encodePng 对纯色图给出极小体积（证明压缩真的生效�
   assert.ok(b.subarray(0, 8).equals(PNG_SIG));
   assert.ok(b.length < 400, `纯色 64×64 应被压到很小，实际 ${b.length}`);
 });
+
+test('PD-12 rrect 圆角矩形：确定性、无外部依赖、圆角半径被夹住', () => {
+  const spec = { w: 120, h: 80, bg: '#0e1116', ops: [
+    { t: 'rrect', x: 10, y: 10, w: 60, h: 40, r: 8, fill: '#4ea1ff', stroke: '#fff', width: 2 },
+  ] };
+  const a = renderDrawing(spec);
+  const b = renderDrawing(spec);
+  assert.equal(a.ok, true);
+  assert.equal(a.png, b.png, '圆角矩形也必须逐字节确定');
+  assert.equal(a.generativeModel, false);
+  assert.equal(a.modelCalls, 0);
+  /* 超大半径被夹到短边一半，不产生自交 / 甜甜圈 */
+  const c = renderDrawing({ w: 60, h: 60, ops: [{ t: 'rrect', x: 0, y: 0, w: 40, h: 40, r: 999, fill: '#fff' }] });
+  assert.equal(c.ok, true);
+  /* 只有 stroke 也画得出（描边圆角） */
+  const d = renderDrawing({ w: 60, h: 60, ops: [{ t: 'rrect', x: 4, y: 4, w: 30, h: 20, r: 4, stroke: '#fff' }] });
+  assert.equal(d.ok, true);
+});

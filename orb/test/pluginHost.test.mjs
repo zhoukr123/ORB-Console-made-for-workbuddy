@@ -4,6 +4,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { BUILTIN_PLUGINS, createPluginHost } from "../pluginHost.mjs";
+import { ARTIFACT_ORIGINS, createArtifactGate } from "../pluginArtifactGate.mjs";
 
 const plugin = (id) => BUILTIN_PLUGINS.find((p) => p.id === id);
 const regexRun = (args) => plugin("regex-pipeline").run(args);
@@ -456,4 +457,34 @@ test("stats 计数：runs / failed / byId / lastAt", () => {
   assert.equal(s.failed, 1);
   assert.deepEqual(s.byId, { "regex-pipeline": 2, boom: 1 });
   assert.equal(s.lastAt, 5100);
+});
+
+/* ---------------- P1-1 candidate_ready ---------------- */
+
+test("generated 候选未获人工确认时不得注册为可执行能力，确认后走同一入口", () => {
+  const gate = createArtifactGate({ epochProvider: () => 7 });
+  const host = createPluginHost({ artifactGate: gate, epochProvider: () => 7 });
+  const candidate = {
+    id: "cand-one",
+    level: "A",
+    run: () => ({ ok: true, adopted: true }),
+    origin: { kind: ARTIFACT_ORIGINS.GENERATED, sourceHash: "sha256:test" },
+    epoch: 7,
+    spec: {
+      what: "候选能力",
+      entry: "generated/cand-one.run",
+      how: [{ name: "basic", expect: "ok" }],
+    },
+  };
+
+  const blocked = host.register(candidate);
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.error, "artifact-gate:candidate-not-adopted");
+  assert.equal(blocked.candidateState, "candidate_ready");
+  assert.equal(blocked.gate.executable, false);
+  assert.equal(host.run("cand-one").ok, false, "候选不得进入可执行注册表");
+
+  const adopted = host.register({ ...candidate, candidateApprovedBy: "user:test" });
+  assert.equal(adopted.ok, true);
+  assert.equal(host.run("cand-one").ok, true);
 });

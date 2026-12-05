@@ -1,0 +1,21 @@
+Animation assets in this directory
+===================================
+
+Source: Quaternius Universal Animation Library [Standard], free version,
+as archived unmodified by J-Ponzo/gltf-universal-animation-library
+(https://github.com/J-Ponzo/gltf-universal-animation-library), retrieved 2026-11-27.
+
+Original author: Quaternius (https://quaternius.com)
+License: CC0 1.0 Universal (Public Domain Dedication)
+  https://creativecommons.org/publicdomain/zero/1.0/
+
+The source glTF/binary files and the VRMA files converted from them are
+dedicated to the public domain. Commercial use, modification and
+redistribution are permitted without attribution.
+
+Conversion note: animations were retargeted from the Quaternius universal
+humanoid rig (DEF-* bones) to this VRM's 22 humanoid bones and exported as
+VRM Animation (.vrma) with Blender 4.5.17 + VRM Addon. The conversion is a
+derivative work; CC0 imposes no additional conditions on it.
+
+No Mixamo / CMU / MMD-derived data is included in this directory.

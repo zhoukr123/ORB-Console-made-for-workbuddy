@@ -20,12 +20,20 @@ const PROTOCOL = 1;
  * 还是旧的，表现就是「明明已经修好的行为又回来了」（2026-11-09：删掉分组逻辑后
  * 仍旧建组，查了半天才发现跑的是旧脚本）。
  * 改这个文件时顺手改这里，然后 browser.info 会把它报回来，桥侧一比对就知道新旧。 */
-const BUILD = '2026-11-09T0130';
+/* 2026-11-15 档 1/档 2：新增两条只读 DOM 方法与一次性只读借用。
+   改这个文件必须同步改这里，否则桥侧比对磁盘会误判浏览器里跑的是旧脚本。 */
+const BUILD = '2026-11-15T2230';
 /* 分组标题/颜色已随「读操作不再分组」一起移除（2026-11-09）。
    groupId 仍保留：老版本可能已把标签页并进 ORB 分组，急停时要靠它拆掉。 */
 const MAX_NODES = 300;
 const MAX_TEXT = 200;
 const RECONNECT_ALARM = 'orb.reconnect';
+const BORROW_TTL_MS = 60000;
+/* 借用只放行只读 DOM 方法；click/type/scroll 一律不在内。 */
+const READ_ONLY_DOM = new Set([
+  'dom.get_visible_dom', 'dom.get_text', 'dom.get_page_text', 'dom.get_attributes',
+  'dom.get_video_state', 'dom.extract_visible',
+]);
 
 const DOM_METHODS = new Set([
   'dom.get_visible_dom',
@@ -39,6 +47,11 @@ const DOM_METHODS = new Set([
   'dom.click',
   'dom.type',
   'dom.scroll',
+  /* 档 1（2026-11-15）：只读视频状态 + 被动结构化抽取。
+     走既有 chrome.scripting.executeScript 隔离世界注入，不新增 content_scripts、
+     不新开本地端口、不做 1 秒心跳常驻上报。 */
+  'dom.get_video_state',
+  'dom.extract_visible',
 ]);
 const TAB_METHODS = new Set([
   'tab.list',
@@ -51,8 +64,10 @@ const TAB_METHODS = new Set([
   'tab.reload',
   'tab.focus',
   'browser.info',
+  /* 档 2：一次性只读借用。归 write（会登记临时状态），必须 confirm:true + 桥签票。 */
+  'tab.borrow',
 ]);
-// 这些命令必须作用在一个「本扩展接管」的标签页上。
+// 这些命令必须作用在一个「本扩展接管」或「有效只读借用」的标签页上。
 const TAB_SCOPED = new Set([
   'dom.get_visible_dom',
   'dom.get_text',
@@ -68,6 +83,8 @@ const TAB_SCOPED = new Set([
   'tab.forward',
   'tab.reload',
   'tab.focus',
+  'dom.get_video_state',
+  'dom.extract_visible',
 ]);
 
 const BROWSER_FAMILY = (() => {
@@ -91,12 +108,36 @@ const state = {
   groupId: null,
   lastOwnedTabId: null,
   pending: new Map(),
+  /* 档 2：借用集合与 ownedTabIds 严格分开 —— 不分组、不进所有权、急停只清借用。 */
+  borrowed: new Map(),
   lastError: null,
   /* API 通道用户开关：**不在这里存权威值**，只镜像桥回带的真值。
    * 扩展自己存一份就会出现「面板显示开、桥按关执行」的分裂，
    * 那比没有开关更糟。known=false 表示桥尚未告知（未握手或桥版本过旧）。 */
   apiChannel: { enabled: false, known: false, pending: false, requested: null, warning: null, endpoints: null },
+  /* 控制台主题镜像：只给 popup 换肤用，桥是权威源，这里只缓存最近一次收到的值。
+   * name 只认 t1~t4，vars 只收 -- 开头的短色值（与桥侧同一套约束），
+   * 因为 popup 会用 setProperty 把它们写进 CSS —— 等于执行样式，必须当不可信输入。 */
+  theme: { name: 't2', vars: {}, updatedAt: 0 },
 };
+
+const THEME_IDS = new Set(['t1', 't2', 't3', 't4']);
+function applyThemeMessage(msg) {
+  if (!msg || typeof msg !== 'object') return;
+  if (THEME_IDS.has(msg.name)) state.theme.name = msg.name;
+  if (msg.vars && typeof msg.vars === 'object' && !Array.isArray(msg.vars)) {
+    const vars = {};
+    for (const [k, v] of Object.entries(msg.vars)) {
+      if (!/^--[a-z0-9-]{1,40}$/i.test(k)) continue;
+      if (typeof v !== 'string' || v.length > 80) continue;
+      if (/url\s*\(|expression\s*\(|[;{}<>]/.test(v)) continue;
+      vars[k] = v;
+    }
+    state.theme.vars = vars;
+  }
+  state.theme.updatedAt = Date.now();
+  try { chrome.storage.session.set({ orbTheme: state.theme }); } catch (e) { /* 缓存失败不影响本次换肤 */ }
+}
 
 function makeError(code, message, retryable, outcome) {
   return {
@@ -734,6 +775,76 @@ function orbInjected(payload) {
       return { ok: true, result: { nodeId: p.nodeId == null ? null : Number(p.nodeId), scrolled: true } };
     }
 
+    /* 档 1 · 只读视频状态。按可见面积挑用户正在看的那个 <video>：
+       先排除不可见/零尺寸，PiP 与全屏加权；paused 不让位，只有 ended 让位。
+       dur 缺失保持 null —— Number(null) === 0 会被误判成换片。
+       at 不由页面时钟给，桥侧收到结果时由 watchPosition.normalizeSample 填。 */
+    case 'get_video_state': {
+      const vbox = (el) => {
+        if (!el.isConnected) return null;
+        const r = el.getBoundingClientRect();
+        if (!(r.width > 2 && r.height > 2)) return null;
+        const cs = w.getComputedStyle(el);
+        if (cs && (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) === 0)) return null;
+        const left = Math.max(0, r.left), top = Math.max(0, r.top);
+        const right = Math.min(w.innerWidth, r.right), bottom = Math.min(w.innerHeight, r.bottom);
+        if (right - left <= 2 || bottom - top <= 2) return null;
+        return { area: (right - left) * (bottom - top) };
+      };
+      const all = [...document.querySelectorAll('video')];
+      if (!all.length) return { ok: true, result: { video: null, note: '我没有可读信息' } };
+      const viewport = Math.max(1, w.innerWidth * w.innerHeight);
+      const pool = all.filter((v) => !v.ended).length ? all.filter((v) => !v.ended) : all;
+      const score = (v) => {
+        const b = vbox(v);
+        let s = b ? (b.area / viewport) * 1e7 : 0;
+        if (!v.paused && !v.ended) s += 1e5;
+        if (v === document.pictureInPictureElement) s += 1e9;
+        const fs = document.fullscreenElement;
+        if (fs && fs !== document.documentElement && fs.contains(v)) s += 5e8;
+        return s;
+      };
+      const v = pool.reduce((best, cur) => (score(cur) > score(best) ? cur : best));
+      if (!Number.isFinite(v.currentTime)) return { ok: true, result: { video: null, note: '我没有可读信息' } };
+      return { ok: true, result: { video: {
+        pos: v.currentTime,
+        dur: Number.isFinite(v.duration) ? v.duration : null,
+        title: String(document.title || '').slice(0, 200),
+        url: String(location.href || '').slice(0, 2000),
+        paused: Boolean(v.paused), ended: Boolean(v.ended),
+        channel: 'orb-native', tabVisible: document.visibilityState === 'visible',
+      } } };
+    }
+
+    /* 档 1 · 被动结构化抽取：不点击、不滚动、不改焦点、不翻页、不取 outerHTML。
+       返回 columns/rows/source/coverage/warnings，时间由桥侧填（页面时钟不可信）。 */
+    case 'extract_visible': {
+      const MAX_ROWS = 40, MAX_CELLS = 12;
+      const tables = [...document.querySelectorAll('table, [role="table"], [role="grid"]')].filter(visible);
+      const lists = [...document.querySelectorAll('ul, ol, [role="list"]')].filter(visible);
+      const container = tables[0] || lists[0] || null;
+      if (!container) return { ok: true, result: { kind: 'none', columns: [], rows: [],
+        source: { url: String(location.href || '').slice(0, 2000), title: String(document.title || '').slice(0, 200) },
+        coverage: { returned: 0, truncated: false }, warnings: ['页面无可见语义容器'] } };
+      const isTable = tables.indexOf(container) !== -1;
+      const rawRows = isTable
+        ? [...container.querySelectorAll('tr, [role="row"]')].slice(0, MAX_ROWS + 1)
+        : [...container.querySelectorAll('li, [role="listitem"]')].slice(0, MAX_ROWS + 1);
+      const truncated = rawRows.length > MAX_ROWS;
+      const rows = rawRows.slice(0, MAX_ROWS).map((r, i) => {
+        const cells = isTable
+          ? [...r.querySelectorAll('td, th, [role="cell"], [role="columnheader"]')].slice(0, MAX_CELLS).map((c) => clip(c.textContent))
+          : [clip(r.textContent)];
+        return { row: i + 1, cells };
+      });
+      const cols = Math.max(0, ...rows.map((r) => r.cells.length));
+      return { ok: true, result: { kind: isTable ? 'table' : 'list',
+        columns: Array.from({ length: cols }, (_, i) => 'c' + (i + 1)), rows,
+        source: { url: String(location.href || '').slice(0, 2000), title: String(document.title || '').slice(0, 200) },
+        coverage: { returned: rows.length, truncated, domRows: rawRows.length },
+        warnings: truncated ? ['达到行数上限，结果不完整'] : [] } };
+    }
+
     default:
       return fail('method-denied', 'unknown dom op: ' + String(p.op), 'denied');
   }
@@ -769,11 +880,41 @@ async function inject(tabId, method, params) {
 
 /* ---------------- 本地执行（只有在桥侧授权之后才会走到这里） ---------------- */
 
+/* 档 2：owned 或「有效的只读借用」才放行；借用绝不放行写方法。 */
+function tabAllowed(tabId, method) {
+  const t = Number(tabId);
+  if (state.ownedTabIds.has(t)) return true;
+  const rec = state.borrowed.get(t);
+  return Boolean(rec && Date.now() <= rec.expiresAt && READ_ONLY_DOM.has(method));
+}
+
+/* 一次性只读借用：不进 ownedTabIds、不分组、不清理用户标签，急停只清借用表。 */
+function runTabBorrow(p) {
+  const id = Number(p.tabId);
+  if (!Number.isInteger(id) || id < 0) {
+    return { ok: false, error: makeError('bad-tab-id', 'invalid tabId', false, 'denied') };
+  }
+  if (typeof p.ticketId !== 'string' || !p.ticketId) {
+    return { ok: false, error: makeError('ticket-required', '借用必须带桥签动作票', false, 'denied') };
+  }
+  if (p.confirm !== true) {
+    return { ok: false, error: makeError('confirmation-required', '借用需要 confirm:true', false, 'denied') };
+  }
+  const at = Date.now();
+  state.borrowed.set(id, { at, expiresAt: at + BORROW_TTL_MS,
+    ticketId: p.ticketId.slice(0, 80), readOnly: true });
+  return { ok: true, result: { tabId: id, borrowed: true, readOnly: true,
+    owned: false, grouped: false, expiresAt: at + BORROW_TTL_MS } };
+}
+
 async function execLocal(method, params) {
   const p = params && typeof params === 'object' && !Array.isArray(params) ? params : {};
 
-  // 本地 tab 所有权闸门：任何命令带的 params.tabId 不在集合内，直接拒绝并回 command_done。
-  if (p.tabId != null && !state.ownedTabIds.has(Number(p.tabId))) {
+  /* 借用命令不要求该 tab 已归 ORB 所有，但仍走同一条「桥授权 → 本地执行」链。 */
+  if (method === 'tab.borrow') return runTabBorrow(p);
+
+  // 本地 tab 所有权闸门：owned 或有效只读借用，否则拒绝并回 command_done。
+  if (p.tabId != null && !tabAllowed(p.tabId, method)) {
     return {
       ok: false,
       error: makeError('tab-not-owned', 'tabId ' + String(p.tabId) + ' is not owned by ORB', false, 'denied'),
@@ -786,7 +927,7 @@ async function execLocal(method, params) {
       /* 明确指定了 tabId：必须已在接管集合内，不做任何"顺手接管"——
          这是安全边界，不能因为命令点了名就把任意页面纳入所有权。 */
       tabId = Number(p.tabId);
-      if (!state.ownedTabIds.has(tabId)) {
+      if (!tabAllowed(tabId, method)) {
         return {
           ok: false,
           error: makeError('tab-not-owned', 'no owned tab available for this command', false, 'denied'),
@@ -954,9 +1095,14 @@ function onNativeMessage(message) {
     case 'settings_ack':
       applySettingsAck(message);
       break;
+    case 'theme':
+      // 控制台换肤镜像（桥 → 扩展）：只更新 popup 配色，不参与任何授权/命令流程。
+      applyThemeMessage(message);
+      break;
     case 'channel_close':
       // 急停（桥 → 扩展，带 reason）：清理并 ungroup 所有已接管标签页。
       if (!message.channel_epoch || !state.channelEpoch || message.channel_epoch === state.channelEpoch) {
+        state.borrowed.clear(); // 借用是临时只读凭据，急停一律清掉；不动用户标签所有权
         clearChannel(true);
       }
       break;
@@ -992,6 +1138,7 @@ function statusSnapshot() {
     browser_family: BROWSER_FAMILY,
     native_host: NATIVE_HOST,
     api_channel: apiChannelSnapshot(),
+    theme: { name: state.theme.name, vars: { ...state.theme.vars }, updatedAt: state.theme.updatedAt },
   };
 }
 
@@ -1039,6 +1186,12 @@ async function init() {
   } catch (e) {
     state.lastError = 'storage init: ' + (e && e.message ? e.message : String(e));
   }
+  /* 恢复上次主题缓存：service worker 被回收后重建，桥可能暂时推不过来，
+     先用缓存把 popup 点亮，等握手后桥的 theme 消息再校准。 */
+  try {
+    const saved = await chrome.storage.session.get({ orbTheme: null });
+    if (saved && saved.orbTheme) applyThemeMessage(saved.orbTheme);
+  } catch (e) { /* 无缓存就用默认 t2 */ }
   connect();
 }
 

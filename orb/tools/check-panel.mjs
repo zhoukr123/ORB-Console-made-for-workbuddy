@@ -127,6 +127,37 @@ if (motionScoped && (!hasNoMotion || !hasReduced)) {
   ok("自动化区块的图标微动有双降级兜底");
 }
 
+/* ---------- 5.5 审美三旋钮：控件 / 绑定 / 持久化 / 子菜单归类 ----------
+ * taste-skill 三旋钮必须真能被用户找到、调得动、重启还在，并且落到
+ * 「个性 › 界面与动效」子菜单（靠 slothead 前缀 "界面主题" 自动归类）。
+ * 少了任一环就是"看起来有、其实空头"的旋钮。 */
+const tasteIds = ['tasteLayout', 'tasteMotion', 'tasteDensity'];
+const tasteAllPresent = tasteIds.every((id) => new RegExp(`id="${id}"`).test(src));
+const tasteBound = /function tasteInit\(\)/.test(src) && /tasteInit\(\);/.test(src);
+const tastePersist = tasteIds.every((k) => new RegExp(`orb\\.taste\\.${k.slice(5).toLowerCase()}`).test(src));
+const tasteMenu = /界面主题 · 审美旋钮/.test(src) && /\['look', \[[^\]]*'界面主题'/.test(fs.readFileSync(path.join(path.dirname(file), 'companionMode.js'), 'utf8'));
+if (!tasteAllPresent || !tasteBound || !tastePersist || !tasteMenu) {
+  fail(`审美三旋钮接线不全：控件=${tasteAllPresent} 绑定=${tasteBound} 持久化=${tastePersist} 子菜单归类=${tasteMenu}`);
+} else {
+  ok("审美三旋钮：控件 / 绑定 / 持久化 / 界面与动效子菜单归类齐全");
+}
+/* 2026-12-05：DOM 结构对 ≠ 用户看得见。上一版探针确认 inLook=true、双模式可见，
+   但「界面与动效」<details> 没有 open，进页面默认折叠，肉眼根本找不到旋钮。
+   把「默认展开」「配色走令牌」「冗余说明不回潮」一起纳入门禁。 */
+const lookOpen = /<details\b[^>]*data-group="look"[^>]*\bopen\b/.test(src);
+const tokenized = /\.slothead\s*\{[^}]*color:\s*var\(--accent-fg\)/.test(cssSrc)
+  && /\.slothead \.hint\s*\{[^}]*color:\s*var\(--fg-muted\)/.test(cssSrc)
+  && /\.sheet \.note\s*\{[^}]*color:\s*var\(--fg-muted\)/.test(cssSrc);
+const noJunk = !/id="speakTierHint"/.test(src)
+  && !/id="animGroupNote"/.test(src)
+  && !/id="charImport25dHint"/.test(src);
+if (!lookOpen) fail("「界面与动效」子菜单默认折叠，审美旋钮肉眼看不到（<details> 缺 open）");
+else ok("「界面与动效」子菜单默认展开，审美旋钮肉眼可见");
+if (!tokenized) fail("slothead / hint / note 配色未走主题变量，切深空主题会漏色");
+else ok("slothead / hint / note 配色全部走主题变量");
+if (!noJunk) fail("个性页冗余说明文字回潮（speakTierHint / animGroupNote / charImport25dHint）");
+else ok("个性页只留控件、状态与授权告知，无冗余说明回潮");
+
 /* ---------- 6. 导出格式清单（已退休） ----------
  * 面板不再有「导出与交付」栏目：交付形式由 agent 按内容自己选（默认 .md），
  * 不需要一份手写格式清单跟后端 FORMATS 对齐。后端 /api/export 仍然存在，

@@ -79,3 +79,30 @@ test("pack.cjs 仍保留打包后的本地依赖审计（双保险）", () => {
   assert.match(PACK, /桥进程引用了未打包的本地模块/);
   assert.match(PACK, /把它们加进 pack\.cjs 的 BRIDGE_LOCAL/);
 });
+
+test("VRM 角色包配置随包，但不会被自动激活成发布版角色", () => {
+  const vrmConfigs = [
+    '.orbdata/characters/orb-vrm/orb.character.json',
+    '.orbdata/characters/orb-vrm-hunyuan/orb.character.json',
+  ];
+  assert.match(PACK, /const VRM_CONFIG_FILES = \[/);
+  const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, "desktop", "package.json"), "utf8"));
+  for (const f of vrmConfigs) {
+    assert.ok(PACK.includes(`'${f}'`), `pack.cjs 未登记 ${f}`);
+    assert.ok(pkg.build.files.includes(f), `electron-builder 清单未登记 ${f}`);
+    assert.ok(fs.existsSync(path.join(ROOT, "desktop", f)), `随包配置源文件不存在：${f}`);
+  }
+
+  /* 随包 ≠ 自动可用：发布版角色列表只读 DATA_ROOT，种子函数不许碰角色目录。 */
+  const main = fs.readFileSync(path.join(ROOT, "desktop", "main.js"), "utf8");
+  const seeder = main.slice(
+    main.indexOf("function ensureBundledExtras()"),
+    main.indexOf("function resolveNodeExe()"),
+  );
+  assert.ok(seeder.length > 100, "没抽到种子函数，断言会变成空跑");
+  assert.doesNotMatch(seeder, /orb-vrm|characters/, "VRM 配置不得被种子成用户角色包");
+
+  const store = fs.readFileSync(path.join(ROOT, "characterStore.mjs"), "utf8");
+  assert.match(store, /summaryOf\(builtinAnime25dManifest\(\)\), \.\.\.out/, "内置列表口径变了，需重新评估 VRM 是否会冒出来");
+  assert.doesNotMatch(store, /builtinVrmManifest/, "无模型的 VRM 包不能进内置角色列表");
+});

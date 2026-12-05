@@ -83,9 +83,22 @@ test("面向模型与用户的文本：不再宣称「强制只读」，但仍�
   assert.doesNotMatch(CHAT.SYSTEM_PROMPT, /请用户切回助理模式/);
   assert.match(CHAT.SYSTEM_PROMPT, /授权管理/);
   assert.match(CHAT.SYSTEM_PROMPT, /绝不声称已经完成任何写操作/);
-  assert.match(CHAT.SYSTEM_PROMPT, /不执行任何工具/);
+  /* 回归（2026-11-16）：用户完全授权后，模型仍逐字念出 SYSTEM_PROMPT 里的
+     「这次对话只产出文字，没法帮你操作浏览器」。上次只修了 CHAT_RULES，
+     底座与测试都漏了；这次三条一起锁。 */
+  assert.doesNotMatch(CHAT.SYSTEM_PROMPT, /只产出文字/, "不得无条件声明只产出文字");
+  assert.doesNotMatch(CHAT.SYSTEM_PROMPT, /不执行任何工具/, "不得无条件声明不执行任何工具");
+  assert.match(CHAT.SYSTEM_PROMPT, /授权状态/, "能力边界以授权状态为准");
+  assert.match(CHAT.SYSTEM_PROMPT, /不要向用户复述或解释/, "内部规则不得念给用户");
   assert.ok(CHAT_RULES.some((r) => /绝不声称已经完成任何写操作/.test(r)));
   assert.ok(CHAT_RULES.every((r) => !/只读形态|强制只读/.test(r)));
+});
+
+test("CHAT_RULES 全条：不得有任何一条无条件宣称只产出文字 / 不执行任何工具", () => {
+  const all = CHAT_RULES.join('\n');
+  assert.doesNotMatch(all, /只产出文字/);
+  assert.doesNotMatch(all, /不执行任何工具/);
+  assert.match(all, /授权状态/, "能力判定必须指向授权状态段");
 });
 
 test("静态契约：关键文件里没有面向用户的「伙伴形态强制只读」残留", () => {
@@ -116,7 +129,12 @@ test("屏幕理解与门控解耦：回话链路与主动开口都带 screenPerc
   assert.match(g, /screenPercept\.block\(\)/, "正常回话必须能带出屏幕理解，不依赖主动开口门控放行");
   assert.match(g, /strategyForChat\(Date\.now\(\)\)/);
   assert.match(bridge, /screenPercept\.note\(/, "观察写入独立于开口门控");
-  assert.match(bridge, /screenPercept\.block\(\), proactiveEvidence\(\),\s*proactiveContext\(it, proactiveDecision\)/);
+  /* 2026-11-15 修订：主动开口接地段新增第三个 ticket 实参（动作卡双通道授权，
+     票号硬指令由桥内常量拼入）。2026-11-22 后又新增 followupBlock（承诺检索回灌，
+     仅 lookup.followup 候选才有）。五段本身与顺序一字未改，逐字锁死，只放行新增项。 */
+  /* 2026-12-05：proactiveContext 从末位挪到首位（groundingBlock 尾部截断保护），其余四段顺序不变。 */
+  assert.match(bridge, /proactiveContext\(it, proactiveDecision\), clockBlock, st\.block/);
+  assert.match(bridge, /screenPercept\.block\(\), proactiveRecall, proactiveEvidence\(\), followupBlock,\s*\n\s*\]/);
 });
 
 test("高价值开口：只放宽内容与长度，不增加开口次数", () => {
@@ -128,8 +146,11 @@ test("高价值开口：只放宽内容与长度，不增加开口次数", () =>
   assert.match(bridge, /proactiveDecision \? COMPANION_PROACTIVE_DECISION_TOKENS : COMPANION_PROACTIVE_MAX_TOKENS/);
   assert.doesNotMatch(bridge, /说一句话。本句是内部信号/);
   assert.match(bridge, /把\*\*待决定的那一件\*\*说清楚/);
-  /* 门控本身一点没动：候选仍由 proactivity 的 GRANT + policy 决定。 */
-  assert.match(bridge, /if \(st\.allowProactive !== true\)/);
+  /* 候选仍由 proactivity 的 GRANT + policy 决定；但出口层不再有
+     `st.allowProactive` 硬门禁替 agent 拍板说不说（2026-11-21 用户口径：
+     由 agent 自己判定何时开口，没有其他过度限制或约束）。安全闸门在
+     候选层与 guardChat，不在这道出口层。 */
+  assert.doesNotMatch(bridge, /if \(st\.allowProactive !== true\)/);
   assert.match(bridge, /sayQueue\.delete\(uid\)/);
 });
 

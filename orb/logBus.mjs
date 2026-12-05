@@ -6,6 +6,7 @@ import path from "node:path";
 import os from "node:os";
 import { createHash } from "node:crypto";
 import { redactValue } from "./outputProfile.mjs";
+import { redactText } from "./credentialGovernance.mjs";
 
 export const CATEGORIES = ["task", "trigger", "tool", "gui", "media", "memory", "persona", "safety", "cost", "artifact", "plugin", "system"];
 export const LEVELS = ["debug", "info", "warn", "error", "audit"];
@@ -58,16 +59,14 @@ export function createLogBus(opts = {}) {
   let chainState = null;          // { sequence, lastHash, day }
 
   /* 不可信文本：凭据/路径片段 → 摘要，外链/指令文本中和，最后统一 HTML 转义。
-   * redactPaths=false 时仅跳过路径 mask，凭据/Bearer/sk-/外链/HTML/指令注入中和一律保留。 */
+   * 凭据口径统一走 credentialGovernance.redactText（日志 / 文档 / 回执三处同源）；
+   * redactPaths=false 时仅跳过路径 mask，凭据/外链/HTML/指令注入中和一律保留。 */
   function sanitize(text) {
-    let s = String(text ?? "");
+    let s = redactText(text);
     const mask = (m) => redactValue(m);
     // 外链先整体中和，避免其中的 //host/path 被下面的路径规则误伤
     s = s.replace(/https?:\/\/[^\s<>"']+/gi, "[link]");
     s = s.replace(/\bwww\.[^\s<>"']+/gi, "[link]");
-    s = s.replace(/\bBearer\s+[A-Za-z0-9._\-+/=]+/gi, mask);
-    s = s.replace(/\bsk-[A-Za-z0-9_\-]{6,}/gi, mask);
-    s = s.replace(/(?:api[_-]?key|token|password|passwd|secret|credential)\s*[=:]\s*["']?[^\s"'<>]+/gi, mask);
     if (redactPaths) {
       s = s.replace(/[A-Za-z]:[\\/][^\s"'<>]+/g, mask);                 // Windows 路径
       s = s.replace(/(?<![\w])\/(?:[^\s"'<>]+\/)+[^\s"'<>]+/g, mask);    // POSIX 路径

@@ -45,12 +45,16 @@ let ctx = {
      否则底图里含自己，模糊之后是「模糊再模糊」的鬼影。详见 captureBehind。 */
   beforeShot: () => {},
   afterShot: () => {},
+  /* 全局捕获闸门：由 main.js 注入，把毛玻璃抓屏和观察帧 / OCR 串行化，
+     避免同一刻两三次全屏捕获。默认直行，注入后才生效。 */
+  capture: (fn) => fn(),
 };
 function init(next) {
   if (!next || typeof next !== "object") return;
   ctx.log = typeof next.log === "function" ? next.log : ctx.log;
   ctx.beforeShot = typeof next.beforeShot === "function" ? next.beforeShot : ctx.beforeShot;
   ctx.afterShot = typeof next.afterShot === "function" ? next.afterShot : ctx.afterShot;
+  ctx.capture = typeof next.capture === "function" ? next.capture : ctx.capture;
 }
 
 function note(...args) {
@@ -343,18 +347,27 @@ async function captureBehind(win, mode) {
      否则底图里含自己，模糊之后是"模糊再模糊"的鬼影。
      beforeShot/afterShot 由 main.js 注入（它负责 setContentProtection）。
      getSources 本身要跑 ~370ms，所以排除必须**跨越整个 await**，
-     不能在 await 之前就恢复。 */
-  try { if (ctx.beforeShot) ctx.beforeShot(); } catch { /* 排除失败也要继续抓 */ }
-  try {
-    sources = await desktopCapturer.getSources({
-      types: ["screen"],
-      thumbnailSize: { width: tw, height: th },
-    });
-  } finally {
-    if (hide) {
-      try { win.setOpacity(1); } catch { /* 窗口可能刚好被销毁 */ }
+     不能在 await 之前就恢复。
+     整段进全局捕获闸门：与观察帧 / OCR 串行，杜绝同一刻多次全屏捕获的卡顿尖峰。 */
+  const doCapture = async () => {
+    try { if (ctx.beforeShot) ctx.beforeShot(); } catch { /* 排除失败也要继续抓 */ }
+    try {
+      return await desktopCapturer.getSources({
+        types: ["screen"],
+        thumbnailSize: { width: tw, height: th },
+      });
+    } finally {
+      if (hide) {
+        try { win.setOpacity(1); } catch { /* 窗口可能刚好被销毁 */ }
+      }
+      try { if (ctx.afterShot) ctx.afterShot(); } catch { /* 恢复失败不影响抓图结果 */ }
     }
-    try { if (ctx.afterShot) ctx.afterShot(); } catch { /* 恢复失败不影响抓图结果 */ }
+  };
+  try {
+    sources = await ctx.capture(doCapture);
+  } catch (e) {
+    note("捕获闸门内抓屏失败:", errText(e));
+    return null;
   }
   const costMs = Date.now() - t0;
   if (!sources || !sources.length) return null;

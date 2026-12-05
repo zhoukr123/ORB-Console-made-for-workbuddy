@@ -105,23 +105,31 @@ test('静态契约：检查节律 ≤3 分钟，否则机会点会被推迟一�
 test('静态契约：主动开口不算「用户回来了」，绝不重置等待计时', () => {
   /* 用户口径：「即使控制面板打开也应当计入在内」—— 只有真的发话才算交互。
      伙伴自己开口却被记成 user.return，会同时污染 away 计时与心境。
-     ⚠️ 只有**非流式**那个出口需要判断：流式出口根本不接受主动开口，
-        作用域里没有 proactiveTurn 变量 —— 在那里加判断会直接 ReferenceError（踩过）。 */
+     ⚠️ 2026-11-14 变更：流式出口现在也接受主动开口（桥内共享 prepareProactiveTurn），
+        所以**两个出口都要**把记账点包进 if (!proactiveTurn) —— 谁少一处，
+        主动开口就会把 away 计时清零，用户下一句又要从头等。 */
+  /* 2026-11-16：除两个记账点外，非流式出口还多一处 `if (!proactiveTurn)` 用来包
+     Agent 自决检索的两阶段重答（主动开口没有用户提问，不查）。所以这里是 ≥2。
+     真正不能漂移的是下面的记账点断言：lifeIdle.touch / noteUserReturn 必须各在两处。 */
   const guarded = (bridge.match(/if \(!proactiveTurn\) \{/g) || []).length;
-  assert.equal(guarded, 1, '非流式聊天出口必须排除主动分支，且只加在该出口（实际 ' + guarded + ' 处）');
+  assert.ok(guarded >= 2, '非流式与流式两个聊天出口都必须排除主动分支（实际 ' + guarded + ' 处）');
 
   const lines = bridge.split('\n');
   const sites = [];
   lines.forEach((l, i) => { if (/^\s*lifeIdle\.touch\(\);/.test(l)) sites.push(i); });
   assert.ok(sites.length >= 2, '聊天出口应有两条（非流式 / 流式），实际 ' + sites.length);
 
-  /* 流式出口：记账点必须存在，且**不能**包在 proactiveTurn 判断里（那里没有这个变量）。 */
+  /* 流式出口：记账点必须存在，且**同样**包在 proactiveTurn 判断里。 */
   const streamLine = lines.findIndex((l) => l.includes('"/api/companion/chat/stream"'));
   assert.ok(streamLine >= 0, '找不到流式路由');
   const after = sites.filter((i) => i > streamLine);
   assert.ok(after.length >= 1, '流式出口没有记账点');
   const streamSite = after[0];
   const ctx = lines.slice(streamSite - 6, streamSite).join('\n');
-  assert.equal(ctx.includes('proactiveTurn'), false,
-    '流式出口没有 proactiveTurn 变量，加判断会直接 ReferenceError');
+  assert.ok(ctx.includes('if (!proactiveTurn) {'),
+    '流式出口的记账点也要包在 if (!proactiveTurn) 里：主动开口不是用户回来了');
+  assert.equal((lines[streamSite - 1] || '').trim(), 'if (!proactiveTurn) {',
+    'lifeIdle.touch 必须紧跟在 if (!proactiveTurn) { 之后，别让判断被挪远');
+  assert.ok(/^\s*noteUserReturn\(\);/.test(lines[streamSite + 1] || ''),
+    'noteUserReturn 也必须落在同一个判断里');
 });

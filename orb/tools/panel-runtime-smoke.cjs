@@ -40,7 +40,7 @@ if (!IN_ELECTRON) {
   child.on("exit", (code) => {
     const lines = out.trim().split("\n").filter(Boolean);
     for (const l of lines) {
-      if (/DOM_PROBE=|ELECTRON_FATAL=|STUB_HITS=|PANEL_RUNTIME_(FAIL|TIMEOUT)/.test(l)) console.log(l);
+      if (/DOM_PROBE=|ELECTRON_FATAL=|STUB_HITS=|STUB_DRAIN_HITS=|STUB_ANIM_SET=|PANEL_RUNTIME_(FAIL|TIMEOUT)/.test(l)) console.log(l);
     }
     const pass = /PANEL_RUNTIME_OK/.test(out) && code === 0;
     console.log(pass ? "PANEL_RUNTIME_OK" : "PANEL_RUNTIME_FAIL");
@@ -66,12 +66,18 @@ const chans = new Set([...pre.matchAll(/ipcRenderer\.invoke\(\s*['"]([^'"]+)['"]
  * 而面板只是安静地走了降级分支，看起来像是桥没起来。真实桥返回的是字符串。 */
 const CHAN_OVERRIDE = {
   "bridge-token": () => "",
+  /* 动画组要回真实形状；通用桩没有 group 字段会让面板把按钮画回 Q 版，
+     测不出"点了精灵表却没选中"这类反馈失效。 */
+  "anim-group": () => ({ ok: true, group: "q", active: "orb-builtin" }),
+  "anim-group-set": () => ({ ok: true, group: "sprite", active: "" }),
 };
+let animSetCalls = 0;
 for (const c of chans) {
   const fn = CHAN_OVERRIDE[c];
-  ipcMain.handle(c, async (...args) => (fn
-    ? fn(...args)
-    : { ok: true, enabled: false, rows: [], data: {}, path: "" }));
+  ipcMain.handle(c, async (...args) => {
+    if (c === "anim-group-set") animSetCalls++;
+    return fn ? fn(...args) : { ok: true, enabled: false, rows: [], data: {}, path: "" };
+  });
 }
 
 /* ---------------- 桩桥 ----------------
@@ -373,6 +379,9 @@ app.whenReady().then(async () => {
   let probe = {};
   try {
     probe = await win.webContents.executeJavaScript(`(async () => {
+      /* 2026-12-05：审美旋钮真机可见性结果，声明在函数作用域（内层 try 之外），
+         这样末尾 return 无论 try 成败都能读到。 */
+      let tasteCheck = null;
       /* 工单只读折叠卡片：用一组假 rows 真正走一遍 tkPaint，验证卡片渲染、
          只读约束（无 input / 无纠正-换思路-停止按钮）、展开后出详情、
          以及旧的 run 子菜单 / runInit 确实被删干净。 */
@@ -505,8 +514,11 @@ app.whenReady().then(async () => {
           .map((d) => d.querySelectorAll('.slotbox').length);
         const moved = groups.reduce((s, n) => s + n, 0);
         const leftover = pane
-          ? [...pane.children].filter((n) => n.classList.contains('slotbox') && !n.classList.contains('cm-master')).length
+          ? [...pane.children].filter((n) => n.classList.contains('slotbox') && !n.classList.contains('cm-master') && !n.hasAttribute('data-cm-stay')).length
           : -1;
+        const stayAtBottom = pane
+          ? (() => { const s = pane.querySelector('.slotbox[data-cm-stay]'); return !!s && s.parentElement === pane && s === pane.lastElementChild; })()
+          : false;
         /* 个性页原有五块设置必须全部被收进子菜单，一个都不许留在 pane 根下；
            没分到内容的空子菜单必须隐藏，不留点不开的空壳。 */
         const emptyHidden = [...document.querySelectorAll('.cm-submenu')].every((d) => {
@@ -515,10 +527,15 @@ app.whenReady().then(async () => {
           return has ? !d.hidden : d.hidden;
         });
         cmpLayout = {
-          /* 组数会随子菜单增加（授权管理是第 8 组）：钉死「所有原有块都被搬走、
-             没有空壳」比钉一个固定数字更抗演进。 */
-          ok: groups.length >= 7 && leftover === 0 && moved >= 5 && emptyHidden,
+          /* 组数会随子菜单增删而变（现为 6 组，原 companion 专属组已并入 grant/affect）：
+             钉死「所有原有块都被搬走、没有空壳」比钉一个固定数字更抗演进。 */
+          /* 2026-11-24：Q 版图标动图并入"形象·角色包"块，独立 slotbox 从 5 减到 4
+             （6 个子菜单里本就有不装 slotbox 的分组，所以 moved 不能按组数比）。
+             真正要保证的是"块都搬进子菜单、没遗落在 pane 根下、没空壳"，
+             故把下限调到合并后的 4，再靠 leftover/emptyHidden/stayAtBottom 兜底。 */
+          ok: groups.length >= 6 && leftover === 0 && moved >= 4 && emptyHidden && stayAtBottom,
           groups: groups.length, moved: moved, leftover: leftover, emptyHidden: emptyHidden,
+          stayAtBottom: stayAtBottom,
           css: !!sw && getComputedStyle(sw).display === 'inline-flex',
         };
 
@@ -598,20 +615,26 @@ app.whenReady().then(async () => {
            「先下放一项能力」并带 blocked 样式，而不是原地不动。 */
         let proBefore = '', proAfter = '', proBlocked = false, proTitle = '';
         const proBtn = document.getElementById('cmProactive');
+        const proMsgEl = document.getElementById('cmModeMsg');
+        let proMsgBefore = '', proMsgAfter = '';
         if (proBtn) {
           proBefore = String(proBtn.textContent || '');
           proTitle = String(proBtn.title || '');
+          proMsgBefore = proMsgEl ? String(proMsgEl.textContent || '') : '';
           proBtn.click();
-          await new Promise((r) => setTimeout(r, 60));
+          await new Promise((r) => setTimeout(r, 120));
           proAfter = String(proBtn.textContent || '');
           proBlocked = proBtn.classList.contains('blocked');
+          proMsgAfter = proMsgEl ? String(proMsgEl.textContent || '') : '';
         }
-        /* 顶栏权限滑轨显示的是「此刻真的生效什么」。伙伴形态 + 没有授权 = 只读，
-           绝不能继续亮着「完全」（2026-11-14 用户截图指出的原样）。 */
+        /* 顶栏三档在伙伴态只是本机偏好，不再被强行压成 read（2026-11-14 后续修正）：
+           真正决定能不能动手的是逐项授权。这里只要求当前选中态可见，且三档都可点；
+           「未授权写操作被挡」由 companion-mode 冒烟在桥侧实证，不靠置灰按钮冒充安全。 */
         const accSelEl = document.querySelector('[data-access].sel');
         const accSelVal = accSelEl ? String(accSelEl.getAttribute('data-access') || '') : '';
         const accFullEl = document.querySelector('[data-access="full"]');
         const accFullBlocked = !!(accFullEl && accFullEl.classList.contains('blocked'));
+        const accFullAllowed = !!(accFullEl && accFullEl.getAttribute('aria-disabled') === 'false');
         cmpNew = {
           /* 屏幕开 / 剪贴板关这个混合态必须各画各的 */
           screenOn: /开$/.test(screenLabel),
@@ -637,7 +660,8 @@ app.whenReady().then(async () => {
           drawBar: drawBox ? String(drawBox.querySelector('.cm-draw-bar').textContent || '') : '',
           /* 主动开口：点下去必须有可见反应（文案变化或 blocked），不能没声没息 */
           proBefore: proBefore, proAfter: proAfter, proBlocked: proBlocked, proTitle: proTitle,
-          accSel: accSelVal, accFullBlocked: accFullBlocked,
+          proFeedback: proMsgAfter !== '' && proMsgAfter !== proMsgBefore,
+          accSel: accSelVal, accFullBlocked: accFullBlocked, accFullAllowed: accFullAllowed,
         };
         cmpNew.ok = cmpNew.screenOn && cmpNew.clipOff && cmpNew.clipToggled
           && cmpNew.observeInsideGrant && cmpNew.observeGroupGone && cmpNew.observeStatsGone
@@ -646,9 +670,8 @@ app.whenReady().then(async () => {
           && cmpNew.moodFull
           && cmpNew.drawMounted && cmpNew.drawSrcIsPng && cmpNew.drawStripped
           && cmpNew.drawBar.indexOf('确定性渲染非文生图') >= 0
-          && cmpNew.proBefore !== '' && cmpNew.proAfter !== cmpNew.proBefore
-          && cmpNew.proBlocked === true
-          && cmpNew.accSel === 'read' && cmpNew.accFullBlocked === true;
+          && cmpNew.proBefore !== '' && cmpNew.proFeedback === true
+          && cmpNew.accSel !== '' && cmpNew.accFullAllowed === true;
 
         /* 到这里才切回助理态：上面那些点击与流式都必须在伙伴态发生。
            切回后重读一次分区，把「只有一边藏、另一边还露着」的假分区抓出来。 */
@@ -657,22 +680,62 @@ app.whenReady().then(async () => {
         cmpPartition = {
           companion: inCompanionMode,
           assistant: inAssistantMode,
+          /* 版式已演进：原 companion 专属组并入 grant / affect，两个形态都不该再露出
+             空的 companion 组；voice / expression 仍双模式共用，other 只归助理态。 */
           ok: inCompanionMode.grant === true && inCompanionMode.affect === true
-            && inCompanionMode.companion === true && inCompanionMode.voice === true
+            && inCompanionMode.companion === false && inCompanionMode.voice === true
             && inCompanionMode.other === false && inCompanionMode.expression === true
             && inAssistantMode.grant === false && inAssistantMode.affect === false
             && inAssistantMode.companion === false && inAssistantMode.voice === true
-            && inAssistantMode.expression === true,
+            && inAssistantMode.other === true && inAssistantMode.expression === true,
           aiLinesHiddenInCompanion: aiLinesHiddenInCompanion,
           voiceBoxMoved: !!voiceBox,
           voiceSharedInCompanion: voiceSharedInCompanion,
         };
+
+        /* 2026-12-05 审美旋钮「肉眼可见」回归：此前 DOM 探针只查 subGroup=look /
+           inLook=true，漏了 <details> 默认折叠 —— 用户进个性页根本看不到旋钮。
+           这里真切页、真量滑块布局尺寸，助理/伙伴两态各验一次；
+           顺带验 slothead 配色随主题令牌变化（写死色值时不会变）。 */
+        try {
+          /* 设置页在 #mask 里，默认 display:none；不打开遮罩量到的 rect 恒为 0，
+             会把「正常可见」误判成「没看到」——必须和真人一样先掀开设置面板。 */
+          const maskEl = document.getElementById('mask');
+          if (maskEl) maskEl.classList.add('show');
+          const navPersona = document.querySelector('#setnav .setnav-i[data-pane="persona"]');
+          if (navPersona) navPersona.click();
+          const lookBox = document.querySelector('.cm-submenu[data-group="look"]');
+          const tasteEl = document.getElementById('tasteLayout');
+          const visible = () => {
+            if (!lookBox || !tasteEl) return false;
+            const r = tasteEl.getBoundingClientRect();
+            return lookBox.hasAttribute('open') && !lookBox.classList.contains('cm-mode-off')
+              && !!tasteEl.offsetParent && r.width > 1 && r.height > 1;
+          };
+          const assistantVisible = visible();
+          const headEl = lookBox ? lookBox.querySelector('.slothead') : null;
+          document.documentElement.setAttribute('data-theme', 't1');
+          const darkColor = headEl ? getComputedStyle(headEl).color : '';
+          document.documentElement.setAttribute('data-theme', 't2');
+          const lightColor = headEl ? getComputedStyle(headEl).color : '';
+          const compBtn2 = document.getElementById('cmCompanion');
+          if (compBtn2) compBtn2.click();
+          await new Promise((r) => setTimeout(r, 300));
+          const companionVisible = visible();
+          const backBtn2 = document.getElementById('cmAssistant');
+          if (backBtn2) backBtn2.click();
+          await new Promise((r) => setTimeout(r, 300));
+          tasteCheck = {
+            assistant: assistantVisible, companion: companionVisible,
+            themeFollows: !!darkColor && !!lightColor && darkColor !== lightColor,
+          };
+        } catch (e) { tasteCheck = { err: String(e && e.message || e) }; }
       } catch (e) { cmpNoBubble = { err: String(e && e.message || e) }; }
 
       return {
         cmpNoBubble: cmpNoBubble, cmpSwitch: cmpSwitch, cmpLayout: cmpLayout,
         cmpPersona: cmpPersona, cmpLife: cmpLife, cmpTts: cmpTts,
-        cmpPartition: cmpPartition, cmpNew: cmpNew,
+        cmpPartition: cmpPartition, cmpNew: cmpNew, tasteCheck: tasteCheck,
         btn: !!document.getElementById('teamModeBtn'),
         bound: typeof document.getElementById('teamModeBtn').onclick === 'function',
         tiers: document.querySelectorAll('#speakTiers .chip').length,
@@ -848,6 +911,41 @@ app.whenReady().then(async () => {
           const labels = [...box.querySelectorAll('button')].map((b) => b.textContent.trim());
           return labels.includes('关掉') || labels.includes('重试');
         })(),
+        /* 桌面动画组三态切换（2026-11-30）：真点一次精灵表按钮，确认事件绑定、
+           IPC 到达、且选中态真的高亮（用户反馈的「点了按钮高光不变」）。
+           分组位置也要验 —— companionMode 的运行时重排若漏登记，按钮会被搬去
+           「其他设置」并在伙伴态隐藏，用户照着「图标动图」往下找就找不到。 */
+        animGroup: await (async () => {
+          const q = document.getElementById('animQ');
+          const sp = document.getElementById('animSprite');
+          const pick = document.getElementById('animPack');
+          const apiFn = !!(window.orb && typeof window.orb.animGroupSet === 'function');
+          if (!sp || !apiFn) return { exists: !!sp, api: apiFn };
+          const sub = sp.closest('.cm-submenu');
+          const layout = {
+            exists: true, api: apiFn,
+            packSelect: !!pick,
+            noStatusText: !document.getElementById('animGroupMsg')
+              && !document.getElementById('charPet'),
+            inExpression: !!sp.closest('.cm-slot[data-group="expression"]'),
+            /* 「下面」= 同一个子菜单里紧邻其后，不是同一个 slotbox。 */
+            nearGif: (() => {
+              const gifBox = document.getElementById('gifToggle')?.closest('.slotbox');
+              const spBox = sp.closest('.slotbox');
+              const slot = sp.closest('.cm-slot');
+              if (!gifBox || !spBox || !slot || gifBox.parentElement !== slot || spBox.parentElement !== slot) return false;
+              const kids = [...slot.children];
+              return kids.indexOf(spBox) === kids.indexOf(gifBox) + 1;
+            })(),
+            hidden: sp.classList.contains('cm-mode-off') || !!(sub && sub.hidden),
+          };
+          sp.click();
+          await new Promise((r) => setTimeout(r, 250));
+          /* 三态互斥：点了精灵表 → 只有它带 .sel，Q 版与下拉都必须去高亮。 */
+          layout.selected = sp.classList.contains('sel');
+          layout.exclusive = !q.classList.contains('sel') && !(pick && pick.classList.contains('sel'));
+          return layout;
+        })(),
         /* 桩路由是否真的生效：API 必须指向本地桩，href 里必须带 ?bridge=。
            没有这两项，"请求打到了别的桥"这种假绿就查不出来。 */
         api: String(API || ''),
@@ -859,6 +957,7 @@ app.whenReady().then(async () => {
   console.log("ELECTRON_FATAL=" + JSON.stringify(fatal));
   console.log("STUB_HITS=" + hits);
   console.log("STUB_DRAIN_HITS=" + drainHits);
+  console.log("STUB_ANIM_SET=" + animSetCalls);
   const good = !fatal.length && probe.btn && probe.bound
     && probe.tiers === 3 && probe.tierNames === "安静/标准/及时"
     && probe.mode === false && !(probe.panes || "").split(",").includes("team")
@@ -879,6 +978,12 @@ app.whenReady().then(async () => {
     && probe.autoStart.isSwitch === true && probe.autoStart.defaultOff === true
     && probe.autoStart.hasStateText === true
     && probe.graphEditor === true && probe.preflight === true
+    /* 桌面动画组：按钮可见、与图标动图同组、点击真的走到 IPC 且选中态可见。 */
+    && probe.animGroup && probe.animGroup.exists === true && probe.animGroup.api === true
+    && probe.animGroup.inExpression === true && probe.animGroup.nearGif === true
+    && probe.animGroup.hidden === false && probe.animGroup.selected === true
+    && probe.animGroup.exclusive === true && probe.animGroup.packSelect === true
+    && probe.animGroup.noStatusText === true && animSetCalls >= 1
     && probe.cmpLayout && probe.cmpLayout.ok === true && probe.cmpLayout.css === true
     && probe.cmpSwitch && probe.cmpSwitch.active === true && probe.cmpSwitch.hook === true
     && probe.cmpSwitch.attr === 'on' && probe.cmpSwitch.pressed === 'true'
@@ -896,6 +1001,8 @@ app.whenReady().then(async () => {
     && probe.cmpPartition.aiLinesHiddenInCompanion === true
     && probe.cmpPartition.voiceBoxMoved === true
     && probe.cmpPartition.voiceSharedInCompanion === true
+    && probe.tasteCheck && probe.tasteCheck.assistant === true
+    && probe.tasteCheck.companion === true && probe.tasteCheck.themeFollows === true
     && probe.cmpNew && probe.cmpNew.ok === true
     && chatBodies.length >= 1 && chatBodies[chatBodies.length - 1].persona === 'tsundere'
     && !Object.prototype.hasOwnProperty.call(chatBodies[chatBodies.length - 1], 'spec')

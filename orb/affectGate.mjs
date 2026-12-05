@@ -38,18 +38,32 @@ const DEFAULTS = Object.freeze({
  *   安静 → 偏 Silent；标准 → 偏 Delayed；及时 → 偏 Immediate。
  * 三档都保留 DEFAULTS 里的护栏（burstMax >= 1、冷却 > 0），不是把门控关掉。
  */
+/* 生产主动开口链路的节律参数（2026-11-22 补）。
+ * 上面的 params 判「这一句该不该说」（panel 侧门控/影子判定），
+ * 这里的 proactivity 判「多久说一次 / 一轮说几句」（lifeProactivity + M4 timingGate）。
+ * 两者刻意分开：既有门控参数与单测契约一个字不改；standard 与生产默认值逐字一致，
+ * 因此不切档时行为完全不变。档位一变，两套参数同时跟着变，按钮才不是空头开关。
+ * 护栏仍然常开：三档的 minGapMs / budgetMax 都 > 0，不存在「关掉节流」的档。 */
+const PROACTIVITY_STANDARD = Object.freeze({
+  minGapMs: 90_000, dedupeMs: 5 * 60_000, threshold: 0.35, budgetMax: 3,
+});
+export const DEFAULT_PROACTIVITY = PROACTIVITY_STANDARD;
+
 export const SPEAK_TIERS = Object.freeze({
   quiet: Object.freeze({
     id: "quiet", name: "安静", hint: "少开口，只在确实值得打断时才说",
     params: Object.freeze({ presentWindowMs: 240_000, cooldownMs: 600_000, minConfidence: 0.8, burstWindowMs: 300_000, burstMax: 1 }),
+    proactivity: Object.freeze({ minGapMs: 600_000, dedupeMs: 30 * 60_000, threshold: 0.55, budgetMax: 1 }),
   }),
   standard: Object.freeze({
     id: "standard", name: "标准", hint: "按情境判断，能等就等一会儿再说",
     params: Object.freeze({ ...DEFAULTS }),
+    proactivity: PROACTIVITY_STANDARD,
   }),
   prompt: Object.freeze({
     id: "prompt", name: "及时", hint: "有进展就说，少等",
     params: Object.freeze({ presentWindowMs: 30_000, cooldownMs: 60_000, minConfidence: 0.45, burstWindowMs: 300_000, burstMax: 5 }),
+    proactivity: Object.freeze({ minGapMs: 20_000, dedupeMs: 60_000, threshold: 0.22, budgetMax: 6 }),
   }),
 });
 export const SPEAK_TIER_IDS = Object.freeze(Object.keys(SPEAK_TIERS));
@@ -339,6 +353,8 @@ export function createAffectGate(opts = {}) {
     setOptions,
     setTier,
     tier: () => tier,
+    /* 当前档位对应的生产开口节律；桥在每次 chain / tick 前读它。 */
+    proactivityParams: () => (SPEAK_TIERS[tier] && SPEAK_TIERS[tier].proactivity) || PROACTIVITY_STANDARD,
     inferTier: inferTierFromText,
     options: () => ({ ...opt }),
     // 参数保留：调好的窗口不该因为清空记录被重置。

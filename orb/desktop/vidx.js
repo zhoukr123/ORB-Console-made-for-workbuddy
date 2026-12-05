@@ -485,6 +485,28 @@ function writeJson(file, obj) {
   fs.renameSync(tmp, file);
 }
 
+/* ---- V-01 / V-03：确定性 Gate（纯逻辑层，零模型调用） ----
+ * 判定模块是 ESM，本文件是 CJS 主进程文件。只在 run() 里动态 import 一次，
+ * 结果以普通对象传给同步的 buildIndex / buildTimeline，不改它们的调用约定。
+ * 开发态 orb/desktop/vidx.js → ../measureManifest.mjs；
+ * 打包态 resources/app/vidx.js → ../measureManifest.mjs（BRIDGE_LOCAL 拷到 resources/）。
+ * 两级相对路径一致；模块不可用一律诚实降级，绝不阻塞既有解析。 */
+let gateCache;
+async function loadEvidenceGate() {
+  if (gateCache !== undefined) return gateCache;
+  try {
+    const [mm, ag] = await Promise.all([
+      import("../measureManifest.mjs"),
+      import("../audioGate.mjs"),
+    ]);
+    gateCache = { mm, ag };
+  } catch (e) {
+    note("证据门模块不可用（诚实降级）:", errText(e));
+    gateCache = null;
+  }
+  return gateCache;
+}
+
 /** 跑一次 vidx_probe.py 的子命令，从 <<<ORB ... ORB>>> 之间取 JSON。 */
 function runProbe(py, args, onLine) {
   return new Promise((resolve) => {
@@ -689,6 +711,41 @@ async function run(src) {
       frames: fr.frames || [], elapsedSec: fr.elapsedSec,
     });
 
+    /* ---- 3.5 V-01：时间真源 ----
+     * frames.json 的 t 来自 PyAV frame.time，是量测值不是模型估的；
+     * 固定间隔抽帧只作导航，量测不可用时明确写 measure: unavailable，
+     * 绝不让模型「估」时刻。 */
+    const gate = await loadEvidenceGate();
+    let measure = null;
+    if (gate) {
+      const probe = {
+        available: (fr.frames || []).length > 0,
+        ok: (fr.frames || []).length > 0,
+        source: "frames.json (PyAV frame.time)",
+        events: (fr.frames || []).map((f) => ({ at: f.t, kind: "frame", value: null })),
+      };
+      const parsed = gate.mm.parseProbe(probe);
+      const tl = gate.mm.buildTimeline({ probe });
+      measure = {
+        lines: tl.lines, kind: tl.kind, fallback: tl.fallback,
+        available: parsed.ok, source: parsed.source, eventCount: parsed.events.length,
+      };
+      writeJson(path.join(dir, "measure.json"), {
+        available: parsed.ok, source: parsed.source, note: parsed.note,
+        events: parsed.events, authority: gate.mm.authorityOf("measure"),
+        measuredAt: new Date().toISOString(),
+      });
+    } else {
+      writeJson(path.join(dir, "measure.json"), {
+        available: false, note: "measure: unavailable（证据门模块不可用）", events: [],
+      });
+      measure = {
+        lines: ["- 量测：measure: unavailable",
+          "- 时间：我没有可读信息（固定间隔抽帧仅作导航，不作为可引用时刻）"],
+        kind: "unavailable", fallback: true, available: false, source: null, eventCount: 0,
+      };
+    }
+
     /* ---- 4. 台词（可选） ---- */
     let transcript = null;
     const wavSource = audioPath || (meta.hasAudio ? mediaPath : "");
@@ -699,24 +756,51 @@ async function run(src) {
       if (ar.ok) {
         setPhase("asr", 78, "转写台词（可能要一会儿）…");
         transcript = await transcribe(wav, meta.durationSec, job.hotwords);
+        /* V-03：声学门必须排在台词回顾之前（顺序错了直接拒，不静默放行）。
+         * ASR 服务若回传可选 acousticProbe（VAD 开/关两路 + no_speech）才做真判定；
+         * 没有 probe 一律 probe-unavailable：未知 ≠ 幻觉，保持原行为只标注。
+         * 铁律：转写文本非空 ≠ 有语音。 */
+        if (transcript && transcript.ok && gate) {
+          const order = gate.ag.checkOrder(["audio-probe", "transcript-review"]);
+          const ap = transcript.acousticProbe;
+          const v = gate.ag.judgeSpeech({
+            probeAvailable: Boolean(ap),
+            vadSegments: (ap && ap.vadSegments) || [],
+            forcedSegments: (ap && ap.forcedSegments) || transcript.segments || [],
+            noSpeechAvg: (ap && ap.noSpeechAvg) || 0,
+            acousticKind: (ap && ap.acousticKind) || "",
+          });
+          transcript.acoustic = Object.assign({}, v, { orderOk: order.ok, orderCode: order.code });
+          if (!order.ok) {
+            transcript.unverified = true;
+            note("声学门顺序校验失败，跳过台词回顾:", order.code);
+          } else if (v.verdict === "hallucination") {
+            transcript.unverified = true;
+            note("声学门判为幻觉，不生成可引用台词:", v.code);
+          }
+        }
         if (transcript && transcript.ok) {
-          job.hasTranscript = true;
+          job.hasTranscript = !transcript.unverified;
           /* 先落一份原始转写：回顾这一步可能超时、可能接口不通，
              但「这段片子有台词」这件事不能因为回顾失败而丢。 */
           writeJson(path.join(dir, "transcript.json"), transcript);
-          setPhase("review", 88, "回顾台词（校正同音字、专名、数字）…");
-          const rv = await reviewTranscript(transcript, meta, job.title, job.hotwords || []);
-          if (rv.ok) {
-            job.reviewed = true;
-            job.reviewChanged = rv.changed;
-            job.suspects = rv.suspects || 0;
-            /* 改写后的版本覆盖同一份 transcript.json；原文留在每段的 textRaw 里可回溯，
-               疑似项留在 suspect 里（**没有动 text**，只是标注）。 */
-            writeJson(path.join(dir, "transcript.json"), transcript);
-            note("台词回顾:", rv.model, "改动", rv.changed, "段 / 疑似", rv.suspects || 0,
-              "处 / 覆盖", rv.covered, "段，耗时", rv.ms + "ms");
+          if (transcript.unverified) {
+            note("台词未经声学证伪：保留原始转写，但不提供可引用台词");
           } else {
-            note("台词回顾跳过（保留原始转写）:", rv.error);
+            setPhase("review", 88, "回顾台词（校正同音字、专名、数字）…");
+            const rv = await reviewTranscript(transcript, meta, job.title, job.hotwords || []);
+            if (rv.ok) {
+              job.reviewed = true;
+              job.reviewChanged = rv.changed;
+              job.suspects = rv.suspects || 0;
+              /* 改写后的版本覆盖同一份 transcript.json；原文留在每段的 textRaw 里可回溯，
+                 疑似项留在 suspect 里（**没有动 text**，只是标注）。 */
+              writeJson(path.join(dir, "transcript.json"), transcript);
+              note("台词回顾:", rv.model, "改动", rv.changed, "段 / 疑似", rv.suspects || 0,
+                "处 / 覆盖", rv.covered, "段，耗时", rv.ms + "ms");
+            } else {
+              note("台词回顾跳过（保留原始转写）:", rv.error);
+            }
           }
         } else if (transcript) {
           note("转写未完成:", transcript.error);
@@ -730,8 +814,8 @@ async function run(src) {
     setPhase("compose", 94, "生成索引…");
     const frames = fr.frames || [];
     const idx = path.join(dir, "index.md");
-    fs.writeFileSync(idx, buildIndex({ job, meta, frames, interval, transcript, origin }), "utf8");
-    fs.writeFileSync(path.join(dir, "timeline.md"), buildTimeline({ meta, frames, transcript }), "utf8");
+    fs.writeFileSync(idx, buildIndex({ job, meta, frames, interval, transcript, origin, measure }), "utf8");
+    fs.writeFileSync(path.join(dir, "timeline.md"), buildTimeline({ meta, frames, transcript, measure }), "utf8");
     job.indexPath = idx;
 
     job.running = false;
@@ -800,6 +884,9 @@ async function transcribe(wavPath, durationSec, hotwords) {
       lang: j.lang || "",
       audioSec: Number(j.audioSec) || 0,
       rtf: Number(j.rtf) || 0,
+      /* V-03 可选声学探针：本地 ASR 服务若提供 VAD 开/关两路与 no_speech，
+         才允许做幻觉证伪；不提供时由 judgeSpeech 判 probe-unavailable，诚实降级。 */
+      acousticProbe: (j.acousticProbe && typeof j.acousticProbe === "object") ? j.acousticProbe : null,
       emotions,
       emotionsZh: (j.emotionsZh && typeof j.emotionsZh === "object") ? j.emotionsZh : {},
       dominant: j.dominant || "",
@@ -1306,7 +1393,7 @@ function reviewSummary(transcript) {
   return bits.join("，") + "。只校正同音字/专名/数字/断句，不改内容与语气。";
 }
 
-function buildIndex({ job, meta, frames, interval, transcript, origin }) {
+function buildIndex({ job, meta, frames, interval, transcript, origin, measure }) {
   const L = [];
   /* front-matter：md 是唯一源格式，后面 html/pdf/docx/zip 都只是它的换壳产物。
      epoch 在桌面侧拿不到（bridge 才是唯一来源），这里写 0，导出时由 bridge 补签当代值。 */
@@ -1319,6 +1406,16 @@ function buildIndex({ job, meta, frames, interval, transcript, origin }) {
   L.push("");
   L.push("- 来源：" + md.safeLink(origin));
   L.push("- 时长：" + fmtClock(meta.durationSec) + " · " + meta.width + "×" + meta.height + " · " + (meta.fps || 0) + "fps · " + meta.videoCodec);
+  /* V-01：时间真源单列一行，量测不可用时不许含糊过去。 */
+  if (measure) L.push("- 量测：" + (measure.available
+    ? ("可用（" + measure.source + "，" + measure.eventCount + " 个时刻；时间只信量测，固定间隔抽帧仅作导航）")
+    : "measure: unavailable（我没有可读信息；固定间隔抽帧仅作导航）"));
+  /* V-03：声学门结论随索引一起落盘，不进记忆、不进引用。 */
+  if (transcript && transcript.acoustic) {
+    const ac = transcript.acoustic;
+    L.push("- 声学门：" + ac.code + "（" + ac.verdict + "）"
+      + (transcript.unverified ? "；台词未经证伪，不可引用" : "；未判为幻觉"));
+  }
   if (meta.audioSeparate) L.push("- 音轨：独立音频流（DASH 音视频分离，画面文件本身不含声音）");
   const segN = (transcript && transcript.ok && transcript.segments) ? transcript.segments.length : 0;
   L.push("- 台词：" + (transcript && transcript.ok
@@ -1440,14 +1537,25 @@ function segTag(s, v) {
   return s.emotionZh;
 }
 
-function buildTimeline({ meta, frames, transcript }) {
+function buildTimeline({ meta, frames, transcript, measure }) {
   const L = [];
   L.push(md.frontMatter({
     key: "timeline", epoch: 0, generatedAt: new Date().toISOString(),
     source: "vidx", revision: 1,
   }).trimEnd());
   L.push("");
-  const segs = (transcript && transcript.ok && transcript.segments) ? transcript.segments : [];
+  /* V-01：量测段是时间真源；不可用时明确写「我没有可读信息」，不许模型估时刻。 */
+  if (measure) {
+    L.push("## 量测（时间真源）");
+    for (const line of (measure.lines || [])) L.push(line);
+    L.push("");
+  }
+  /* V-03：声学门未通过时，timeline 不生成任何可引用台词。 */
+  if (transcript && transcript.unverified) {
+    L.push("> 声学门判定为幻觉或未证实，本片不提供可引用台词（转写文本非空 ≠ 有语音）。");
+    L.push("");
+  }
+  const segs = (transcript && transcript.ok && !transcript.unverified && transcript.segments) ? transcript.segments : [];
   /* 顶部一行说明"这些字是被校对过的"。Agent 主要读这个文件，
      它需要知道台词不是原始转写 —— 否则会把模型改错的字当原话引用。 */
   const rv = transcript && transcript.review;

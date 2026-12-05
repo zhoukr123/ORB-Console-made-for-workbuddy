@@ -154,3 +154,17 @@ test('snapshot 公布人格枚举与默认值，但不声称保存了「当前�
   assert.equal(s.persona.id, DEFAULT_PERSONA);
   assert.equal(Object.prototype.hasOwnProperty.call(s, 'activePersona'), false);
 });
+
+/* 2026-11-18 用户诉求：不要给模型任何「强制只读」的指令。
+   此前 buildChatSystemPrompt 的人格段写着「只读约束 > 对话规则」「不改变上面的只读约束」，
+   模型即使收到「已授权」状态段，仍被这两个旧标签压着，连看屏都答做不到。
+   修法：措辞改成「能力边界（以本轮授权状态为准）」，安全边界不放松，标签不再打架。 */
+test('system prompt 不注入「强制只读 / 只读约束」字样，能力边界以授权态为准', () => {
+  const r = buildChatSystemPrompt('tsundere', CHAT.SYSTEM_PROMPT);
+  assert.doesNotMatch(r.system, /只读约束/);
+  assert.doesNotMatch(r.system, /只读底座/);
+  assert.match(r.system, /能力边界（以本轮授权状态为准）/);
+  assert.match(r.system, /已授权的能力照常执行，不因措辞而自我设限/);
+  /* 真正的安全边界仍在：写动作以授权状态为准这条不能丢。 */
+  assert.ok(CHAT_RULES.some((x) => /授权状态.*决定/.test(x)));
+});

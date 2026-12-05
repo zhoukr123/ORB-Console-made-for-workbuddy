@@ -142,7 +142,9 @@ test('SE-7 四条链路都真的接了：解析优先 + 说话选择性', () => 
   /* 说话选择性：门在接地处，理由写进代码 */
   assert.match(b, /screenEvidence\.gate\(\{/);
   assert.match(b, /strategy-witness|strategyId: st\.id/);
-  assert.match(b, /这一轮需要画面内容，但当前读不到这一屏/);
+  /* 2026-11-16 收紧：读不到时按事实说「没读出文字」，不再给模型编「没有权限」的空间 */
+  assert.match(b, /这一屏没读出可用文字/);
+  assert.match(b, /不要说「没有权限 \/ 被锁在代码里/);
   /* 主动开口：只带 hot / warm 的证据 */
   assert.match(b, /function proactiveEvidence\(\)/);
   assert.match(b, /ev\.freshness !== 'hot' && ev\.freshness !== 'warm'/);
@@ -154,7 +156,7 @@ test('SE-7 四条链路都真的接了：解析优先 + 说话选择性', () => 
   /* 发送前只在「证据旧了」时才补，够新就 0 等待 */
   assert.match(cm, /function evidenceStale\(\)/);
   assert.match(cm, /if \(!evidenceStale\(\)\)/);
-  assert.match(cm, /Promise\.race\(\[warmEvidence\(t, urgent\)/);
+  assert.match(cm, /Promise\.race\(\[warmEvidence\((?:t|text), urgent\)/);
   /* 三层阶梯仍然在，且视频类从 OCR 起手（来自 screenCadence） */
   assert.match(cm, /function tryOcr\(t\)/);
 });

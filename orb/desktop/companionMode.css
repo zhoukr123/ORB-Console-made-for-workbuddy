@@ -160,7 +160,17 @@ html[data-companion="on"] .msg.orb::before { opacity: .22; }
 .cm-grant-scenes { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0 10px; }
 .cm-grant-scenes .chip { font-size: 12px; }
 .cm-grant-scenes .chip[data-act="revokeAll"] { border-style: dashed; opacity: .8; }
+/* 「设定为默认」已生效时只置灰，不改文案；改动任意授权后自动恢复可点。 */
+.cm-grant-scenes .chip[data-act="setDefault"]:disabled { opacity: .45; cursor: not-allowed; transform: none; box-shadow: none; }
 .cm-grant-list { display: flex; flex-direction: column; gap: 8px; }
+/* 授权分组标题（2026-11-17）：浏览器操作 / 软件操作 / 其它能力。
+   只是视觉归拢，令牌与点击逻辑不变；第一组不再额外留白。 */
+.cm-grant-group {
+  font-size: 12px; font-weight: 600; letter-spacing: .02em;
+  color: var(--accent, var(--fg)); opacity: .85;
+  padding: 2px 2px 0; margin-top: 6px;
+}
+.cm-grant-group:first-child { margin-top: 0; }
 .cm-grant-row {
   display: flex; flex-direction: column; gap: 2px;
   padding: 8px 10px; border: 1px solid var(--border);

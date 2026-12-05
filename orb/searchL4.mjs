@@ -26,6 +26,7 @@ export const L4_REASON_CODES = Object.freeze({
   HTTP_ERROR: "http-error",
   BAD_JSON: "bad-json",
   EMPTY_RESULTS: "empty-results",
+  CONTENT_UNREADABLE: "content-unreadable",
 });
 
 /* provider 内部拒因 → 对外统一「能力不可用」。不放进 L4_REASON_CODES，

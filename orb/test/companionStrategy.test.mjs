@@ -5,13 +5,32 @@ import { chooseStrategy, STRATEGY, LABEL, FRESH_MS } from '../companionStrategy.
 
 const run = (ctx) => chooseStrategy(ctx);
 
-/* CS-1 判定顺序即优先级：夜深压过一切（深夜给人推事情最容易掉信任）。 */
-test('CS-1 夜深一律 rest，且不允许主动开口', () => {
+/* CS-1 判定顺序即优先级（2026-11-16 改口径）。
+ * 原口径：夜深一律 rest 且不许主动开口。用户三次反馈之后推翻：
+ *   · 「不要太多的负面情绪，例如引导用户去休息睡觉」
+ *   · 「不要每句话都提，只有第一句或问起时间时提一下即可」
+ *   · 「下午应当表现得更积极一些」
+ * 新口径：夜里走 AMBIENT（陪而不推、不催睡、带点亮色），允许主动开口 ——
+ * 「劝睡」的次数由 sleepNudge 的额度管，而不是靠禁止说话来管。
+ * 低气压（心境负面）仍然收束，并且仍然不许主动开口 —— 这一条一个字没松。 */
+test('CS-1 夜里走「陪伴」而不是「收束」；低气压才收束且不许主动开口', () => {
   for (const period of ['deep-night', 'night']) {
     const r = run({ mood: '明亮', fast: { arousal: 0.9, impulse: 0.9 }, period });
-    assert.equal(r.id, STRATEGY.REST, period);
-    assert.equal(r.allowProactive, false);
+    assert.equal(r.id, STRATEGY.AMBIENT, period);
+    assert.equal(r.allowProactive, true, '夜里不该因为「天黑了」就闭嘴');
+    /* 只禁「劝他睡」这种实际话术，不禁「不要催他睡」这条禁令本身。 */
+    assert.doesNotMatch(r.text, /早点休息|快去睡|该睡了|催他睡觉吧/, '陪伴策略里不许出现劝睡话术');
+    assert.match(r.text, /不要催他睡/, '陪伴策略要明写禁止催睡');
   }
+  /* 低气压 + 夜里 → 收束；低气压 + 白天 → 在场（原来就是这样，没有改）。 */
+  for (const period of ['deep-night', 'night']) {
+    const r = run({ mood: '低落', fast: { arousal: 0.2, impulse: 0.1 }, period });
+    assert.equal(r.id, STRATEGY.REST, period);
+    assert.equal(r.allowProactive, false, '心境负面时仍不许主动开口');
+  }
+  const dayLow = run({ mood: '低落', fast: { arousal: 0.2, impulse: 0.1 }, period: 'day' });
+  assert.equal(dayLow.id, STRATEGY.ATTEND);
+  assert.equal(dayLow.allowProactive, false, '心境负面时仍不许主动开口');
 });
 
 /* CS-2 负面心境压过屏幕：有具体细节也不该在人家难过时当谈资。 */
@@ -78,7 +97,7 @@ test('CS-9 策略段明写与人格的分工和冲突优先级', () => {
 });
 
 /* CS-10 每条策略的正文都带反向约束，不能只说「做什么」不说「别越界」。 */
-test('CS-10 六种策略的正文都非空，且都含禁止性措辞', () => {
+test('CS-10 七种策略的正文都非空，且都含禁止性措辞', () => {
   const cases = [
     { mood: '紧绷', period: 'day' },
     { mood: '低落', period: 'day' },
@@ -87,6 +106,7 @@ test('CS-10 六种策略的正文都非空，且都含禁止性措辞', () => {
     { mood: '明亮', fast: { arousal: 0.4, impulse: 0.4 }, period: 'day' },
     { mood: '平稳', screen: { has: true, ageMs: 1000 }, period: 'day' },
     { mood: '平稳', period: 'night' },
+    { mood: '低落', fast: { arousal: 0.1, impulse: 0.1 }, period: 'night' },
   ];
   const ids = new Set();
   for (const c of cases) {
@@ -96,7 +116,8 @@ test('CS-10 六种策略的正文都非空，且都含禁止性措辞', () => {
     assert.ok(/不|别/.test(r.text), r.id + ' 缺反向约束');
     assert.ok(LABEL[r.id], r.id + ' 缺标签');
   }
-  for (const id of [STRATEGY.ATTEND, STRATEGY.EXPLORE, STRATEGY.STEADY, STRATEGY.WITNESS, STRATEGY.LIFT, STRATEGY.REST]) {
+  for (const id of [STRATEGY.ATTEND, STRATEGY.EXPLORE, STRATEGY.STEADY, STRATEGY.WITNESS,
+    STRATEGY.LIFT, STRATEGY.AMBIENT, STRATEGY.REST]) {
     assert.ok(ids.has(id), '用例没有覆盖 ' + id);
   }
 });

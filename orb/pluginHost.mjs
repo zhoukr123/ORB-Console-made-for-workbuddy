@@ -17,8 +17,11 @@
  *    声明式验收闸门，restart-required 不算成功；生成物不得直接注册进 /api/call。
  *    内置插件无 origin，走原来的轻量路径，不受影响。
  */
-import { createArtifactGate } from "./pluginArtifactGate.mjs";
+import {
+  createArtifactGate, CANDIDATE_STATUS, GATE_CODES,
+} from "./pluginArtifactGate.mjs";
 import { createCapabilityFlow } from "./capabilityFlow.mjs";
+import { validateDescriptor } from "./descriptorSpec.mjs";
 
 const ID_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
 const LEVELS = new Set(["S", "A"]);
@@ -528,6 +531,9 @@ export function createPluginHost(opts = {}) {
      run() 只查注册表，伙伴态只要过了 ops 层就能执行任意插件。这里把裁决权交给宿主，
      宿主可按「内置只读插件 / 外部插件 / 授权 token」区分；未注入时行为与旧版一致。 */
   const invocationPolicy = typeof opts.invocationPolicy === "function" ? opts.invocationPolicy : null;
+  /* P2-2：严格描述符规范默认关闭，避免旧存量包一夜之间全被拒；
+     新包/新宿主可显式打开，缺 whenToUse / 反例 / 版本链就在注册前拒。 */
+  const requireDescriptorSpec = opts.requireDescriptorSpec === true;
 
   const entries = new Map(); // id -> { plugin, builtin }
   const builtinIds = new Set();
@@ -569,12 +575,31 @@ export function createPluginHost(opts = {}) {
     if (!LEVELS.has(plugin.level)) return { ok: false, error: "bad-level" };
     if (entries.has(plugin.id)) return { ok: false, error: "duplicate-id" };
 
+    if (requireDescriptorSpec) {
+      const d = validateDescriptor(plugin.descriptor || plugin, { strict: true });
+      if (!d.ok) return { ok: false, error: `descriptor:${d.code}`, descriptor: d };
+    }
+
     /* 生成物 / 外部导入：三段式声明式验收（做什么 / 入口在哪 / 如何验收）。
      * 闸门拒绝时绝不进注册表 —— 尤其 api_call_register 与 restart-required，
      * 前者是硬红线，后者只是「配置已保存未激活」，不能算安装成功。 */
     if (plugin.origin) {
-      const v = artifactGate.validate(plugin, { approvedBy: plugin.approvedBy || "" });
+      const v = artifactGate.validate(plugin, {
+        approvedBy: plugin.approvedBy || "",
+        candidateApprovedBy: plugin.candidateApprovedBy || "",
+      });
       if (!v.ok) return { ok: false, error: `artifact-gate:${v.code}`, gate: v };
+      /* P1-1：闸门验证通过 ≠ 可以执行。generated / imported 在人工确认前只到
+         candidate_ready，绝不写进可执行注册表；确认后由同一入口采纳。 */
+      if (v.candidateState === CANDIDATE_STATUS.READY) {
+        return {
+          ok: false,
+          error: `artifact-gate:${GATE_CODES.CANDIDATE_NOT_ADOPTED}`,
+          candidateState: CANDIDATE_STATUS.READY,
+          gate: v,
+          note: "候选已就绪但未获人工确认，不能注册为可执行能力",
+        };
+      }
     }
 
     /* 唯一收敛点：伙伴形态 / 急停只读、不可信清单、descriptor 声明危险能力，

@@ -27,10 +27,15 @@ const html = fs.readFileSync(path.join(ROOT, "desktop", "panel.html"), "utf8");
 test("静态契约：对外只经 cliAuthNow() 读登录态，不直接读裸变量", () => {
   assert.match(bridge, /function cliAuthNow\(\)/, "保鲜期判断函数必须存在");
   assert.match(bridge, /auth: cliAuthNow\(\)/, "payload 必须走 cliAuthNow()");
-  /* 裸变量只该出现在它自己的定义、setCliAuth、cliAuthNow 三处。 */
+  /* 裸变量的合法用途只有三种，都在状态机自己身上：
+       ① cliAuthNow 里判保鲜期；② setCliAuth 里判「值变了才落盘」；
+       ③ setCliAuthFatal 里判「已经 ok 就别倒退」。
+     别的任何地方（面板 payload、任务调度、日志）都要走 cliAuthNow()。 */
   const rawReads = (bridge.match(/wbCliAuth\s*(===|!==|\?|:)/g) || []);
-  assert.equal(rawReads.length <= 2, true,
-    "除了 cliAuthNow 内部，别处不该拿裸 wbCliAuth 做判断：命中 " + rawReads.length + " 处");
+  assert.equal(rawReads.length <= 3, true,
+    "除了这三个状态机函数，别处不该拿裸 wbCliAuth 做判断：命中 " + rawReads.length + " 处");
+  assert.match(bridge, /function setCliAuth\(v\)/);
+  assert.match(bridge, /function setCliAuthFatal\(raw\)/);
 });
 
 test("静态契约：所有写入都走 setCliAuth（带上判定时刻）", () => {
@@ -45,8 +50,8 @@ test("静态契约：「重新检测」会复位登录态结论", () => {
   const at = bridge.indexOf('url.pathname === "/api/wb-cli"');
   assert.ok(at > 0, "/api/wb-cli 路由找不到");
   const seg = bridge.slice(at, at + 900);
-  assert.match(seg, /if \(refresh\) \{ wbCliAuth = "unknown"; wbCliAuthAt = 0; \}/,
-    "刷新分支必须把结论复位成 unknown —— 否则用户登录后仍然一直显示未登录");
+  assert.match(seg, /if \(refresh\) \{ wbCliAuth = "unknown"; wbCliAuthAt = 0; wbCliLastFail = ""; persistCliAuth\(\); \}/,
+    "刷新分支必须把结论复位成 unknown（内存 + 落盘）—— 否则用户登录后仍然一直显示未登录");
   assert.match(seg, /authReset: !!refresh/);
 });
 
@@ -62,11 +67,22 @@ const BODY = bridge.slice(from, to);
 function makeAuth() {
   const clock = { t: 1_700_000_000_000 };
   const FakeDate = { now: () => clock.t };
+  /* 这段代码现在还会读一次落盘文件（让结论跨重启有效）。单测里给它一个
+     「文件不存在」的最小环境：读抛错 → 走 catch 保持 unknown；写是空操作。 */
+  const stubFs = {
+    readFileSync() { throw new Error("ENOENT"); },
+    writeFileSync() {}, renameSync() {}, existsSync() { return false; },
+    mkdirSync() {},
+  };
+  const writes = [];
   const factory = new Function(
-    "Date",
-    BODY + "\nreturn { set: setCliAuth, now: cliAuthNow, ttl: WB_CLI_AUTH_TTL_MS };",
+    "Date", "path", "fsSync", "DATA_DIR", "writeJsonAtomic", "writes",
+    BODY + "\nreturn { set: setCliAuth, now: cliAuthNow, ttl: WB_CLI_AUTH_TTL_MS,"
+      + " fatal: setCliAuthFatal, lastFail: () => wbCliLastFail, writes };",
   );
-  return { api: factory(FakeDate), clock };
+  const api = factory(FakeDate, path, stubFs, "/nonexistent-data-dir",
+    (file, obj) => { writes.push(obj); }, writes);
+  return { api, clock };
 }
 
 test("行为：被判未登录在保鲜期内仍然算数", () => {
@@ -89,6 +105,41 @@ test("行为：ok 是事实、不会被保鲜期抹掉", () => {
   api.set("ok");
   clock.t += api.ttl * 10;
   assert.equal(api.now(), "ok");
+});
+
+/* ---------- 行为：别再拿「额度不足」当「没登录」 ---------- */
+
+test("行为：只有真·鉴权文本才被判未登录", () => {
+  const { api } = makeAuth();
+  assert.equal(api.fatal("Authentication required. Please use /login"), "auth");
+  assert.equal(api.now(), "not-logged-in");
+});
+
+test("行为：额度不足 / 429 限流不再把登录态判成未登录，反而证明 token 是通的", () => {
+  const q = makeAuth();
+  /* 从 unknown 开始：能拿到 429 说明鉴权通过 → 应当记 ok，而不是 not-logged-in */
+  assert.equal(q.api.fatal("429 Too Many Requests rate limit exceeded"), "quota");
+  assert.equal(q.api.now(), "ok", "429 被当成未登录，用户就会去白重登一遍");
+  assert.equal(q.api.lastFail(), "quota", "但要记住失败性质，面板才能说「是额度不是登录」");
+  /* 已经是 ok 时遇到额度错误，不能倒退回未登录 */
+  const a = makeAuth();
+  a.api.set("ok");
+  a.api.fatal("额度已用尽，请充值");
+  assert.equal(a.api.now(), "ok");
+});
+
+test("行为：超时/空输出这类失败一律不动登录态", () => {
+  const { api } = makeAuth();
+  api.set("ok");
+  assert.equal(api.fatal("Command timed out after 30000ms"), "");
+  assert.equal(api.now(), "ok", "超时不是没登录");
+});
+
+test("行为：ok 会落盘（重启后不该再显示未登录）", () => {
+  const { api } = makeAuth();
+  api.set("ok");
+  assert.equal(api.writes.length >= 1, true, "成功一次必须写盘，否则重启又回到未登录");
+  assert.equal(api.writes[api.writes.length - 1].v, "ok");
 });
 
 /* ---------- 面板口径 ---------- */

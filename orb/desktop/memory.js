@@ -73,6 +73,11 @@ function normalizeRow(r, fallbackNow) {
   if (r.fact_key === undefined) r.fact_key = null;
   if (r.superseded_by === undefined) r.superseded_by = null;
   if (r.tombstone === undefined) r.tombstone = false;
+  /* 理解视图 + 确定性纠错（2026-12-01）：老库零迁移，缺字段按「无解读 / 未存疑」处理。 */
+  if (r.subjective === undefined) r.subjective = "";
+  if (!Number.isFinite(Number(r.asOf))) r.asOf = Number(r.valid_from) || created;
+  if (r.disputed === undefined) r.disputed = 0;
+  if (r.disputedAt === undefined) r.disputedAt = null;
   return r;
 }
 
@@ -154,7 +159,8 @@ function reviewedAt(d) {
 }
 
 function docText(d) {
-  return [d.title ?? "", d.content, ...(d.keywords || [])].join(" ");
+  /* 2026-12-01：召回匹配「理解」而非只匹配原文；事实正文仍在，解读另记一行。 */
+  return [d.title ?? "", d.content, d.subjective ?? "", ...(d.keywords || [])].join(" ");
 }
 
 /**
@@ -416,10 +422,20 @@ function insert(entry) {
       ? entry.keywords : autoKeywords(entry),
     status: entry.status || "active",
     corrected: Number(entry.corrected) || 0,
+    /* 理解视图：事实原文在 content，角色解读单独走 subjective；不新建落库路径。 */
+    subjective: String(entry.subjective || "").slice(0, 600),
+    asOf: Number.isFinite(Number(entry.asOf)) ? Number(entry.asOf) : now,
+    disputed: Number(entry.disputed) > 0 ? 1 : 0,
+    disputedAt: Number.isFinite(Number(entry.disputedAt)) ? Number(entry.disputedAt) : null,
     project: entry.project ?? null,
     subcategory: entry.subcategory ?? null,
     goal: entry.goal ?? null,
     source: entry.source || "manual",
+    /* 分层溯源（2026-11-16）：source_ref 指回 L0 证据，provenance 标明写入方式。
+       两者都不参与召回打分，只用于回溯与审计；旧数据缺字段时为 null，零迁移成本。 */
+    source_ref: typeof entry.source_ref === "string" ? entry.source_ref.slice(0, 160) || null : null,
+    provenance: entry.provenance === "deterministic" || entry.provenance === "proposal"
+      ? entry.provenance : "manual",
     created_at: entry.created_at ?? now,
     updated_at: entry.updated_at ?? now,
     last_accessed_at: null,
@@ -459,6 +475,12 @@ function update(id, patch) {
   if (patch.subcategory !== undefined && level === "project") row.subcategory = patch.subcategory;
   if (patch.goal !== undefined && level === "topic") row.goal = patch.goal;
   if (patch.corrected !== undefined && level === "lesson") row.corrected = Number(patch.corrected) || 0;
+  if (patch.subjective !== undefined) row.subjective = String(patch.subjective || "").slice(0, 600);
+  if (patch.asOf !== undefined && Number.isFinite(Number(patch.asOf))) row.asOf = Number(patch.asOf);
+  if (patch.disputed !== undefined) {
+    row.disputed = Number(patch.disputed) > 0 ? 1 : 0;
+    row.disputedAt = row.disputed ? Date.now() : null;
+  }
   const now = Date.now();
   row.updated_at = now;
   row.tx_time = now;
@@ -704,10 +726,14 @@ function hybridRecall(query, docsIn, opts = {}) {
     if (!d) continue;
     const ageDays = Math.max(0, (now - Number(d.updated_at || now)) / 86_400_000);
     const fresh = Math.max(0.85, 1 - Math.min(0.15, ageDays * 0.002));
+    /* disputed：降权不删除。用户说「你记错了」后仍可召回做核对，但不抢正常记忆的位。 */
+    const disputed = Number(d.disputed) > 0 || d.disputedAt != null;
+    const trustFactor = disputed ? 0.25 : 1;
     hits.push({
       id, level: d.level, title: d.title, content: d.content,
+      subjective: String(d.subjective || ""), disputed, asOf: Number(d.asOf) || 0,
       importance: d.importance, updated_at: d.updated_at,
-      score: s * fresh * (1 + (Number(d.importance || 1) - 1) * 0.02),
+      score: s * fresh * trustFactor * (1 + (Number(d.importance || 1) - 1) * 0.02),
       method: "hybrid-rrf",
     });
   }
@@ -780,7 +806,15 @@ function recall(query, opts = {}) {
   }
   if (touched) markDirty();
   if (hits.length) {
-    parts.push("■ 相关记忆（按本次任务检索）\n" + hits.map((h) => `- ${h.content}`).join("\n"));
+    parts.push("■ 相关记忆（按本次任务检索）\n" + hits.map((h) => {
+      const subject = h.subjective ? "（理解：" + h.subjective + "）" : "";
+      const mark = h.disputed ? "【存疑·用户纠正过】" : "";
+      return "- " + mark + h.content + subject;
+    }).join("\n"));
+    if (hits.some((h) => h.disputed)) {
+      parts.push("[存疑提示] 上面标【存疑】的条目已被用户纠正，只降权保留供核对；"
+        + "若问题正落在它上面且没有别的可核对依据，就说「记不太清了」，不要硬编细节。");
+    }
   }
 
   if (!parts.length) return "";

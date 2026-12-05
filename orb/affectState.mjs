@@ -125,6 +125,22 @@ const EFFECT = Object.freeze({
   /* 自己的精力见底：由 fatigue.mjs 用 energy + 连续在场时长 + 时段算出来，只在档位跃迁时派发一次。
      幅度故意小 —— 疲劳是慢变量，不该把心境一把拽走。 */
   'self.fatigue':     { energy: -0.03, steadiness: -0.02, calm: 0.02, impulse: -0.04 },
+  /* 桌宠实时交互（2026-11-27）：分部位触摸 → 白名单事件 → 同一张确定性 EFFECT 表。
+     只登记事件 id，增量为模拟参数而非心理学结论；前端只能报"摸了哪里"，
+     不能带任意 delta（fail-closed）。幅度刻意小：单次触摸不该把心境一把拽走，
+     真正的变化来自重复交互的累积，与对话、背景事件共用一条演化链。
+       pet.head   摸头：亲近 + 温暖微升，警惕下降（信任动作）
+       pet.hand   碰手：亲近 + 好奇，轻微唤醒
+       pet.body   碰身体：警觉微升，亲近小涨（比摸头更私密）
+       pet.poke   戳/点：惊讶式唤醒 + 好奇，稳定度微降
+       pet.drag   拖拽：被带动，稳定度下降、唤醒上升，警惕小涨
+       pet.neglect 久未互动后重新出现：想靠近，能量略回 */
+  'pet.head':         { closeness: 0.05, warmth: 0.04, trust: 0.03, guard: -0.03, arousal: 0.03 },
+  'pet.hand':         { closeness: 0.03, curiosity: 0.03, warmth: 0.02, arousal: 0.03 },
+  'pet.body':         { closeness: 0.02, guard: 0.02, arousal: 0.03, warmth: 0.01 },
+  'pet.poke':         { arousal: 0.05, curiosity: 0.04, steadiness: -0.02, impulse: 0.03 },
+  'pet.drag':         { steadiness: -0.03, arousal: 0.04, guard: 0.02, calm: -0.02 },
+  'pet.neglect':      { closeness: 0.04, energy: 0.02, arousal: 0.04 },
   /* 屏幕观察带来的两条。只收**结构量**，不收画面内容判断 —— 画面内容进情绪会把
      「看到你在改报错所以心疼」说成感受，正好踩中「用表面温度替代实质支持」那条失效模式。
      （文字内容另走 affectAppraisal 的白名单事件，不在此列。）
@@ -140,24 +156,84 @@ const EFFECT = Object.freeze({
           走完全相同的公式 —— 手调进了账本，链仍然是完整的一条，不会出现"状态变了但
           账本上没有这一笔"。 */
   'affect.user-mood': Object.freeze({}),
+  /* 切换人格（2026-11-16）：基线换了，九维朝新基线位移一段。
+     与手调同理留空对象 —— 位移量由 setPersona 唯一确定，不接受请求体带 delta，
+     但账本上必须有这一笔，否则会出现「状态变了、账本上没有」。 */
+  'affect.persona': Object.freeze({}),
 });
 
 export const EVENT_IDS = Object.freeze(Object.keys(EFFECT));
-export const DENY = Object.freeze({ BAD_EVENT: 'affect-bad-event', ERASED: 'affect-state-erased' });
+export const DENY = Object.freeze({ BAD_EVENT: 'affect-bad-event' });
 
-/* 基线：长时间无事件时向此回归。 */
-const BASE = Object.freeze({
+/* 基线：长时间无事件时向此回归。
+ * 2026-11-16：这只是**没有画像时**的中性兜底。真实使用时由 opts.profileFor 传入
+ * 人格画像（personaAffect.profileOf），BASE 与五档锚点都换成那个人格自己的一套 ——
+ * 用户口径是「每个人格的心境基准点应当都不同，五档特殊状态的值也应当不同」。
+ * 这里刻意不 import personaAffect：那一层要读本模块的 DIMS / MOOD / MOOD_ANCHOR，
+ * 反向 import 会成环。用依赖注入，方向单一。 */
+export const NEUTRAL_BASE = Object.freeze({
   closeness: 0.35, trust: 0.5, energy: 0.55, calm: 0.6, curiosity: 0.5,
   warmth: 0.5, playfulness: 0.4, guard: 0.2, steadiness: 0.6,
   arousal: 0.2, impulse: 0.15,
 });
 
+/* 换人格时当前状态朝新基线位移的比例。不设成 1 是因为那样等于「换了个人」，
+ * 用户看到的是标签突然跳变；0.35 是「明显变了，但还是刚才那个它」。 */
+const PERSONA_BLEND = 0.45;
+
 /* 半衰期：九维慢、快变量快。用纯算术，不引定时器。 */
 const HALF_LIFE_MS = Object.freeze({ slow: 4 * 3600 * 1000, fast: 15 * 60 * 1000 });
 
+/* 五档打分公式（2026-11-16 抽成纯函数）：label() 与外部校验共用同一份，
+   否则「锚点能不能判成它自己」这件事就会有两套算法，改一处必然漂。
+   x 只需要包含 DIMS + FAST 里被用到的字段。 */
+export function scoreOf(x) {
+  const g = x && typeof x === 'object' ? x : {};
+  const n = (v) => Number(v) || 0;
+  return {
+    [MOOD.CALM]: n(g.calm) * 0.6 + n(g.steadiness) * 0.4 - n(g.guard) * 0.3,
+    [MOOD.WARM]: n(g.warmth) * 0.5 + n(g.closeness) * 0.4 + n(g.trust) * 0.1,
+    [MOOD.LOW]: (1 - n(g.energy)) * 0.6 + n(g.guard) * 0.3 + (1 - n(g.warmth)) * 0.1,
+    [MOOD.TENSE]: n(g.guard) * 0.5 + (1 - n(g.calm)) * 0.4 + n(g.arousal) * 0.1,
+    [MOOD.BRIGHT]: n(g.energy) * 0.4 + n(g.playfulness) * 0.3 + n(g.curiosity) * 0.2 + n(g.arousal) * 0.1,
+  };
+}
+
 export function createAffectState(opts = {}) {
   const clock = typeof opts.clock === 'function' ? opts.clock : () => Date.now();
-  let v = { ...BASE };
+  /* 人格画像注入（2026-11-16）：给了就按人格取值，没给就用中性兜底。
+     画像形状：{ baseline: {九维+快变量}, anchors: { 五档 → 同形状} }。 */
+  const profileFor = typeof opts.profileFor === 'function' ? opts.profileFor : null;
+  let personaId = String(opts.personaId || '');
+  let base = { ...NEUTRAL_BASE };
+  let anchors = MOOD_ANCHOR;
+  function loadProfile(pid) {
+    if (!profileFor) return false;
+    try {
+      const p = profileFor(pid);
+      /* 画像必须自报家门并且和请求的 id 一致：外部的 profileFor 很容易写成
+         「查不到就返回默认人格」，那种回退会让 setPersona('乱写') 静默成功。 */
+      if (!p || !p.baseline) return false;
+      if (String(p.id || '') !== String(pid)) return false;
+      const b = {};
+      for (const d of DIMS) b[d] = clamp(p.baseline[d], -1, 1);
+      for (const f of FAST) b[f] = clamp(p.baseline[f], 0, 1);
+      base = b;
+      const next = {};
+      for (const m of MOOD_VALUES) {
+        const src = p.anchors && p.anchors[m];
+        if (!src) { next[m] = MOOD_ANCHOR[m]; continue; }
+        const a = {};
+        for (const d of DIMS) a[d] = clamp(src[d], -1, 1);
+        for (const f of FAST) a[f] = clamp(src[f], 0, 1);
+        next[m] = Object.freeze(a);
+      }
+      anchors = Object.freeze(next);
+      return true;
+    } catch { return false; }
+  }
+  if (personaId) loadProfile(personaId);
+  let v = { ...base };
   let at = clock();
   let seq = 0;
   let last = sha('affect-genesis');
@@ -206,7 +282,7 @@ export function createAffectState(opts = {}) {
       ? clamp(Number(opts.strength), 0.05, 1)
       : 1;
     decay(now);
-    const anchor = MOOD_ANCHOR[labelValue];
+    const anchor = anchors[labelValue];
     for (const d of DIMS) v[d] = clamp(v[d] + (anchor[d] - v[d]) * strength, -1, 1);
     for (const f of FAST) v[f] = clamp(v[f] + (anchor[f] - v[f]) * strength, 0, 1);
     const entry = pushEntry('affect.user-mood', now);
@@ -220,8 +296,8 @@ export function createAffectState(opts = {}) {
   function clearMood(opts = {}) {
     const now = Number.isFinite(Number(opts && opts.at)) ? Number(opts.at) : clock();
     decay(now);
-    for (const d of DIMS) v[d] = BASE[d];
-    for (const f of FAST) v[f] = BASE[f];
+    for (const d of DIMS) v[d] = base[d];
+    for (const f of FAST) v[f] = base[f];
     const entry = pushEntry('affect.user-mood', now);
     lastUserSet = freeze({ label: null, setAt: now, strength: 1, seqAtSet: entry.seq });
     emit('affect.user-mood', { label: null, seq: entry.seq });
@@ -229,18 +305,56 @@ export function createAffectState(opts = {}) {
       mood: label(), simulated: true });
   }
 
-  /** 时间回归：按经过时间向基线指数衰减。只是模拟量回中性，不产生任何叙事。 */
-  function decay(now = clock()) {
+  /**
+   * 换人格（2026-11-16 用户口径：每个人格的心境基准点与五档值都不同）。
+   *
+   * 做三件事，顺序不能反：
+   *   ① 先把当前状态按**旧**基线衰减到此刻（否则这段时间的演化会丢）；
+   *   ② 换基线 / 换五档锚点；
+   *   ③ 把九维朝新基线插值 PERSONA_BLEND 一段 —— 这是真实位移，不是换显示标签。
+   *
+   * 为什么不直接重置到新基线：那等于换人格就清空情绪，用户刚说过的重话、
+   * 刚夸过的两句全白费。0.35 的效果是「明显变了，但还是刚才那个它」。
+   * 不传 personaId 或画像取不到时保持原状并如实返回 applied:false。
+   */
+  function setPersona(rawPid, opts2 = {}) {
+    const pid = String(rawPid || '');
+    const now = Number.isFinite(Number(opts2 && opts2.at)) ? Number(opts2.at) : clock();
+    decay(now);
+    if (!pid || pid === personaId) {
+      return freeze({ ok: true, applied: false, reason: 'same-or-empty', personaId,
+        mood: label(), simulated: true });
+    }
+    const loaded = loadProfile(pid);
+    if (!loaded) {
+      return freeze({ ok: false, code: 'affect-no-profile', personaId,
+        reason: '没有这个人格的画像，状态保持不变' });
+    }
+    /* 关掉人格（纯工具）时直接回到中性基线：那是「不再扮演」，不是在两个人格之间挪。
+       其余人格用 PERSONA_BLEND，参数理由见常量注释。 */
+    const strength = Number.isFinite(Number(opts2 && opts2.strength))
+      ? clamp(Number(opts2.strength), 0.05, 1)
+      : (pid === 'off' ? 1 : PERSONA_BLEND);
+    for (const d of DIMS) v[d] = clamp(v[d] + (base[d] - v[d]) * strength, -1, 1);
+    for (const f of FAST) v[f] = clamp(v[f] + (base[f] - v[f]) * strength, 0, 1);
+    personaId = pid;
+    const entry = pushEntry('affect.persona', now);
+    emit('affect.persona', { personaId: pid, strength, seq: entry.seq });
+    return freeze({ ok: true, applied: true, personaId: pid, strength,
+      seqAtSet: entry.seq, mood: label(), simulated: true });
+  }
+
+  /** 时间回归：按经过时间向基线指数衰减。只是模拟量回中性，不产生任何叙事。 */  function decay(now = clock()) {
     const dt = Math.max(0, Number(now) - at);
     at = Number(now);
     if (!dt) return;
     for (const d of DIMS) {
       const k = Math.pow(0.5, dt / HALF_LIFE_MS.slow);
-      v[d] = clamp(BASE[d] + (v[d] - BASE[d]) * k, -1, 1);
+      v[d] = clamp(base[d] + (v[d] - base[d]) * k, -1, 1);
     }
     for (const f of FAST) {
       const k = Math.pow(0.5, dt / HALF_LIFE_MS.fast);
-      v[f] = clamp(BASE[f] + (v[f] - BASE[f]) * k, 0, 1);
+      v[f] = clamp(base[f] + (v[f] - base[f]) * k, 0, 1);
     }
   }
 
@@ -249,13 +363,7 @@ export function createAffectState(opts = {}) {
    *  对所有人都只有一套口径 —— 档位永远等于"当前状态在五档里的 argmax"。
    *  userSet 只是标注「这一档是你刚拉的」，不影响值，也不影响下一秒会不会被带走。 */
   function label() {
-    const s = {
-      [MOOD.CALM]:    v.calm * 0.6 + v.steadiness * 0.4 - v.guard * 0.3,
-      [MOOD.WARM]:    v.warmth * 0.5 + v.closeness * 0.4 + v.trust * 0.1,
-      [MOOD.LOW]:     (1 - v.energy) * 0.6 + v.guard * 0.3 + (1 - v.warmth) * 0.1,
-      [MOOD.TENSE]:   v.guard * 0.5 + (1 - v.calm) * 0.4 + v.arousal * 0.1,
-      [MOOD.BRIGHT]:  v.energy * 0.4 + v.playfulness * 0.3 + v.curiosity * 0.2 + v.arousal * 0.1,
-    };
+    const s = scoreOf(v);
     let best = MOOD.CALM, bestV = -Infinity;
     for (const k of Object.keys(s)) if (s[k] > bestV) { bestV = s[k]; best = k; }
     /* 「一轮」= 一个新事件进来。手调自己是 seqAtSet 那一笔，之后 seq 一旦变大，
@@ -337,6 +445,10 @@ export function createAffectState(opts = {}) {
           eventsSince: Math.max(0, seq - lastUserSet.seqAtSet) })
         : null,
       moodChoices: MOOD_VALUES,
+      /* 人格化基线（2026-11-16）：面板要能说清「这个人格的基准点在哪」，
+         否则用户只会看到五个标签，看不出差别是算出来的。 */
+      personaId: personaId || null,
+      baseline: freeze(DIMS.reduce((a, d) => { a[d] = Number(base[d].toFixed(4)); return a; }, {})),
       journal: verify(),
       simulated: true, isFeeling: false, notConscious: true,
       claimsRealEmotion: false, claimsConsciousness: false,
@@ -358,6 +470,8 @@ export function createAffectState(opts = {}) {
       dims: DIMS.reduce((a, d) => { a[d] = Number(v[d].toFixed(6)); return a; }, {}),
       fast: FAST.reduce((a, f) => { a[f] = Number(v[f].toFixed(6)); return a; }, {}),
       chainBase,
+      /* 人格也要跟着会话走：换条会话不该带着上一条会话的人格基线回来。 */
+      personaId: personaId || '',
       journal: journal.slice(-SNAP_JOURNAL_MAX),
       /* 只存"你上次手动调过哪一档"这个事实，不存任何锁定意图。
          恢复后照样由事件决定去留，所以重开控制台不会把旧设定当成新枷锁。 */
@@ -375,13 +489,16 @@ export function createAffectState(opts = {}) {
     const o = s && typeof s === 'object' ? s : null;
     if (!o || o.v !== 1) return freeze({ ok: false, code: 'affect-bad-snapshot' });
     const now = clock();
+    /* 先换画像再装数值：顺序反了会用上一份基线兜底缺失维度，恢复出来的值是错的。 */
+    const pid = String(o.personaId || '');
+    if (pid && pid !== personaId && profileFor) { personaId = pid; loadProfile(pid); }
     for (const d of DIMS) {
       const raw = o.dims && o.dims[d];
-      v[d] = Number.isFinite(Number(raw)) ? clamp(Number(raw), -1, 1) : BASE[d];
+      v[d] = Number.isFinite(Number(raw)) ? clamp(Number(raw), -1, 1) : base[d];
     }
     for (const f of FAST) {
       const raw = o.fast && o.fast[f];
-      v[f] = Number.isFinite(Number(raw)) ? clamp(Number(raw), 0, 1) : BASE[f];
+      v[f] = Number.isFinite(Number(raw)) ? clamp(Number(raw), 0, 1) : base[f];
     }
     at = Number.isFinite(Number(o.at)) ? Number(o.at) : now;
     seq = Math.max(0, Number(o.seq) || 0);
@@ -414,12 +531,14 @@ export function createAffectState(opts = {}) {
   }
 
   return freeze({
-    apply, current, label, forGrounding, verify, snapshot, setMood, clearMood,
+    apply, current, label, forGrounding, verify, snapshot, setMood, clearMood, setPersona,
     exportState, importState,
-    /* 锚点也暴露出去：面板想画"这一档大概长什么样"不必自己抄一份。 */
-    anchors: () => MOOD_ANCHOR,
+    /* 锚点也暴露出去：面板想画"这一档大概长什么样"不必自己抄一份。
+       2026-11-16 起返回的是**当前人格**的一套，不是全局那一份。 */
+    anchors: () => anchors,
+    persona: () => personaId,
     journal: () => freeze(journal.slice()),
-    reset: () => { v = { ...BASE }; at = clock(); seq = 0; last = sha('affect-genesis');
+    reset: () => { v = { ...base }; at = clock(); seq = 0; last = sha('affect-genesis');
       chainBase = last; journal.length = 0; lastUserSet = null; return freeze({ ok: true }); },
   });
 }

@@ -27,6 +27,10 @@ const env = {
   ORB_DATA_DIR: DIR,
   ORB_TOKEN_FILE: path.join(DIR, "bridge.json"),
   ORB_TOKEN: TOKEN,
+  /* 两份授权相关状态都隔离到临时目录：冒烟不该读到仓库根里上一轮留下的
+     默认授权快照，也不该把这一轮的观察开关 / 默认授权写回真实配置。 */
+  ORB_OBSERVE_FILE: path.join(DIR, "companion-observe.json"),
+  ORB_DEFAULT_GRANTS_FILE: path.join(DIR, "companion-default-grants.json"),
   ORB_ASR_AUTOSTART: "0",
   ORB_WATCHDOG: "0",
 };

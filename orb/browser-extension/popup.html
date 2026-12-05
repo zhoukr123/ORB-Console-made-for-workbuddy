@@ -4,34 +4,79 @@
 <meta charset="utf-8">
 <title>ORB Browser Bridge</title>
 <style>
-  :root { color-scheme: light dark; }
-  body { margin: 0; padding: 14px; width: 320px; font: 13px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  /* ---------- 主题令牌：四套色板对齐 ORB 控制台（t1 深空 / t2 白昼 / t3 极光 / t4 自定义） ----------
+     默认走 t2（与控制台默认一致）。控制台换肤后经桥推来的 vars 会覆盖同名变量，
+     所以这里既要有一套自洽的兜底色，又要保证变量名和控制台上报的完全对得上。 */
+  :root, [data-theme="t2"] {
+    color-scheme: light;
+    --bg: #ffffff; --bg-soft: #faf9f6; --bg-sunken: #f4f3ef;
+    --fg: #2c2c2a; --fg-soft: #5f5e5a; --fg-muted: #928f86;
+    --border: #eceae3; --border-strong: #d9d6cc;
+    --accent: #534ab7; --accent-soft: #eeedfe; --accent-fg: #3c3489;
+    --ok: #1d9e75; --danger: #d8443f; --danger-soft: #fdecec; --warn: #b4770f;
+    --hair: rgba(127,127,127,.18); --card: rgba(127,127,127,.09);
+    --track: rgba(127,127,127,.42); --shadow: 0 1px 2px rgba(0,0,0,.28);
+  }
+  [data-theme="t1"] {
+    color-scheme: dark;
+    --bg: #12162b; --bg-soft: #171c35; --bg-sunken: #0e1224;
+    --fg: #e8eaf6; --fg-soft: #b9bfe0; --fg-muted: #7c85ad;
+    --border: #262c4d; --border-strong: #39406b;
+    --accent: #5b6ee8; --accent-soft: #1e2547; --accent-fg: #a8b6ff;
+    --ok: #4fc98d; --danger: #e8736a; --danger-soft: #2a1a1c; --warn: #f0a92e;
+    --hair: rgba(255,255,255,.12); --card: rgba(255,255,255,.06);
+    --track: rgba(255,255,255,.28); --shadow: 0 1px 3px rgba(0,0,0,.5);
+  }
+  [data-theme="t3"] {
+    color-scheme: light;
+    --bg: #ffffff; --bg-soft: #fbfaff; --bg-sunken: #f5f4fb;
+    --fg: #2c2c2a; --fg-soft: #5f5e5a; --fg-muted: #8f8ca6;
+    --border: #ece9f7; --border-strong: #ddd8f0;
+    --accent: #534ab7; --accent-soft: #efedfe; --accent-fg: #3c3489;
+    --ok: #1d9e75; --danger: #d8443f; --danger-soft: #fdecec; --warn: #b4770f;
+    --hair: rgba(120,100,180,.18); --card: rgba(120,100,180,.07);
+    --track: rgba(127,127,127,.38); --shadow: 0 1px 2px rgba(60,52,137,.2);
+  }
+  [data-theme="t4"] {
+    color-scheme: light;
+    --bg: #ffffff; --bg-soft: #faf9f6; --bg-sunken: #f4f3ef;
+    --fg: #2c2c2a; --fg-soft: #5f5e5a; --fg-muted: #928f86;
+    --border: #eceae3; --border-strong: #d9d6cc;
+    --accent: #534ab7; --accent-soft: #eeedfe; --accent-fg: #3c3489;
+    --ok: #1d9e75; --danger: #d8443f; --danger-soft: #fdecec; --warn: #b4770f;
+    --hair: rgba(127,127,127,.18); --card: rgba(127,127,127,.09);
+    --track: rgba(127,127,127,.42); --shadow: 0 1px 2px rgba(0,0,0,.28);
+  }
+  html { background: var(--bg); }
+  body { margin: 0; padding: 14px; width: 320px; font: 13px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+         color: var(--fg); background: var(--bg);
+         transition: color .22s ease, background .22s ease; }
   h1 { font-size: 14px; margin: 0 0 10px; }
-  .row { display: flex; justify-content: space-between; gap: 12px; padding: 4px 0; border-bottom: 1px solid rgba(127,127,127,.18); }
+  .row { display: flex; justify-content: space-between; gap: 12px; padding: 4px 0; border-bottom: 1px solid var(--hair); }
   .row:last-of-type { border-bottom: 0; }
   .k { opacity: .65; flex: none; }
   .v { text-align: right; font-family: ui-monospace, Consolas, monospace; word-break: break-all; max-width: 200px; }
-  .ok { color: #1a9c4b; } .bad { color: #d0463b; } .warn { color: #c98a12; }
-  #err { margin-top: 10px; padding: 8px; border-radius: 6px; background: rgba(208,70,59,.10); white-space: pre-wrap; word-break: break-word; }
-  #err.none { background: rgba(26,156,75,.10); }
+  .ok { color: var(--ok); } .bad { color: var(--danger); } .warn { color: var(--warn); }
+  #err { margin-top: 10px; padding: 8px; border-radius: 6px; background: var(--danger-soft); white-space: pre-wrap; word-break: break-word; }
+  #err.none { background: var(--accent-soft); color: var(--accent-fg); }
   .foot { margin-top: 10px; opacity: .5; font-size: 11px; }
 
   /* API 通道开关：与上面几行状态值区分开，单独一块卡片。 */
-  .ctl { margin-top: 10px; padding: 9px 10px; border-radius: 8px; background: rgba(127,127,127,.09); }
+  .ctl { margin-top: 10px; padding: 9px 10px; border-radius: 8px; background: var(--card); }
   .ctl-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
   .ctl-title { font-weight: 600; }
   .ctl-sub { display: block; font-weight: 400; font-size: 11px; opacity: .6; }
   .sw { position: relative; flex: none; width: 40px; height: 22px; display: inline-block; }
   .sw input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
-  .sw .track { display: block; width: 40px; height: 22px; border-radius: 11px; background: rgba(127,127,127,.42); transition: background .16s ease; }
-  .sw .knob { position: absolute; top: 2px; left: 2px; width: 18px; height: 18px; border-radius: 50%; background: #fff; box-shadow: 0 1px 2px rgba(0,0,0,.28); transition: transform .16s ease; }
-  .sw input:checked + .track { background: #1a9c4b; }
+  .sw .track { display: block; width: 40px; height: 22px; border-radius: 11px; background: var(--track); transition: background .16s ease; }
+  .sw .knob { position: absolute; top: 2px; left: 2px; width: 18px; height: 18px; border-radius: 50%; background: var(--bg); box-shadow: var(--shadow); transition: transform .16s ease; }
+  .sw input:checked + .track { background: var(--ok); }
   .sw input:checked + .track .knob { transform: translateX(18px); }
   .sw input:disabled { cursor: not-allowed; }
   .sw input:disabled + .track { opacity: .4; }
-  .sw input:focus-visible + .track { outline: 2px solid #1a9c4b; outline-offset: 2px; }
+  .sw input:focus-visible + .track { outline: 2px solid var(--accent); outline-offset: 2px; }
   #apistate { margin-top: 7px; font-size: 12px; }
-  #apiwarn { margin-top: 6px; font-size: 11px; color: #c98a12; display: none; }
+  #apiwarn { margin-top: 6px; font-size: 11px; color: var(--warn); display: none; }
   #apiwarn.on { display: block; }
   .why { margin: 8px 0 0; padding: 0; list-style: none; font-size: 11px; line-height: 1.45; opacity: .78; }
   .why li { position: relative; padding-left: 11px; margin-top: 3px; }
@@ -41,10 +86,13 @@
   details.more ul { margin: 5px 0 0; padding-left: 14px; line-height: 1.45; }
   details.more li { margin-top: 2px; }
   b { font-weight: 600; }
+  /* 主题跟随标记：默认跟随控制台；用户也可在 popup 里临时覆盖为亮/暗兜底。 */
+  .themehint { float: right; font-size: 10px; font-weight: 400; opacity: .5; cursor: pointer; user-select: none; }
+  .themehint:hover { opacity: .85; }
 </style>
 </head>
 <body>
-<h1>ORB Browser Bridge</h1>
+<h1>ORB Browser Bridge<span class="themehint" id="themehint" title="配色跟随 ORB 控制台主题">跟随主题</span></h1>
 <div class="row"><span class="k">连接态</span><span class="v" id="conn">—</span></div>
 <div class="row"><span class="k">provider epoch</span><span class="v" id="epoch">—</span></div>
 <div class="row"><span class="k">channel 数</span><span class="v" id="channels">—</span></div>

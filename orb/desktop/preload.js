@@ -34,6 +34,9 @@ contextBridge.exposeInMainWorld("orb", {
 
   /* 面板控制 */
   openPanel: () => ipcRenderer.send("panel-open"),
+  /* 桌宠诊断页（pet_diag_api / pet_hybrid_verify / pet_rebuild_verify）在
+     petContext 不可用时用它兜底打开面板，与 openPanel 同一条 IPC，不新开通道。 */
+  petOpenPanel: () => ipcRenderer.send("panel-open"),
   closePanel: () => ipcRenderer.send("panel-close"),
   togglePanel: () => ipcRenderer.send("ball-click"),
 
@@ -46,6 +49,8 @@ contextBridge.exposeInMainWorld("orb", {
 
   /* 状态 */
   getState: () => ipcRenderer.invoke("get-state"),
+  /* 思考程度（助理 / 伙伴共用）：只写这一格，白名单在主进程收口。 */
+  setThinkingLevel: (level) => ipcRenderer.invoke("set-thinking-level", level),
   /* 开机自启动（设置 → 关于 里的可选授权项）。改了系统设置，所以只走 invoke，
      返回值一定是"回读系统后的真相"，不是用户点了个什么就报什么。 */
   autoStartGet: () => ipcRenderer.invoke("autostart-get"),
@@ -53,14 +58,25 @@ contextBridge.exposeInMainWorld("orb", {
   getBridgeToken: () => ipcRenderer.invoke("bridge-token"),
   getVisionKey: (slot) => ipcRenderer.invoke("get-vision-key", slot),
   setVision: (patch) => ipcRenderer.invoke("set-vision", patch),
+  /* 绘图模型（文生图）：enabled 默认 false，开启属显式授权。
+     key 明文只在这一条通道里出现，面板拿去调 /api/companion/image-gen。 */
+  getImageKey: (slot) => ipcRenderer.invoke("get-image-key", slot),
+  setImage: (patch) => ipcRenderer.invoke("set-image", patch),
+  /* 翻译模型（设置 › 通道 › 翻译模型）：单接口配置。key 只回掩码，
+     明文由主进程写文件、桥直接读；未配置时桥跟随主线路模型。 */
+  translationGet: () => ipcRenderer.invoke("translation-get"),
+  translationSet: (patch) => ipcRenderer.invoke("translation-set", patch),
+  translationClear: () => ipcRenderer.invoke("translation-clear"),
   /* 自定义模型（只用于人格台词生成）。key 只写不读：读回来的是掩码，
      真正的明文留在主进程写的那份文件里，由 bridge 直接读。 */
   cmGet: () => ipcRenderer.invoke("cm-get"),
   cmSet: (patch) => ipcRenderer.invoke("cm-set", patch),
   /* 清掉已配的文件（只清文件）。 */
   cmClear: () => ipcRenderer.invoke("cm-clear"),
-  /* 清掉已配的文件 + 桥注册进 CLI 模型清单的条目。 */
-  cmDel: () => ipcRenderer.invoke("cm-del"),
+  /* 清掉已配的文件 + 桥注册进 CLI 模型清单的条目。传 id 只删那一条。 */
+  cmDel: (id) => ipcRenderer.invoke("cm-del", id),
+  /* 切换「当前用哪一条」自定义模型。 */
+  cmActive: (id) => ipcRenderer.invoke("cm-active", id),
   /* 设置 › 通道 › 检索工具（独立栏目）：key 只写不读，读回来的是掩码。
      明文只留在主进程，启动桥时由它注入 ORB_SEARCH_API_KEY，绝不经 HTTP。 */
   searchToolGet: () => ipcRenderer.invoke("search-tool-get"),
@@ -86,7 +102,8 @@ contextBridge.exposeInMainWorld("orb", {
   recHideConsole: (on) => ipcRenderer.invoke("rec-hide-console", !!on),
   /* 框选取词：弹覆盖层让用户拖一块区域，主进程抓屏裁剪后回 PNG 的 data URL。
      取消返回 { ok:false, cancelled:true }。 */
-  ocrPick: () => ipcRenderer.invoke("ocr-pick"),
+  /* 默认整屏取词；传 {mode:'region'} 可走旧的框选模式（覆盖层里按 R 也能切）。 */
+  ocrPick: (opts) => ipcRenderer.invoke("ocr-pick", opts || {}),
   /* 「打开文件夹」键：弹系统的选文件夹对话框，返回绝对路径 */
   pickDir: () => ipcRenderer.invoke("pick-dir"),
   setHold: (v) => ipcRenderer.send("hold", !!v),
@@ -185,6 +202,9 @@ contextBridge.exposeInMainWorld("orb", {
      回 { ok, cam:{shape,ratio,bx,by,bw,bh} }；取消回 { ok:false, cancelled:true }。
      落盘仍走 setRecCam —— 校验只有一处，别在这里再写第二套。 */
   camStageOpen: (opts) => ipcRenderer.invoke("cam-stage-open", opts || {}),
+  /* 录屏期间的常驻摄像头预览小窗：录制结束 / 放弃 / 失败时显式撤下。
+     与 camStageOpen 复用同一个覆盖层窗口，但 mode:"preview" 常驻、不自动关。 */
+  camPreviewClose: () => ipcRenderer.invoke("cam-preview-close"),
   /* 全屏预览：同一个覆盖层通道，opts 里带 sub（字幕框）时就是"区域 + 摄像头 + 字幕"整合预览。
      回 { ok, cam, sub }；取消回 { ok:false, cancelled:true }。 */
   /* 录屏字幕框设置（位置/尺寸/款式）：与 setRecCam 同模式，一处校验落盘。 */
@@ -334,6 +354,46 @@ contextBridge.exposeInMainWorld("orb", {
   characterRemove: (id) => ipcRenderer.invoke("character-remove", String(id || "")),
   characterLiveDir: (id) => ipcRenderer.invoke("character-live-dir", String(id || "")),
   characterFrame: (id) => ipcRenderer.invoke("character-frame", String(id || "")),
+  characterStreamInfo: () => ipcRenderer.invoke("character-stream-info"),
+  hostCapSources: () => ipcRenderer.invoke("host-cap-sources"),
+  hostCapStart: (opts) => ipcRenderer.invoke("host-cap-start", opts || {}),
+  hostCapStop: () => ipcRenderer.invoke("host-cap-stop"),
+  hostCapStatus: () => ipcRenderer.invoke("host-cap-status"),
+  hostCapChroma: (cfg) => ipcRenderer.invoke("host-cap-chroma", cfg || {}),
+  vmcOscConfig: (cfg) => ipcRenderer.invoke("vmc-osc-config", cfg || {}),
+  vmcOscStatus: () => ipcRenderer.invoke("vmc-osc-status"),
+  vmcOscTest: () => ipcRenderer.invoke("vmc-osc-test"),
+  /* 桌宠直渲（伙伴形态形象补全）：用角色包里的 Live2D 模型代替默认形象。
+     pet.html 里这套 onXxx 与悬浮球完全同名，交互信号共用一份。 */
+  petOpen: () => ipcRenderer.invoke("pet-open"),
+  petClose: () => ipcRenderer.invoke("pet-close"),
+  petConfig: () => ipcRenderer.invoke("pet-config"),
+  petStatus: () => ipcRenderer.invoke("pet-status"),
+  petMove: (d) => ipcRenderer.send("pet-move", d || {}),
+  petToggle: () => ipcRenderer.invoke("pet-toggle"),
+  /* 桌面动画组：三态互斥 q / sprite / pack。切 pack 可带角色包 id，
+     一次 IPC 完成「激活包 + 切组 + 重建桌宠」，不留中间态。 */
+  animGroup: () => ipcRenderer.invoke("anim-group"),
+  animGroupSet: (which, packId) => ipcRenderer.invoke("anim-group-set", String(which || ""), packId ? String(packId) : ""),
+  petReady: (ok) => ipcRenderer.send("pet-ready", !!ok),
+  /* 鼠标租约：页面判断光标是否在角色上，持续上报续租（停报 1.5s 自动穿透）。 */
+  petInteractive: (on) => ipcRenderer.send("pet-interactive", !!on),
+  /* 右键角色：弹出与控制台悬浮球完全相同的操作菜单，锚在光标处。 */
+  petContext: (p) => ipcRenderer.send("pet-context", p || {}),
+  /* 主进程盯光标广播的窗口内局部坐标：forward 关闭后命中判定 + 视线跟随都走这里。 */
+  onPetCursor: (cb) => on("pet:cursor", cb),
+  /* 帧总线的推送通道：WS 推帧 / 表情状态比文件轮询更及时，球收到直接显示。 */
+  onCharacterFrame: (cb) => on("character-frame", cb),
+  onCharacterExpression: (cb) => on("character-expression", cb),
+  /* 心境快照：主进程从 bridge 拉 affectState 后推给桌宠，驱动表情神态三层决策。 */
+  onPetAffect: (cb) => on("pet-affect", cb),
+  petAffectSnapshot: () => ipcRenderer.invoke("pet-affect-snapshot"),
+  /* 分部位实时交互：页面只上报"摸了哪里"（白名单事件 id），不传任何数值增量。
+     主进程再走 bridge 的 affect-state 白名单入口，由确定性 EFFECT 表改九维。 */
+  petTouch: (payload) => ipcRenderer.send("pet-touch", payload || {}),
+  /* 2026-12-05 触摸直连微表情：主进程按白名单部位推一记低强度神态，
+     不经过 agent 决策（agent 可能 skip），保证每次触摸都能看见即时反应。 */
+  onPetMicro: (cb) => on("pet-micro", cb),
   /* 插件市场三入口（选择文件 / 选择文件夹 / 拖入）统一走这条：`files` 是
      [{ path, b64 }]，`dryRun: true` 只校验不落盘（用来判断"这到底是不是角色包"）。 */
   characterInstallFiles: (payload) => ipcRenderer.invoke("character-install-files", payload),
@@ -341,6 +401,19 @@ contextBridge.exposeInMainWorld("orb", {
   taskSent: () => ipcRenderer.send("task-sent"),
   /* 指定手势：让球播某张动图（见 onGesture）。 */
   gesture: (id) => ipcRenderer.send("gesture", id),
+  /* 文本驱动表演（按回复正文，不依赖音频）：面板在拿到最终文本后把正文交给
+     主进程，主进程转发给球/桌宠，由 OrbSpeech 解析情绪、口型与语义动作。 */
+  speechPerformance: (payload) => ipcRenderer.send("speech-performance", payload || {}),
+  /* B 线动作 DSL：控制台 LLM 现场写原语组合，主进程校验后推给桌宠执行。 */
+  motionDsl: (dsl) => ipcRenderer.send("motion-dsl", dsl || {}),
+  orbPrimsContext: () => ipcRenderer.invoke("orb-prims-context"),
+  onOrbPrims: (cb) => on("orb-prims", cb),
+  onMotionDsl: (cb) => on("motion-dsl", cb),
+  /* 控制台能力状态气泡（2026-12-03）：主进程只送 {kind,text}，
+     19 类图标 / 配色 / 动画都在桌宠页本地查表，零额外 token。 */
+  onAvatarStatus: (cb) => on("avatar-status", cb),
+  /* 面板主动上报当前能力（bridge 直连的检索 / 浏览器 / 工作流等主进程拦不到的通道）。 */
+  statusBubble: (kind, text) => ipcRenderer.send("avatar-status-report", { kind, text: text || "" }),
   onPrefill: (cb) => on("prefill", cb),
   onRecordMark: (cb) => on("record-mark", cb),   // 录制时的手动打点热键
   onNotice: (cb) => on("notice", cb),
@@ -349,11 +422,23 @@ contextBridge.exposeInMainWorld("orb", {
   onUiaPickEmpty: (cb) => on("uia-pick-empty", cb),
   /* 录制时的音频电平（0..100，每秒一帧）—— 设置页那两条电平条用它 */
   onCapLevel: (cb) => on("cap-level", cb),
+  /* 音频驱动摇摆：主控把实时电平(0..1)与 MEE 节拍网格({bpm,beats})推给桌宠导演层。
+     B 线 pet_anime25d.html 导演层消费这两个事件驱动 cam.body/angleX（保全 L.depth 视差）。 */
+  onAudioLevel: (cb) => on("audio-level", cb),
+  onMusicBeats: (cb) => on("music-beats", cb),
+  /* 启动/停止对指定音频文件做能量分析（主进程 ffmpeg 解码算 RMS + 粗略 BPM）。
+     path 省略时停止。返回 {ok, bpm} —— bpm 可交给 onMusicBeats 做精准卡点。 */
+  audioSwayFile: (filePath) => ipcRenderer.invoke("audio-sway-file", filePath || null),
+  /* 系统任意声音驱动摇摆：借 asr/venv 的 WASAPI loopback 常驻采系统播放音量。
+     调用 audioSwayLive({}) 启动、audioSwayLive({stop:true}) 停止；{mock:true} 仅验证桥接。 */
+  audioSwayLive: (opts) => ipcRenderer.invoke("audio-sway-live", opts || {}),
+  /* MEE 离线精准节拍分析：分析音频文件 → 推 {bpm, beats} 给桌宠做精准卡点。
+     省略路径时停止。返回 {ok, bpm, beats, duration, confidence}。 */
+  audioSwayMee: (filePath) => ipcRenderer.invoke("audio-sway-mee", filePath || null),
   onPinState: (cb) => on("pin-state", cb),
   onCoordMode: (cb) => on("coord-mode", cb),
   onBorderMode: (cb) => on("border-mode", cb),
   onFocusRoute: (cb) => on("focus-route", cb),
   onSelectionText: (cb) => on("selection-text", cb),
-  onClipboardText: (cb) => on("clipboard-text", cb),
   onVoiceStart: (cb) => on("voice-start", cb),
 });

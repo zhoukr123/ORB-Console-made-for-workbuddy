@@ -308,6 +308,15 @@
   let baseSrc = 'icon.png';   // 用户换过头像时这里不是 icon.png，回退必须回它
   let gifTimer = null;
   let curGif = '';
+  /* 外部渲染帧（VRM / Live2D host 推来的）：
+     frameSrc 是最新一帧的 data: URL；frameEtag 去重；frameAt 判活。
+     两条通道：WS 推送（实时，via=ws）优先，文件轮询（via=file）兜底。
+     一旦 WS 来过帧，文件轮询就停手 —— 否则磁盘上那张旧帧会把新帧盖回去。 */
+  let frameSrc = '';
+  let frameEtag = '';
+  let frameAt = 0;
+  let frameVia = '';
+  let streamActiveId = '';
   /* 空闲计时：只记"最后一次有人在的时刻"，另外开一个 5s 的轮询去比时间。
      以前是一个 120s 的 setTimeout 靠 touchActivity 反复重排，它有两个致命点：
        ① 页面一旦被系统当成后台（切虚拟桌面 / 被判定遮挡），Chromium 会把长定时器
@@ -334,13 +343,31 @@
     return (m && m.loopMs) || 0;
   }
 
-  /** 收回动图、回到静态图标 */
+  /** 外部 host 帧到位：etag 去重、动图期间不抢、只认最新的一张 */
+  function applyFrame(f) {
+    if (!f || !f.ok || !f.url || typeof f.url !== 'string') return;
+    /* 别的包的帧不认；但 host-capture 是截屏来源，不绑具体包 id。 */
+    if (f.pack && f.pack !== 'host-capture' && streamActiveId && f.pack !== streamActiveId) return;
+    /* ws / capture 都是实时通道（截图或 socket 推来的），优先级高于磁盘文件。
+       capture 是「截宿主窗口」那条路，帧内容跟 ws 一样新。 */
+    const via = (f.via === 'ws' || f.via === 'capture') ? 'ws' : 'file';
+    /* 实时通道已接管时，迟到的文件帧一律丢弃 —— 磁盘上那张往往是旧的。 */
+    if (via === 'file' && frameVia === 'ws') return;
+    if (f.etag && f.etag === frameEtag) return;
+    frameSrc = f.url;
+    frameEtag = f.etag || '';
+    frameAt = Date.now();
+    frameVia = via;
+    if (!curGif) icon.src = frameSrc;
+  }
+
+  /** 收回动图、回到静态图标：有外部帧就回帧，别闪回旧底图 */
   function clearGif() {
     if (gifTimer) { clearTimeout(gifTimer); gifTimer = null; }
     if (!curGif) return;
     curGif = '';
     icon.classList.remove('gif');
-    icon.src = baseSrc;
+    icon.src = frameSrc || baseSrc;
   }
 
   /** 播一张。times = 0 表示一直播到被打断（执行中那张）。 */
@@ -439,8 +466,15 @@
       /* 用户装的角色包：覆盖底图与表情表。资源是 data: URL（见文件头的说明）。
          只覆盖它真给了的那几张，缺的回落内置 —— 一个只做了 greet 的包也该能用。 */
       if (cfg.pack && typeof cfg.pack === 'object') {
+        /* 换包就把上一包的帧全部作废 —— 否则帧通道还在推旧包，
+           或磁盘残留旧帧，会让新包显示成上一任的样子。 */
+        const newId = String(cfg.pack.id || '');
+        if (newId !== streamActiveId) {
+          streamActiveId = newId;
+          frameSrc = ''; frameEtag = ''; frameAt = 0; frameVia = '';
+        }
         packView = {
-          id: String(cfg.pack.id || ''),
+          id: newId,
           name: String(cfg.pack.name || ''),
           gifSrc: (cfg.pack.gifSrc && typeof cfg.pack.gifSrc === 'object') ? cfg.pack.gifSrc : null,
           idlePool: Array.isArray(cfg.pack.idlePool) ? cfg.pack.idlePool : null,
@@ -453,8 +487,10 @@
         idleLog('角色包=' + (packView.name || packView.id || '?')
           + ' 表情=' + Object.keys(packView.gifSrc || {}).length + ' 张');
       } else if (cfg.pack === null && packView) {
-        /* 切回内置：底图回 icon.png，表情表回内置那七张 */
+        /* 切回内置：底图回 icon.png，表情表回内置那七张，帧通道作废 */
         packView = null;
+        streamActiveId = '';
+        frameSrc = ''; frameEtag = ''; frameAt = 0; frameVia = '';
         baseSrc = 'icon.png';
         if (!curGif) icon.src = baseSrc;
         idleLog('角色包=内置');
@@ -491,6 +527,40 @@
   touchActivity();
   idleWatch = setInterval(checkIdle, 5000);
   idleLog('看门狗已启动，空闲 ' + (IDLE_MS / 1000) + 's 后播一张');
+
+  /* ---------- 外部渲染帧消费（2026-11-21） ----------
+   * VRM / Live2D host 走的帧通道：WS 推送优先，文件轮询兜底。
+   * 球刚创建时 streamActiveId 还是空的，等 onCharacter 带来包 id 才有得比；
+   * 所以两种来源都先收着，applyFrame 内部用 pack 与 via 做仲裁。 */
+  if (window.orb.onCharacterFrame) {
+    window.orb.onCharacterFrame((f) => applyFrame(f));
+  }
+  if (window.orb.onCharacterExpression) {
+    window.orb.onCharacterExpression((s) => {
+      if (!s || typeof s !== 'object') return;
+      /* 表情走的是同一套动图播放逻辑：expression -> 对应 gif；
+         host 没给就什么都不做，不许拿空值去清掉正在演的动图。 */
+      const id = s.expression || '';
+      if (id && gifOf(id)) { touchActivity(); playGif(id, 1); }
+    });
+  }
+  /* 文件轮询：只在 WS 从没来过帧时启用。一旦 frameVia 变成 ws 就停手，
+     否则磁盘上那张写帧目录里的旧图会 10fps 地把实时帧盖掉。 */
+  const FRAME_POLL_MS = 100;
+  const FRAME_STALE_MS = 3000;
+  const framePoll = setInterval(async () => {
+    if (!window.orb.characterFrame || !streamActiveId) return;
+    if (frameVia === 'ws') {
+      /* WS 断流超过 3s：降级回文件通道，免得 host 崩了球就定格 */
+      if (Date.now() - frameAt < FRAME_STALE_MS) return;
+      frameVia = '';
+    }
+    try {
+      const f = await window.orb.characterFrame(streamActiveId);
+      applyFrame(f);
+    } catch { /* 读帧失败下次再来，不打断球 */ }
+  }, FRAME_POLL_MS);
+  idleLog('帧通道已就绪：WS 优先 + 文件兜底 ' + FRAME_POLL_MS + 'ms');
 </script>
 </body>
 </html>
