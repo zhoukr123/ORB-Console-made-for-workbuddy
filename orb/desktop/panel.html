@@ -3728,10 +3728,29 @@ async function wzProbeFront() {
     return wzResult('unverified', '还没连上：真正用一次会自动重连。想现在就修，去「设置 → 通道」点「重新连接」。');
   }
   if (h.state === 'missing-exe' || h.state === 'missing-venv') {
+    /* 精简版场景：随包不带 Python，这里已是「识别到用户环境」的结果。
+       把桥探到的解释器路径 / 来源显式展示，让用户看得见"识别到了什么"，
+       再针对性引导一次性修复，而不是笼统说"去设置看看"。 */
+    const srcName = { env: '环境变量 ORB_PY_EXE', 'base-py': '备用解释器 ORB_BASE_PY', path: '系统 PATH' };
+    const found = h.exe
+      ? '已识别到你本机的 Python <code>' + esc(h.exe) + '</code>'
+        + (h.source && srcName[h.source] ? '（来源：' + srcName[h.source] + '）' : '')
+        + '，但里面还<b>没装 windows-mcp</b>，所以这条通道暂时用不了。'
+      : '';
+    if (h.repairable) {
+      return wzResult('unconfigured',
+        found + '点「去设置」→「修复前台通道」，面板会自动补装并连上（首次约 10-15 分钟）。'
+        + '<br><span class="muted">若想换解释器，可设 <code>ORB_PY_EXE</code> 指向你想要的 python.exe 后重新检测。</span>');
+    }
+    if (h.source === 'bundled' && h.exeExists) {
+      return wzResult('unconfigured',
+        '识别到随包 Python，但组件不完整、无法在线修复（构建期产物不能在用户机器上重建）。'
+        + '请重新下载完整安装包。');
+    }
     return wzResult('unconfigured',
-      '缺运行环境，这条通道<b>现在用不了</b>：'
-      + (h.repairable ? '去「设置 → 通道」点「修复前台通道」。'
-        : '发布包不完整，无法在线修复，请重新下载完整安装包。'));
+      '没识别到可用的 Python 解释器，前台通道<b>现在用不了</b>。'
+      + '精简版需要本机已装 Python（在系统 PATH 里），或用 <code>ORB_PY_EXE</code> 指一个 python.exe；'
+      + '不想配环境请改用<b>完整版</b>（随包自带 Python，双击即用）。');
   }
   return wzResult('unverified', '桥返回了未知状态 <code>' + esc(h.state) + '</code>，不敢当成可用。');
 }

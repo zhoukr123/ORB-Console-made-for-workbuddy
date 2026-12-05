@@ -29,7 +29,12 @@ const VERSION = '1.6.0';
    但批量删除会触发安全保护（3789 个文件远超阈值）而被拦截。
    版本化目录反而更好——每次构建都是可回溯的产物，旧的由用户自行清理。 */
 const STAMP = new Date().toISOString().slice(0, 16).replace(/[-:T]/g, '');
-const OUT_NAME = `ORB控制台-${VERSION}-${STAMP}`;
+/* 精简版（2026-12-06）：ORB_SLIM=1 时不随包嵌入 CPython 运行时（约 115MB），
+   桥的 runtime.mjs 会按 ORB_PY_EXE → ORB_BASE_PY → 系统 PATH 回退到用户已装的
+   Python，前台通道缺 windows-mcp 时用「修复前台通道」（/api/repair）自动补装。
+   产物名带「精简版」后缀，与完整版并存、不覆盖。 */
+const SLIM = process.env.ORB_SLIM === '1';
+const OUT_NAME = `ORB控制台-${VERSION}-${STAMP}${SLIM ? '-精简版' : ''}`;
 const OUT = path.join(ROOT, 'dist', OUT_NAME);
 const ZIP_NAME = `${OUT_NAME}.zip`;
 
@@ -738,6 +743,38 @@ for (const d of APP_DIRS) {
   if (!fs.existsSync(src)) { console.error('✗ 缺少应用目录:', d); process.exit(1); }
   cpr(src, path.join(APPDIR, d));
 }
+/* 发布包瘦身（2026-12-06）：APP_DIRS 是整目录复制，会把开发过程留下的备份
+   一起带进包里。这些备份运行时从不读取，纯占体积：
+     - anim-alt/atlas.bak-*：重影排查时留的图集备份（2 个目录约 56MB），
+       main.js 只读 anim-alt/atlas/atlas.json，不碰 bak。
+     - anime25d/model/*.psd.bak-*：分层 PSD 的历史快照（16 个约 161MB），
+       引擎默认只读 orb_character_expr.psd；4 个正式 PSD 全部保留，只删 .bak。
+   只删「源目录里带 .bak 标记」的项，正式资源一律不动；这里在【复制之后】
+   对包内副本清理，源码 / 仓库里的备份文件保持原样（不触发 safe-delete）。 */
+function pruneAppBackups() {
+  let freed = 0;
+  const animAlt = path.join(APPDIR, 'anim-alt');
+  if (fs.existsSync(animAlt)) {
+    for (const name of fs.readdirSync(animAlt)) {
+      if (name.startsWith('atlas.bak-')) {
+        freed += dirBytes(path.join(animAlt, name));
+        rmrf(path.join(animAlt, name));
+      }
+    }
+  }
+  const modelDir = path.join(APPDIR, 'anime25d', 'model');
+  if (fs.existsSync(modelDir)) {
+    for (const name of fs.readdirSync(modelDir)) {
+      if (name.includes('.bak')) {
+        const fp = path.join(modelDir, name);
+        try { freed += fs.statSync(fp).size; } catch {}
+        try { fs.unlinkSync(fp); } catch (e) { console.error('  删除备份失败:', fp, e.message); }
+      }
+    }
+  }
+  console.log('  已剔除开发备份约', (freed / 1048576).toFixed(1), 'MB（atlas.bak-* / *.psd.bak-*）');
+}
+pruneAppBackups();
 
 /* 浏览器 Agent 主路径（2026-11-05）：随包 MV3 扩展，复用用户日常浏览器的登录态。
    整个 orb/browser-extension/ 原样分发到 resources/app/browser-extension/，
@@ -866,29 +903,34 @@ for (const f of BRIDGE_CJS_IMPL) {
 /* 前台通道运行时：随包自带 embeddable CPython + 精简 site-packages（入口是 orb/runtime.mjs）。
    这是"干净机双击即用"的关键：原来前台通道寄生在 ~/.workbuddy 的 venv 上，
    没装 WorkBuddy 就整个废掉，而开发态完全正常、根本测不出来。
-   ⚠️ 里面必须带 LICENSE.txt —— 再分发 CPython 有 PSF 许可要求，cpr 整目录复制不会漏。 */
-console.log('复制前台通道运行时（Python）…');
+   ⚠️ 里面必须带 LICENSE.txt —— 再分发 CPython 有 PSF 许可要求，cpr 整目录复制不会漏。
+   精简版（ORB_SLIM=1）跳过这一步：桥会回退到系统 PATH / ORB_BASE_PY / ORB_PY_EXE。 */
 const RUNTIME_SRC = path.join(ROOT, 'orb', 'runtime', 'python');
 const RUNTIME_DST = path.join(OUT, 'resources', 'runtime', 'python');
-if (!fs.existsSync(path.join(RUNTIME_SRC, 'python.exe'))) {
-  console.error('✗ 缺少前台通道运行时:', RUNTIME_SRC);
-  console.error('  先跑 orb\\native\\build-runtime.ps1 构建（下 embeddable Python + 装干净依赖集）');
-  process.exit(1);
-}
-if (!fs.existsSync(path.join(RUNTIME_SRC, 'LICENSE.txt'))) {
-  console.error('✗ 运行时缺 LICENSE.txt —— 再分发 CPython 必须附带 PSF 许可，构建脚本漏拷了');
-  process.exit(1);
-}
-cpr(RUNTIME_SRC, RUNTIME_DST);
-let rtBytes = 0;
-(function walkRt(d) {
-  for (const e of fs.readdirSync(d, { withFileTypes: true })) {
-    const p = path.join(d, e.name);
-    if (e.isDirectory()) walkRt(p);
-    else { try { rtBytes += fs.statSync(p).size; } catch { /* 占用中 */ } }
+if (SLIM) {
+  console.log('精简版：跳过随包 Python 运行时（前台通道走系统 Python + 修复引导）');
+} else {
+  console.log('复制前台通道运行时（Python）…');
+  if (!fs.existsSync(path.join(RUNTIME_SRC, 'python.exe'))) {
+    console.error('✗ 缺少前台通道运行时:', RUNTIME_SRC);
+    console.error('  先跑 orb\\native\\build-runtime.ps1 构建（下 embeddable Python + 装干净依赖集）');
+    process.exit(1);
   }
-})(RUNTIME_DST);
-console.log('    python.exe + Lib/site-packages，', (rtBytes / 1048576).toFixed(1), 'MB');
+  if (!fs.existsSync(path.join(RUNTIME_SRC, 'LICENSE.txt'))) {
+    console.error('✗ 运行时缺 LICENSE.txt —— 再分发 CPython 必须附带 PSF 许可，构建脚本漏拷了');
+    process.exit(1);
+  }
+  cpr(RUNTIME_SRC, RUNTIME_DST);
+  let rtBytes = 0;
+  (function walkRt(d) {
+    for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+      const p = path.join(d, e.name);
+      if (e.isDirectory()) walkRt(p);
+      else { try { rtBytes += fs.statSync(p).size; } catch { /* 占用中 */ } }
+    }
+  })(RUNTIME_DST);
+  console.log('    python.exe + Lib/site-packages，', (rtBytes / 1048576).toFixed(1), 'MB');
+}
 
 /* 示例自动化 → resources/extras/workflows（main.js 启动时种子到 DATA_ROOT） */
 if (fs.existsSync(WORKFLOW_SRC)) {
@@ -982,8 +1024,11 @@ const must = [
   path.join('resources', 'native', 'dist', 'orb-selection.exe'),
   path.join('resources', 'native', 'dist', 'orb-input.exe'),
   path.join('resources', 'native', 'dist', 'orb-cap.exe'),
-  path.join('resources', 'runtime', 'python', 'python.exe'),
-  path.join('resources', 'runtime', 'python', 'LICENSE.txt'),
+  /* 精简版没有随包 Python：runtime.mjs 回退系统解释器，故这两项只在完整版强制。 */
+  ...(SLIM ? [] : [
+    path.join('resources', 'runtime', 'python', 'python.exe'),
+    path.join('resources', 'runtime', 'python', 'LICENSE.txt'),
+  ]),
   path.join('resources', 'asr', 'asr_server.py'),
   /* 下面两个漏了不会立刻报错，但发布版会静默残废：
      - sensevoice_engine.py：asr_server 顶层 import（try/except 吞掉），缺了直接回退

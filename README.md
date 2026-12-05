@@ -164,15 +164,26 @@ ORB存储/
 
 ## 下载
 
+Release 提供**两个版本**，功能一致，区别只在是否随包带 Python 运行时（约 115 MB）：
+
+| 版本 | 资产后缀 | 适用 | 前置条件 |
+| --- | --- | --- | --- |
+| **完整版**（推荐） | `...-1.6.0-<时间戳>`（无后缀） | 干净电脑、不想装任何环境 | 无需预装 Node / Python，双击即用 |
+| **精简版** | `...-1.6.0-<时间戳>-精简版` | 本机已装 Python、想省 45 MB | 需系统 PATH 里有 Python；前台通道首次要点一次「修复前台通道」补装 windows-mcp |
+
+两个版本各有三种资产：
+
 | 方式 | 说明 |
 | --- | --- |
-| **便携单文件 `.exe`** | [Releases](https://github.com/zhoukr123/ORB-Console-made-for-workbuddy/releases) 下载 `ORB-Console-<版本>-portable.exe`，双击即用 |
+| **便携单文件 `.exe`** | [Releases](https://github.com/zhoukr123/ORB-Console-made-for-workbuddy/releases) 下载带 `-portable` / `-slim-portable` 字样的 exe，双击即用 |
 | **安装向导版 `.exe`** | 同一 Release 里的安装版，四页向导：欢迎 → 安装设置 → 安装 → 完成 |
 | **便携包 `.zip`** | 同一个 Release 里的 zip，解压后运行里面的启动脚本 |
 | **从源码运行** | 需要 Node.js 22+，见下 |
 
-便携版是**自解压单文件**：运行后把自己展开到 `%LOCALAPPDATA%\ORBConsole` 并启动，不安装、不写注册表、不需要预装 Node 或 Python。
-包里带 Electron 运行时、随包 Python 运行时（前台通道用）、Node 依赖，以及约 9 MB 的**离线语音包**——360 句预生成语音，装完就能出声。
+便携版是**自解压单文件**：运行后把自己展开到 `%LOCALAPPDATA%\ORBConsole` 并启动，不安装、不写注册表。
+完整版包里带 Electron 运行时、随包 Python 运行时（前台通道用）、Node 依赖，以及约 9 MB 的**离线语音包**——360 句预生成语音，装完就能出声；**精简版**去掉随包 Python，其余完全相同。
+
+> **精简版的前台通道**：启动时桥会按 `ORB_PY_EXE → ORB_BASE_PY → 系统 PATH` 顺序找 Python。找到后到「设置 → 通道」点一次「修复前台通道」，面板会自动装好 windows-mcp 并连上；找不到解释器时该按钮会置灰并给出提示。语音、视觉、后台、原生输入等其余能力不受影响。
 
 - 数据目录：`%APPDATA%\ORB 控制台`（成品在 `ORB存储/` 下）
 - 卸载：运行同目录下的 `卸载 ORB 控制台.cmd`

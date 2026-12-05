@@ -121,14 +121,25 @@ Recordings land in `recordings/<date>/` after an atomic same-volume rename. Firs
 
 ## Download
 
+Each release ships **two editions**, identical in features; the only difference is whether a Python runtime (~115 MB) is bundled:
+
+| Edition | Asset suffix | For | Requirement |
+| --- | --- | --- | --- |
+| **Full** (recommended) | `...-1.6.0-<timestamp>` (no suffix) | Clean machines, zero setup | No preinstalled Node / Python; double-click to run |
+| **Slim** | `...-1.6.0-<timestamp>-slim` | Machines with Python already installed, save 45 MB | Python on system PATH; front channel needs one-time "Repair front channel" click to install windows-mcp |
+
+Both editions come in three asset forms:
+
 | Way | Notes |
 | --- | --- |
-| **Portable single `.exe`** | From [Releases](https://github.com/zhoukr123/ORB-Console-made-for-workbuddy/releases): `ORB-Console-<version>-portable.exe`, double-click to run |
+| **Portable single `.exe`** | From [Releases](https://github.com/zhoukr123/ORB-Console-made-for-workbuddy/releases): grab the `-portable` / `-slim-portable` exe, double-click to run |
 | **Setup `.exe`** | Same release: welcome → install settings → install → done |
 | **Portable `.zip`** | Unzip and run the start script |
 | **From source** | Node.js 22+, see below |
 
-The portable exe self-extracts to `%LOCALAPPDATA%\ORBConsole` and starts — no install, no registry, no preinstalled Node or Python. The package carries the Electron runtime, a bundled Python runtime, Node dependencies and an offline voice pack (360 pre-generated lines, no network needed).
+The portable exe self-extracts to `%LOCALAPPDATA%\ORBConsole` and starts — no install, no registry. The **Full** edition carries the Electron runtime, a bundled Python runtime, Node dependencies and an offline voice pack (360 pre-generated lines, no network needed); the **Slim** edition drops the bundled Python and is otherwise identical.
+
+> **Slim front channel**: the bridge looks for Python in order `ORB_PY_EXE → ORB_BASE_PY → system PATH`. Once found, open "Settings → Channels" and click "Repair front channel" once — it installs windows-mcp and connects automatically. If no interpreter is found the button is disabled with a hint. Voice, vision, backend and native input are unaffected.
 
 - Data dir: `%APPDATA%\ORB 控制台` (artifacts under `ORBStorage/`)
 - Uninstall: run `卸载 ORB 控制台.cmd` in the same folder

@@ -104,6 +104,23 @@ static void default_dir(WCHAR *out, size_t cap) {
         wcsncpy(out, L"C:\\ORBConsole", cap - 1);
 }
 
+/* 环境识别（2026-12-06，精简版配套）：
+   同一安装桩服务「完整版 / 精简版」两个包，无法在编译期区分；改为在向导里
+   实时探测用户机器上的 Python（只查 PATH，不装不改），把识别结果明明白白
+   显示出来，再针对性给出建议：
+     - 探测到 → 精简版的前台通道有解释器可用，首次进面板点一次「修复前台通道」
+       补装 windows-mcp 即可；完整版自带运行时，无需任何操作。
+     - 没探测到 → 精简版前台通道不可用，建议改用完整版（自带 Python）。
+   SearchPathW 查的是当前进程 PATH，与桥 runtime.mjs 的 where python 同源，
+   所以这里看到的结果就是装完实际能识别到的结果，不会给出虚假承诺。 */
+static int detect_system_python(WCHAR *out, DWORD cap) {
+    WCHAR *filepart = NULL;
+    DWORD n = SearchPathW(NULL, L"python.exe", NULL, cap, out, &filepart);
+    if (n > 0 && n < cap && out[0]) return 1;
+    out[0] = 0;
+    return 0;
+}
+
 /* ---------- 构建各页 ---------- */
 static HWND new_page(Page p) {
     HWND h = CreateWindowExW(0, L"STATIC", L"",
@@ -130,23 +147,44 @@ static void build_welcome(void) {
 static void build_setup(void) {
     HWND p = new_page(PG_SETUP);
     mk_static(p, L"安装设置", 20, 12, PAGE_W - 40, 32, 1);
-    mk_static(p, L"安装位置：", 28, 54, 120, 24, 0);
+    /* 布局：PAGE_H 仅 280px，选项区紧凑排布，给底部环境识别留位置。
+       改动前三个勾选项在 132/166/200，识别区放不下；现压到 106/134/162，
+       识别区 194-248，权限说明 252-278，全部落在页内不裁切。 */
+    mk_static(p, L"安装位置：", 28, 44, 120, 22, 0);
     HWND edit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", g_install_dir,
         WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
-        28, 82, PAGE_W - 120, 28, p, (HMENU)(INT_PTR)ID_DEST_EDIT, NULL, NULL);
+        28, 68, PAGE_W - 120, 26, p, (HMENU)(INT_PTR)ID_DEST_EDIT, NULL, NULL);
     set_font(edit, 14, 0);
-    HWND browse = mk_button(p, L"浏览…", ID_DEST_BROWSE, PAGE_W - 84, 82, 76, 28, BS_PUSHBUTTON);
+    HWND browse = mk_button(p, L"浏览…", ID_DEST_BROWSE, PAGE_W - 84, 68, 76, 26, BS_PUSHBUTTON);
     set_font(browse, 14, 0);
-    HWND a = mk_button(p, L"创建桌面快捷方式", ID_OPT_DESKTOP, 34, 132, PAGE_W - 68, 26, BS_CHECKBOX | BS_AUTOCHECKBOX | BS_LEFT);
-    HWND b = mk_button(p, L"创建开始菜单快捷方式", ID_OPT_STARTMENU, 34, 166, PAGE_W - 68, 26, BS_CHECKBOX | BS_AUTOCHECKBOX | BS_LEFT);
-    HWND c = mk_button(p, L"安装完成后立即打开 ORB 控制台", ID_OPT_LAUNCH, 34, 200, PAGE_W - 68, 26, BS_CHECKBOX | BS_AUTOCHECKBOX | BS_LEFT);
+    HWND a = mk_button(p, L"创建桌面快捷方式", ID_OPT_DESKTOP, 34, 106, PAGE_W - 68, 24, BS_CHECKBOX | BS_AUTOCHECKBOX | BS_LEFT);
+    HWND b = mk_button(p, L"创建开始菜单快捷方式", ID_OPT_STARTMENU, 34, 134, PAGE_W - 68, 24, BS_CHECKBOX | BS_AUTOCHECKBOX | BS_LEFT);
+    HWND c = mk_button(p, L"安装完成后立即打开 ORB 控制台", ID_OPT_LAUNCH, 34, 162, PAGE_W - 68, 24, BS_CHECKBOX | BS_AUTOCHECKBOX | BS_LEFT);
     Button_SetCheck(a, BST_CHECKED);
     Button_SetCheck(b, BST_CHECKED);
     Button_SetCheck(c, BST_CHECKED);
     set_font(a, 14, 0); set_font(b, 14, 0); set_font(c, 14, 0);
+
+    /* 环境识别区块：实时探测系统 Python，让用户在安装前就知道本机条件，
+       两个版本给出不同的针对性提示（同一桩、运行时分流）。 */
+    WCHAR pyPath[MAX_PATH];
+    int hasPy = detect_system_python(pyPath, MAX_PATH);
+    WCHAR envLine[1024];
+    if (hasPy) {
+        _snwprintf(envLine, 1024,
+            L"✓ 已识别到本机 Python：%s\n"
+            L"  精简版可直接用（前台通道首次点一次「修复前台通道」）；完整版自带运行时，免配置。",
+            pyPath);
+    } else {
+        wcscpy(envLine,
+            L"✗ 未检测到系统 Python：精简版的前台通道需先装 Python；\n"
+            L"  若不便安装，请改用「完整版」（随包自带 Python，双击即用）。");
+    }
+    envLine[1023] = 0;   /* _snwprintf 不保证截断时补 0，显式兜底 */
+    mk_static(p, envLine, 34, 194, PAGE_W - 68, 52, 0);
     mk_static(p,
         L"默认装在当前用户目录，无需管理员权限；选 C:\\Program Files\n"
-        L"等受保护目录请以管理员身份运行。卸载信息始终写入。", 34, 238, PAGE_W - 68, 40, 0);
+        L"等受保护目录请以管理员身份运行。卸载信息始终写入。", 34, 252, PAGE_W - 68, 26, 0);
 }
 
 static void build_progress(void) {
