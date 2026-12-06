@@ -11,6 +11,7 @@
  *   orb-setup.exe                 正常安装向导
  *   orb-setup.exe --probe         静默自检：只回退出码（不弹窗）
  *   orb-setup.exe --uninstall     卸载（删快捷方式/注册表/目录）
+ *   orb-setup.exe --uninstall-test   自检专用：只清注册表，不碰用户入口
  * 退出码：0 成功；1 非法包；2-7 安装各阶段失败。
  */
 #define WIN32_LEAN_AND_MEAN
@@ -443,6 +444,14 @@ int wmain(int argc, wchar_t **argv) {
             RegQueryValueExW(key, L"InstallLocation", NULL, NULL, (BYTE *)loc, &b);
             RegCloseKey(key);
             return (name[0] && loc[0]) ? 0 : 2;
+        }
+        if (wcscmp(argv[i], L"--uninstall-test") == 0) {
+            /* 测试专用：只清注册表卸载项，不碰快捷方式/用户数据/安装目录。
+               端到端自检必须用它替代 --uninstall：后者会删真实用户的
+               桌面「ORB 控制台.lnk」、开始菜单项与 %APPDATA% 数据，
+               自检反复跑过几次已经误删过用户的桌面入口。 */
+            RegDeleteTreeW(HKEY_CURRENT_USER, ORB_UNINST_KEY);
+            return 0;
         }
         if (wcscmp(argv[i], L"--probe") == 0) g_quiet = 1;
         else if (wcscmp(argv[i], L"--install-to") == 0 && i + 1 < argc) {

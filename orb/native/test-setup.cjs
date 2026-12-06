@@ -76,8 +76,10 @@ const reg = spawnSync(pkg, ["--check-uninstall"], { encoding: "utf8" });
 if (reg.status !== 0) throw new Error("卸载项未写入或字段缺失，exit=" + reg.status);
 console.log("SETUP-4 注册表卸载项 OK");
 
-/* 5) --uninstall：删注册表 + 删目录（目录由延迟 cmd 删，这里只验注册表与快捷方式调用不报错） */
-const un = spawnSync(pkg, ["--uninstall"], { encoding: "utf8" });
+/* 5) --uninstall-test：自检专用卸载，只清注册表验证。
+   绝不能用 --uninstall：那会删真实用户的桌面快捷方式/开始菜单项/用户数据。
+   临时安装目录交给 fs.rmSync 清理，不经过安装器的真实卸载路径。 */
+const un = spawnSync(pkg, ["--uninstall-test"], { encoding: "utf8" });
 if (un.status !== 0) throw new Error("卸载失败，exit=" + un.status + " stderr=" + un.stderr);
 const reg2 = spawnSync(pkg, ["--check-uninstall"], { encoding: "utf8" });
 if (reg2.status === 0) throw new Error("卸载后注册表项仍在");
